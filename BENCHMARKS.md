@@ -332,9 +332,16 @@ On synthetic `K=3` admixed diploid cohorts (`2,000` variants × `300` samples, `
 
 ## `ancIBD` 5-state continuous-time HMM (Apple M4)
 
-Measured via Python binding (`helixx.ancibd_hap`, exact Walsh–Hadamard eigen-decomposition of `exp(Q · r)` verified to `< 1e-13` vs 60-term dense Taylor `expm`, stack-only `[f64; 5]` Forward–Backward with reusable per-thread `alpha` buffers and `rayon` over pairs): `2,000` SNPs × `30` diploid samples (`435` pairs = `870,000` marker-pairs) with a planted `15 cM` IBD segment (`15.0–30.0 cM`), mid-segment phase switch, 15% missingness, and 1% genotyping error:
+Exact Walsh–Hadamard eigen-decomposition of `exp(Q · r)` (`< 1e-13` vs 60-term dense Taylor `expm`), **factorised `O(N · M)` sample-major pre-packing** (each emission ratio becomes one branchless FMA `a0*b0 + a1*b1` with zero divisions/branches/`af`/`err` lookups in the `O(N² · M)` loop), **thresholded rescaling** (`1e-100..=1e100`), **cached emission ratios** in the backward pass, and **`any_hit` early-exit** skipping segment calling on unrelated pairs.
 
-- **`5.55 ms`** median over 5 runs (**`156.7M` marker-pairs/s**), recovering **`15.1–29.9 cM`** with **0 false positives**.
+Head-to-head vs official **`ancIBD 0.8`** (`FiveStateTransitions` + `HaplotypeSharingEmissions` + Cython `fwd_bkwd_scaled`; `P(IBD)` correlation = **`1.000000`**):
+
+| Dataset | Mode | `helixx` before | `helixx` after | `ancIBD 0.8` full | `ancIBD 0.8` Cython HMM only | vs full | vs HMM only |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `2,000 × 30` (`0.87M` mp) | 1t vs 1t | 25.16 ms | **13.07 ms** (`67M` mp/s) | 62.12 ms | 28.81 ms | **4.8×** | **2.2×** |
+| `10,000 × 20` (`1.90M` mp) | 1t vs 1t | 53.09 ms | **26.45 ms** (`72M` mp/s) | 107.16 ms | 57.96 ms | **4.1×** | **2.2×** |
+| `2,000 × 30` (`0.87M` mp) | multi-thread | 5.64 ms | **2.45 ms** (`355M` mp/s) | 62.12 ms | 28.81 ms | **25.4×** | **11.8×** |
+| `10,000 × 20` (`1.90M` mp) | multi-thread | 10.60 ms | **5.17 ms** (`368M` mp/s) | 107.16 ms | 57.96 ms | **20.7×** | **11.2×** |
 
 ## Environment and limits
 
