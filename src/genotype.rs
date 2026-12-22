@@ -465,35 +465,101 @@ pub fn inbreeding_coefficient(
     n_samples: usize,
     ploidy: usize,
 ) -> Result<Vec<f64>> {
-    let ho = observed_heterozygosity(calls, n_variants, n_samples, ploidy)?;
+    validate_shape(calls, n_variants, n_samples, ploidy)?;
     if n_samples == 0 {
-        return Ok(ho);
+        return Ok(vec![f64::NAN; n_variants]);
     }
     let stride = n_samples * ploidy;
-    let mut out = Vec::with_capacity(n_variants);
-    for (v, row) in calls.chunks_exact(stride).enumerate() {
+    let p_i32 = ploidy as i32;
+    let row_fn = |row: &[i8]| -> Result<f64> {
+        // Fast single-pass biallelic diploid path (16-byte SIMD lane accumulation).
+        if ploidy == 2 {
+            let (chunks, tail) = row.as_chunks::<16>();
+            let mut inv = [0u8; 16];
+            let mut alt = 0u64;
+            let mut het = 0u64;
+            for batch in chunks.chunks(255) {
+                let mut l_alt = [0u8; 16];
+                let mut l_het = [0u8; 8];
+                for blk in batch {
+                    for k in 0..8 {
+                        let a = blk[2 * k] as u8;
+                        let b = blk[2 * k + 1] as u8;
+                        inv[2 * k] |= a;
+                        inv[2 * k + 1] |= b;
+                        l_alt[2 * k] = l_alt[2 * k].wrapping_add(a);
+                        l_alt[2 * k + 1] = l_alt[2 * k + 1].wrapping_add(b);
+                        l_het[k] = l_het[k].wrapping_add(a ^ b);
+                    }
+                }
+                for x in l_alt {
+                    alt += u64::from(x);
+                }
+                for x in l_het {
+                    het += u64::from(x);
+                }
+            }
+            let mut check = 0u8;
+            for x in inv {
+                check |= x;
+            }
+            for &[a_i, b_i] in tail.as_chunks::<2>().0 {
+                let a = a_i as u8;
+                let b = b_i as u8;
+                check |= a | b;
+                alt += u64::from(a) + u64::from(b);
+                het += u64::from(a ^ b);
+            }
+            if check <= 1 {
+                let n = n_samples as f64;
+                let total = (n_samples * 2) as f64;
+                let p1 = alt as f64 / total;
+                let p0 = 1.0 - p1;
+                let he = 1.0 - (p0 * p0 + p1 * p1);
+                if he > 0.0 {
+                    let ho = het as f64 / n;
+                    return Ok(1.0 - ho / he);
+                }
+                return Ok(f64::NAN);
+            }
+        }
+        // General fallback: validates calls (matching `observed_heterozygosity`) and handles
+        // missing, padded, multiallelic, and polyploid genotypes.
+        let mut het = 0u64;
+        let mut called = 0u64;
         let mut counts = [0u64; 4];
         let mut total = 0u64;
         let mut extra = false;
-        for &a in row {
-            if (0..4).contains(&a) {
-                counts[a as usize] += 1;
-                total += 1;
-            } else if a >= 4 {
-                extra = true;
-                break;
+        for call in row.chunks_exact(ploidy) {
+            if let Some(is_het) = classify_call(call)? {
+                called += 1;
+                het += u64::from(is_het);
+            }
+            if !extra {
+                for &a in call {
+                    if (0..4).contains(&a) {
+                        counts[a as usize] += 1;
+                        total += 1;
+                    } else if a >= 4 {
+                        extra = true;
+                    }
+                }
             }
         }
+        let ho = if called > 0 {
+            het as f64 / called as f64
+        } else {
+            f64::NAN
+        };
         if total == 0 && !extra {
-            out.push(f64::NAN);
-            continue;
+            return Ok(f64::NAN);
         }
         let he = if !extra {
             let inv = 1.0 / (total as f64);
             1.0 - counts
                 .iter()
                 .filter(|&&c| c > 0)
-                .map(|&c| ((c as f64) * inv).powi(ploidy as i32))
+                .map(|&c| ((c as f64) * inv).powi(p_i32))
                 .sum::<f64>()
         } else {
             let mut map = std::collections::HashMap::<i8, u64>::new();
@@ -505,22 +571,22 @@ pub fn inbreeding_coefficient(
                 }
             }
             if tot == 0 {
-                out.push(f64::NAN);
-                continue;
+                return Ok(f64::NAN);
             }
             let inv = 1.0 / (tot as f64);
             1.0 - map
                 .values()
-                .map(|&c| ((c as f64) * inv).powi(ploidy as i32))
+                .map(|&c| ((c as f64) * inv).powi(p_i32))
                 .sum::<f64>()
         };
-        out.push(if he > 0.0 {
-            1.0 - (ho[v] / he)
-        } else {
-            f64::NAN
-        });
+        Ok(if he > 0.0 { 1.0 - (ho / he) } else { f64::NAN })
+    };
+    #[cfg(feature = "parallel")]
+    if n_variants >= 256 {
+        use rayon::prelude::*;
+        return calls.par_chunks_exact(stride).map(row_fn).collect();
     }
-    Ok(out)
+    calls.chunks_exact(stride).map(row_fn).collect()
 }
 
 /// Exact diploid biallelic Hardy-Weinberg Equilibrium p-value (Wigginton, Cutler & Abecasis 2005).

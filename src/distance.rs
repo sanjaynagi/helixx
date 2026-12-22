@@ -1,5 +1,5 @@
 //! Pairwise distance calculations between samples, haplotypes, or populations.
-use crate::{Counts, Result, bitboard::DiploidBitboards, symmetric_gram};
+use crate::{Counts, Result, bitboard::DiploidBitboards};
 
 /// Distance metric for `pairwise_distance`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -255,11 +255,118 @@ pub enum GrmMethod {
     Yang,
 }
 
+/// 16-byte SIMD lane reduction for GRM variant scanning (`sum`, `called`, `has_missing`).
+#[inline]
+fn scan_grm_row_u8(row: &[i8]) -> Result<(u64, usize, bool)> {
+    let mut sum = 0u64;
+    let mut called = 0usize;
+    let mut invalid = 0u8;
+    let mut miss_acc = 0u8;
+    let (chunks, tail) = row.as_chunks::<16>();
+    // Up to 120 chunks per flush: max per-lane sum = 2 * 120 = 240 <= 255.
+    for block in chunks.chunks(120) {
+        let mut s_lanes = [0u8; 16];
+        let mut c_lanes = [0u8; 16];
+        let mut inv_lanes = [0u8; 16];
+        let mut m_lanes = [0u8; 16];
+        for c in block {
+            for l in 0..16 {
+                let gu = c[l] as u8;
+                let ok = u8::from(gu <= 2);
+                inv_lanes[l] |= u8::from(gu.wrapping_sub(3) < 125);
+                m_lanes[l] |= u8::from(gu >= 128);
+                c_lanes[l] += ok;
+                s_lanes[l] += gu & 0u8.wrapping_sub(ok);
+            }
+        }
+        let mut bs = 0u32;
+        let mut bc = 0u32;
+        for l in 0..16 {
+            bs += u32::from(s_lanes[l]);
+            bc += u32::from(c_lanes[l]);
+            invalid |= inv_lanes[l];
+            miss_acc |= m_lanes[l];
+        }
+        sum += u64::from(bs);
+        called += bc as usize;
+    }
+    for &g in tail {
+        let gu = g as u8;
+        let ok = u8::from(gu <= 2);
+        invalid |= u8::from(gu.wrapping_sub(3) < 125);
+        miss_acc |= u8::from(gu >= 128);
+        called += ok as usize;
+        sum += u64::from(gu & 0u8.wrapping_sub(ok));
+    }
+    if invalid != 0 {
+        return Err("GRM expects diploid dosages in 0, 1, 2, or <0".into());
+    }
+    Ok((sum, called, miss_acc != 0))
+}
+
+/// Pack a chunk of `bk` polymorphic variants directly from `dosages: &[i8]` into a
+/// 6-wide K-major BLIS panel `[n_p][bk][6]` using branchless LUTs (zero `W` allocation!).
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn pack_grm_panel_6(
+    dosages: &[i8],
+    n_samples: usize,
+    chunk: &[(usize, [f64; 4])],
+    panel: &mut [f64],
+    any_missing: bool,
+) {
+    let bk = chunk.len();
+    let full_blocks = n_samples / 6;
+    let rem = n_samples % 6;
+    if any_missing {
+        for (k, &(v, lut)) in chunk.iter().enumerate() {
+            let row = &dosages[v * n_samples..(v + 1) * n_samples];
+            let (chunks, tail) = row.as_chunks::<6>();
+            for (b, c) in chunks.iter().enumerate() {
+                let dst = &mut panel[(b * bk + k) * 6..(b * bk + k + 1) * 6];
+                for r in 0..6 {
+                    dst[r] = lut[(c[r] as u8).min(3) as usize];
+                }
+            }
+            if rem != 0 {
+                let dst = &mut panel[(full_blocks * bk + k) * 6..(full_blocks * bk + k + 1) * 6];
+                for r in 0..rem {
+                    dst[r] = lut[(tail[r] as u8).min(3) as usize];
+                }
+                for slot in &mut dst[rem..6] {
+                    *slot = 0.0;
+                }
+            }
+        }
+    } else {
+        for (k, &(v, lut)) in chunk.iter().enumerate() {
+            let row = &dosages[v * n_samples..(v + 1) * n_samples];
+            let (chunks, tail) = row.as_chunks::<6>();
+            for (b, c) in chunks.iter().enumerate() {
+                let dst = &mut panel[(b * bk + k) * 6..(b * bk + k + 1) * 6];
+                for r in 0..6 {
+                    dst[r] = lut[(c[r] as u8 & 3) as usize];
+                }
+            }
+            if rem != 0 {
+                let dst = &mut panel[(full_blocks * bk + k) * 6..(full_blocks * bk + k + 1) * 6];
+                for r in 0..rem {
+                    dst[r] = lut[(tail[r] as u8 & 3) as usize];
+                }
+                for slot in &mut dst[rem..6] {
+                    *slot = 0.0;
+                }
+            }
+        }
+    }
+}
+
 /// Compute the symmetric `(n_samples, n_samples)` row-major Genomic Relationship Matrix (GRM)
 /// from diploid biallelic dosages of shape `(n_variants, n_samples)` (`0, 1, 2`, negative = missing).
 ///
 /// Monomorphic variants (`p == 0` or `p == 1`) are skipped. Returns an error if no polymorphic
-/// variants remain.
+/// variants remain. Streams directly from `i8` dosages into L2-resident packed panels (zero
+/// full `(n_samples, m)` `f64` matrix allocation).
 pub fn grm(
     dosages: &[i8],
     n_variants: usize,
@@ -272,22 +379,10 @@ pub fn grm(
     if dosages.len() != expected || n_samples == 0 || n_variants == 0 {
         return Err("invalid dosage matrix shape for GRM".into());
     }
-    // Compute per-variant mean/variance (parallelized under `vcz` for large matrices).
-    let scan_row = |v: usize| -> Result<Option<(usize, f64, f64, f64)>> {
+    type GrmRowScan = (usize, f64, f64, f64, bool);
+    let scan_row = |v: usize| -> Result<Option<GrmRowScan>> {
         let row = &dosages[v * n_samples..(v + 1) * n_samples];
-        let mut sum = 0i64;
-        let mut called = 0usize;
-        let mut invalid = 0u8;
-        for &g in row {
-            let gu = g as u8;
-            invalid |= u8::from(g > 2);
-            let ok = u8::from(gu <= 2);
-            called += ok as usize;
-            sum += i64::from(gu & 3) * i64::from(ok);
-        }
-        if invalid != 0 {
-            return Err("GRM expects diploid dosages in 0, 1, 2, or <0".into());
-        }
+        let (sum, called, miss) = scan_grm_row_u8(row)?;
         if called == 0 {
             return Ok(None);
         }
@@ -298,13 +393,13 @@ pub fn grm(
             return Ok(None);
         }
         Ok(Some(match method {
-            GrmMethod::VanRaden => (v, mean, 1.0, var),
-            GrmMethod::Yang => (v, mean, 1.0 / var.sqrt(), 1.0),
+            GrmMethod::VanRaden => (v, mean, 1.0, var, miss),
+            GrmMethod::Yang => (v, mean, 1.0 / var.sqrt(), 1.0, miss),
         }))
     };
 
     #[cfg(feature = "parallel")]
-    let scanned: Vec<Option<(usize, f64, f64, f64)>> = if n_variants >= 256 {
+    let scanned: Vec<Option<GrmRowScan>> = if n_variants >= 256 {
         use rayon::prelude::*;
         (0..n_variants)
             .into_par_iter()
@@ -314,15 +409,17 @@ pub fn grm(
         (0..n_variants).map(scan_row).collect::<Result<Vec<_>>>()?
     };
     #[cfg(not(feature = "parallel"))]
-    let scanned: Vec<Option<(usize, f64, f64, f64)>> =
+    let scanned: Vec<Option<GrmRowScan>> =
         (0..n_variants).map(scan_row).collect::<Result<Vec<_>>>()?;
 
     let mut poly_rows: Vec<(usize, [f64; 4])> = Vec::with_capacity(n_variants);
     let mut denom = 0.0f64;
+    let mut any_missing = false;
     for item in scanned.into_iter().flatten() {
-        let (v, mean, scale, d_contrib) = item;
+        let (v, mean, scale, d_contrib, miss) = item;
         denom += d_contrib;
-        // Branchless 4-entry LUT indexed by `(g as u8) & 3`: 0, 1, 2 -> centered*scale, -1 -> 0.0.
+        any_missing |= miss;
+        // Branchless 4-entry LUT: 0, 1, 2 -> centered*scale, missing -> 0.0 at index 3.
         poly_rows.push((
             v,
             [
@@ -337,42 +434,151 @@ pub fn grm(
         return Err("no polymorphic variants available for GRM".into());
     }
 
-    // Parallel sample-strip cache-blocked transpose with branchless LUT into `(n_samples, m)`.
     let inv_denom = 1.0 / denom;
+    #[cfg(any(feature = "parallel", not(target_arch = "aarch64")))]
     let m = poly_rows.len();
-    let mut w = vec![0.0f64; n_samples * m];
-    let fill_strip = |s0: usize, out_slice: &mut [f64]| {
-        let slen = out_slice.len() / m;
-        for (strip_idx, strip) in poly_rows.chunks(64).enumerate() {
-            let base_col = strip_idx * 64;
-            for (offset, &(v, lut)) in strip.iter().enumerate() {
-                let col = base_col + offset;
-                let row = &dosages[v * n_samples + s0..v * n_samples + s0 + slen];
-                for (k, &g) in row.iter().enumerate() {
-                    let gu = g as u8;
-                    let idx = if gu <= 2 { gu as usize } else { 3 };
-                    out_slice[k * m + col] = lut[idx];
+
+    #[cfg(target_arch = "aarch64")]
+    let mut out = {
+        const BK: usize = 256;
+        let n_p = n_samples.div_ceil(6);
+        let run_range = |slice: &[(usize, [f64; 4])]| -> Vec<f64> {
+            let mut local_out = vec![0.0f64; n_samples * n_samples];
+            let bk_cap = BK.min(slice.len());
+            let mut panel = vec![0.0f64; n_p * 6 * bk_cap];
+            for (ci, chunk) in slice.chunks(BK).enumerate() {
+                let bk = chunk.len();
+                let pw = &mut panel[..n_p * 6 * bk];
+                pack_grm_panel_6(dosages, n_samples, chunk, pw, any_missing);
+                crate::sym_gram_6x6_panel_accum_serial(pw, n_samples, bk, &mut local_out, ci == 0);
+            }
+            local_out
+        };
+        #[cfg(feature = "parallel")]
+        let res = if n_samples <= 1024 && m >= 512 && n_samples >= 32 {
+            // Variant-parallel reduction (zero barriers inside the BK loop; L2-resident `out`).
+            use rayon::prelude::*;
+            let n_threads = rayon::current_num_threads().max(1);
+            let per_t = m.div_ceil(n_threads).max(BK);
+            let mut partials = poly_rows
+                .par_chunks(per_t)
+                .map(run_range)
+                .collect::<Vec<_>>()
+                .into_iter();
+            let mut acc = partials.next().unwrap_or_default();
+            for part in partials {
+                for i in 0..n_samples {
+                    let off = i * n_samples;
+                    for j in i..n_samples {
+                        acc[off + j] += part[off + j];
+                    }
                 }
             }
-        }
+            acc
+        } else if n_samples >= 32 {
+            // Very wide cohort: bounded memory (single shared panel) + row-parallel BLIS 6x6.
+            use rayon::prelude::*;
+            let mut acc = vec![0.0f64; n_samples * n_samples];
+            let bk_cap = BK.min(m);
+            let mut panel = vec![0.0f64; n_p * 6 * bk_cap];
+            for (ci, chunk) in poly_rows.chunks(BK).enumerate() {
+                let bk = chunk.len();
+                let stride = 6 * bk;
+                let pw = &mut panel[..n_p * stride];
+                pack_grm_panel_6(dosages, n_samples, chunk, pw, any_missing);
+                let pw_ro: &[f64] = pw;
+                let first = ci == 0;
+                acc.par_chunks_mut(6 * n_samples)
+                    .enumerate()
+                    .for_each(|(ib, out_rows)| {
+                        let i0 = ib * 6;
+                        let pa = &pw_ro[ib * stride..(ib + 1) * stride];
+                        for jb in ib..n_p {
+                            let j0 = jb * 6;
+                            let pb = &pw_ro[jb * stride..(jb + 1) * stride];
+                            // SAFETY: `pa`/`pb` have length `6 * bk` and `out_rows` covers `i0..min(i0+6, n_samples)`.
+                            unsafe {
+                                crate::blis_6x6_neon(
+                                    pa.as_ptr(),
+                                    pb.as_ptr(),
+                                    bk,
+                                    out_rows.as_mut_ptr().add(j0),
+                                    n_samples,
+                                    i0,
+                                    j0,
+                                    n_samples,
+                                    first,
+                                );
+                            }
+                        }
+                    });
+            }
+            acc
+        } else {
+            run_range(&poly_rows)
+        };
+        #[cfg(not(feature = "parallel"))]
+        let res = run_range(&poly_rows);
+        res
     };
-    const S_STRIP: usize = 16;
-    #[cfg(feature = "parallel")]
-    if n_samples >= 32 {
-        use rayon::prelude::*;
-        w.par_chunks_mut(S_STRIP * m)
-            .enumerate()
-            .for_each(|(si, slice)| fill_strip(si * S_STRIP, slice));
-    } else {
-        for (si, slice) in w.chunks_mut(S_STRIP * m).enumerate() {
-            fill_strip(si * S_STRIP, slice);
+
+    #[cfg(not(target_arch = "aarch64"))]
+    let mut out = {
+        const BK: usize = 256;
+        let bk_cap = BK.min(m);
+        let mut acc = vec![0.0f64; n_samples * n_samples];
+        let mut panel = vec![0.0f64; n_samples * bk_cap];
+        const S_STRIP: usize = 16;
+        for chunk in poly_rows.chunks(BK) {
+            let bk = chunk.len();
+            let pw = &mut panel[..n_samples * bk];
+            let fill_strip = |s0: usize, out_slice: &mut [f64]| {
+                let slen = out_slice.len() / bk;
+                if any_missing {
+                    for (col, &(v, lut)) in chunk.iter().enumerate() {
+                        let row = &dosages[v * n_samples + s0..v * n_samples + s0 + slen];
+                        for (k, &g) in row.iter().enumerate() {
+                            out_slice[k * bk + col] = lut[(g as u8).min(3) as usize];
+                        }
+                    }
+                } else {
+                    for (col, &(v, lut)) in chunk.iter().enumerate() {
+                        let row = &dosages[v * n_samples + s0..v * n_samples + s0 + slen];
+                        for (k, &g) in row.iter().enumerate() {
+                            out_slice[k * bk + col] = lut[(g as u8 & 3) as usize];
+                        }
+                    }
+                }
+            };
+            #[cfg(feature = "parallel")]
+            if n_samples >= 32 {
+                use rayon::prelude::*;
+                pw.par_chunks_mut(S_STRIP * bk)
+                    .enumerate()
+                    .for_each(|(si, slice)| fill_strip(si * S_STRIP, slice));
+            } else {
+                for (si, slice) in pw.chunks_mut(S_STRIP * bk).enumerate() {
+                    fill_strip(si * S_STRIP, slice);
+                }
+            }
+            #[cfg(not(feature = "parallel"))]
+            for (si, slice) in pw.chunks_mut(S_STRIP * bk).enumerate() {
+                fill_strip(si * S_STRIP, slice);
+            }
+            crate::sym_gram_row_panel_accum(pw, bk, 0, bk, n_samples, &mut acc, true);
         }
+        acc
+    };
+
+    for i in 0..n_samples {
+        for j in (i + 1)..n_samples {
+            let v = out[i * n_samples + j] * inv_denom;
+            out[i * n_samples + j] = v;
+            out[j * n_samples + i] = v;
+        }
+        out[i * n_samples + i] *= inv_denom;
     }
-    #[cfg(not(feature = "parallel"))]
-    for (si, slice) in w.chunks_mut(S_STRIP * m).enumerate() {
-        fill_strip(si * S_STRIP, slice);
-    }
-    Ok(symmetric_gram(&w, n_samples, m, inv_denom))
+    Ok(out)
 }
 
 /// Runtime-dispatched hardware `POPCNT` fast path for complete KING pairs on `x86_64`.

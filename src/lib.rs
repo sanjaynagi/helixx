@@ -455,14 +455,250 @@ pub(crate) unsafe fn gram_tile_4x4_dispatch(
     gram_tile_4x4(r0, r1, r2, r3, c0, c1, c2, c3)
 }
 
-/// Symmetric Gram matrix `W * W^T` (`n_rows x n_rows`, scaled by `scale`) for row-major
-/// `W` of shape `(n_rows, n_cols)`, using an outer `BK = 256` packed panel (eliminating DRAM
-/// and TLB thrashing on wide cohorts), `4x4` dual-lane / runtime-dispatched AVX2+FMA or
-/// AVX-512F microkernels, and optional `rayon`.
-pub(crate) fn symmetric_gram(w: &[f64], n_rows: usize, n_cols: usize, scale: f64) -> Vec<f64> {
-    const BK: usize = 256;
-    let mut out = vec![0.0f64; n_rows * n_rows];
+/// ARM64 NEON 2×2-transposed panel packer: packs `w[i0..i0+6, k0..k0+bk]` into
+/// a contiguous 6-wide K-major micro-panel `[bk][6]` with zero-padded tail rows.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn pack_panel_6_neon(
+    w: &[f64],
+    n_rows: usize,
+    n_cols: usize,
+    i0: usize,
+    k0: usize,
+    bk: usize,
+    dst: &mut [f64],
+) {
+    use std::arch::aarch64::*;
+    let wp = w.as_ptr();
+    let dp = dst.as_mut_ptr();
+    // SAFETY: callers guarantee `w.len() >= n_rows * n_cols`, `k0 + bk <= n_cols`,
+    // and `dst.len() >= bk * 6`.
+    unsafe {
+        if i0 + 6 <= n_rows {
+            let mut k = 0usize;
+            while k + 3 < bk {
+                let pd0 = dp.add(k * 6);
+                let pd1 = dp.add((k + 1) * 6);
+                let pd2 = dp.add((k + 2) * 6);
+                let pd3 = dp.add((k + 3) * 6);
+                for pr in 0..3 {
+                    let r = i0 + pr * 2;
+                    let r0p = wp.add(r * n_cols + k0 + k);
+                    let r1p = wp.add((r + 1) * n_cols + k0 + k);
+                    let a0 = vld1q_f64(r0p);
+                    let a1 = vld1q_f64(r0p.add(2));
+                    let b0 = vld1q_f64(r1p);
+                    let b1 = vld1q_f64(r1p.add(2));
+                    vst1q_f64(pd0.add(pr * 2), vtrn1q_f64(a0, b0));
+                    vst1q_f64(pd1.add(pr * 2), vtrn2q_f64(a0, b0));
+                    vst1q_f64(pd2.add(pr * 2), vtrn1q_f64(a1, b1));
+                    vst1q_f64(pd3.add(pr * 2), vtrn2q_f64(a1, b1));
+                }
+                k += 4;
+            }
+            while k + 1 < bk {
+                let pd0 = dp.add(k * 6);
+                let pd1 = dp.add((k + 1) * 6);
+                for pr in 0..3 {
+                    let r = i0 + pr * 2;
+                    let v0 = vld1q_f64(wp.add(r * n_cols + k0 + k));
+                    let v1 = vld1q_f64(wp.add((r + 1) * n_cols + k0 + k));
+                    vst1q_f64(pd0.add(pr * 2), vtrn1q_f64(v0, v1));
+                    vst1q_f64(pd1.add(pr * 2), vtrn2q_f64(v0, v1));
+                }
+                k += 2;
+            }
+            if k < bk {
+                let pd = dp.add(k * 6);
+                for r in 0..6 {
+                    *pd.add(r) = *wp.add((i0 + r) * n_cols + k0 + k);
+                }
+            }
+        } else {
+            let valid = n_rows - i0;
+            for k in 0..bk {
+                let pd = dp.add(k * 6);
+                for r in 0..valid {
+                    *pd.add(r) = *wp.add((i0 + r) * n_cols + k0 + k);
+                }
+                for r in valid..6 {
+                    *pd.add(r) = 0.0;
+                }
+            }
+        }
+    }
+}
 
+/// Evolved ARM64 NEON BLIS `6x6` outer-product microkernel (`vfmaq_laneq_f64`, 18 vector
+/// accumulators + 6 loads = 24/32 NEON registers, 3.0 FMAs/load, 4× K-unrolled).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn blis_6x6_neon(
+    mut pa: *const f64,
+    mut pb: *const f64,
+    bk: usize,
+    dst: *mut f64,
+    ldc: usize,
+    i0: usize,
+    j0: usize,
+    n_rows: usize,
+    first: bool,
+) {
+    use std::arch::aarch64::*;
+    // SAFETY: caller guarantees `pa` and `pb` point to `bk * 6` contiguous `f64`s,
+    // and `dst` points to `(i0, j0)` within an `n_rows x ldc` upper-triangle buffer.
+    unsafe {
+        let z = vdupq_n_f64(0.0);
+        let (mut c00, mut c01, mut c02) = (z, z, z);
+        let (mut c10, mut c11, mut c12) = (z, z, z);
+        let (mut c20, mut c21, mut c22) = (z, z, z);
+        let (mut c30, mut c31, mut c32) = (z, z, z);
+        let (mut c40, mut c41, mut c42) = (z, z, z);
+        let (mut c50, mut c51, mut c52) = (z, z, z);
+
+        macro_rules! step {
+            () => {{
+                let b0 = vld1q_f64(pb);
+                let b1 = vld1q_f64(pb.add(2));
+                let b2 = vld1q_f64(pb.add(4));
+                let a01 = vld1q_f64(pa);
+                let a23 = vld1q_f64(pa.add(2));
+                let a45 = vld1q_f64(pa.add(4));
+                c00 = vfmaq_laneq_f64(c00, b0, a01, 0);
+                c01 = vfmaq_laneq_f64(c01, b1, a01, 0);
+                c02 = vfmaq_laneq_f64(c02, b2, a01, 0);
+                c10 = vfmaq_laneq_f64(c10, b0, a01, 1);
+                c11 = vfmaq_laneq_f64(c11, b1, a01, 1);
+                c12 = vfmaq_laneq_f64(c12, b2, a01, 1);
+                c20 = vfmaq_laneq_f64(c20, b0, a23, 0);
+                c21 = vfmaq_laneq_f64(c21, b1, a23, 0);
+                c22 = vfmaq_laneq_f64(c22, b2, a23, 0);
+                c30 = vfmaq_laneq_f64(c30, b0, a23, 1);
+                c31 = vfmaq_laneq_f64(c31, b1, a23, 1);
+                c32 = vfmaq_laneq_f64(c32, b2, a23, 1);
+                c40 = vfmaq_laneq_f64(c40, b0, a45, 0);
+                c41 = vfmaq_laneq_f64(c41, b1, a45, 0);
+                c42 = vfmaq_laneq_f64(c42, b2, a45, 0);
+                c50 = vfmaq_laneq_f64(c50, b0, a45, 1);
+                c51 = vfmaq_laneq_f64(c51, b1, a45, 1);
+                c52 = vfmaq_laneq_f64(c52, b2, a45, 1);
+                pa = pa.add(6);
+                pb = pb.add(6);
+            }};
+        }
+
+        let mut k = bk;
+        while k >= 4 {
+            step!();
+            step!();
+            step!();
+            step!();
+            k -= 4;
+        }
+        while k > 0 {
+            step!();
+            k -= 1;
+        }
+
+        let acc = [
+            [c00, c01, c02],
+            [c10, c11, c12],
+            [c20, c21, c22],
+            [c30, c31, c32],
+            [c40, c41, c42],
+            [c50, c51, c52],
+        ];
+        if i0 + 6 <= j0 && j0 + 6 <= n_rows && i0 + 6 <= n_rows {
+            for (r, row_v) in acc.iter().enumerate() {
+                let p = dst.add(r * ldc);
+                if first {
+                    vst1q_f64(p, row_v[0]);
+                    vst1q_f64(p.add(2), row_v[1]);
+                    vst1q_f64(p.add(4), row_v[2]);
+                } else {
+                    vst1q_f64(p, vaddq_f64(vld1q_f64(p), row_v[0]));
+                    vst1q_f64(p.add(2), vaddq_f64(vld1q_f64(p.add(2)), row_v[1]));
+                    vst1q_f64(p.add(4), vaddq_f64(vld1q_f64(p.add(4)), row_v[2]));
+                }
+            }
+        } else {
+            let mut tmp = [0.0f64; 6];
+            let r_max = (n_rows - i0).min(6);
+            for (r, row_v) in acc.iter().take(r_max).enumerate() {
+                vst1q_f64(tmp.as_mut_ptr(), row_v[0]);
+                vst1q_f64(tmp.as_mut_ptr().add(2), row_v[1]);
+                vst1q_f64(tmp.as_mut_ptr().add(4), row_v[2]);
+                let c_start = (i0 + r).saturating_sub(j0);
+                let c_end = (n_rows - j0).min(6);
+                if c_start < c_end {
+                    let p = dst.add(r * ldc);
+                    if first {
+                        for (c, &v) in tmp.iter().enumerate().take(c_end).skip(c_start) {
+                            *p.add(c) = v;
+                        }
+                    } else {
+                        for (c, &v) in tmp.iter().enumerate().take(c_end).skip(c_start) {
+                            *p.add(c) += v;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Accumulate `panel * panel^T` (upper triangle) from a 6-wide K-major packed panel
+/// `[n_p][bk][6]` into row-major `out` (`n_rows x n_rows`) on `aarch64`.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn sym_gram_6x6_panel_accum_serial(
+    panel: &[f64],
+    n_rows: usize,
+    bk: usize,
+    out: &mut [f64],
+    first: bool,
+) {
+    let n_p = n_rows.div_ceil(6);
+    let stride = 6 * bk;
+    for ib in 0..n_p {
+        let i0 = ib * 6;
+        let pa = &panel[ib * stride..(ib + 1) * stride];
+        let out_rows = &mut out[i0 * n_rows..];
+        for jb in ib..n_p {
+            let j0 = jb * 6;
+            let pb = &panel[jb * stride..(jb + 1) * stride];
+            // SAFETY: `pa` and `pb` each have length `bk * 6`, and `out_rows[j0..]`
+            // covers rows `i0..min(i0+6, n_rows)` and columns `j0..min(j0+6, n_rows)`.
+            unsafe {
+                blis_6x6_neon(
+                    pa.as_ptr(),
+                    pb.as_ptr(),
+                    bk,
+                    out_rows.as_mut_ptr().add(j0),
+                    n_rows,
+                    i0,
+                    j0,
+                    n_rows,
+                    first,
+                );
+            }
+        }
+    }
+}
+
+/// Accumulate `pw * pw^T` (upper triangle) from a row-major `(n_rows, bk)` panel into
+/// row-major `out` (`n_rows x n_rows`) on non-`aarch64` targets (runtime-dispatched
+/// AVX-512F / AVX2+FMA on `x86_64`, portable dual-lane `4x4` elsewhere).
+#[cfg(not(target_arch = "aarch64"))]
+pub(crate) fn sym_gram_row_panel_accum(
+    pw: &[f64],
+    stride: usize,
+    k_off: usize,
+    bk: usize,
+    n_rows: usize,
+    out: &mut [f64],
+    parallel: bool,
+) {
     #[cfg(target_arch = "x86_64")]
     let (use_avx512, use_avx2) = (
         is_x86_feature_detected!("avx512f"),
@@ -471,134 +707,228 @@ pub(crate) fn symmetric_gram(w: &[f64], n_rows: usize, n_cols: usize, scale: f64
     #[cfg(not(target_arch = "x86_64"))]
     let (use_avx512, use_avx2) = (false, false);
 
-    // For wide matrices (`n_cols > BK`), pack one contiguous `(n_rows, bk)` panel per `k0`
-    // (`1000 x 256 x 8 B = 2 MB` — fits in L3 cache across all threads and eliminates TLB misses).
-    let use_panel = n_cols > BK && n_rows >= 16;
-    let mut panel = if use_panel {
-        vec![0.0f64; n_rows * BK]
-    } else {
-        Vec::new()
+    let compute_block = |i0: usize, block_len: usize, out_rows: &mut [f64]| {
+        if block_len == 4 {
+            #[cfg(target_arch = "x86_64")]
+            if use_avx512 {
+                // SAFETY: runtime-checked `avx512f` above.
+                unsafe {
+                    gram_block_4_avx512(pw, stride, k_off, bk, n_rows, i0, out_rows);
+                }
+                return;
+            } else if use_avx2 {
+                // SAFETY: runtime-checked `avx2` + `fma` above.
+                unsafe {
+                    gram_block_4_avx2(pw, stride, k_off, bk, n_rows, i0, out_rows);
+                }
+                return;
+            }
+            let _ = (use_avx512, use_avx2);
+            let r0 = &pw[i0 * stride + k_off..i0 * stride + k_off + bk];
+            let r1 = &pw[(i0 + 1) * stride + k_off..(i0 + 1) * stride + k_off + bk];
+            let r2 = &pw[(i0 + 2) * stride + k_off..(i0 + 2) * stride + k_off + bk];
+            let r3 = &pw[(i0 + 3) * stride + k_off..(i0 + 3) * stride + k_off + bk];
+            let mut j = i0;
+            while j + 3 < n_rows {
+                let c0 = &pw[j * stride + k_off..j * stride + k_off + bk];
+                let c1 = &pw[(j + 1) * stride + k_off..(j + 1) * stride + k_off + bk];
+                let c2 = &pw[(j + 2) * stride + k_off..(j + 2) * stride + k_off + bk];
+                let c3 = &pw[(j + 3) * stride + k_off..(j + 3) * stride + k_off + bk];
+                let acc = gram_tile_4x4(r0, r1, r2, r3, c0, c1, c2, c3);
+                for (r, row_acc) in acc.iter().enumerate() {
+                    for (c, &val) in row_acc.iter().enumerate() {
+                        if j + c >= i0 + r {
+                            out_rows[r * n_rows + j + c] += val;
+                        }
+                    }
+                }
+                j += 4;
+            }
+            while j < n_rows {
+                let rj = &pw[j * stride + k_off..j * stride + k_off + bk];
+                for r in 0..4 {
+                    if j >= i0 + r {
+                        let ri = &pw[(i0 + r) * stride + k_off..(i0 + r) * stride + k_off + bk];
+                        out_rows[r * n_rows + j] += dot_f64(ri, rj);
+                    }
+                }
+                j += 1;
+            }
+        } else {
+            for r in 0..block_len {
+                let i = i0 + r;
+                let ri = &pw[i * stride + k_off..i * stride + k_off + bk];
+                let dst = &mut out_rows[r * n_rows..(r + 1) * n_rows];
+                for (j, slot) in dst.iter_mut().enumerate().skip(i) {
+                    let rj = &pw[j * stride + k_off..j * stride + k_off + bk];
+                    *slot += dot_f64(ri, rj);
+                }
+            }
+        }
     };
 
-    let mut k0 = 0usize;
-    while k0 < n_cols {
-        let bk = (n_cols - k0).min(BK);
-        let (pw, stride): (&[f64], usize) = if use_panel {
+    #[cfg(feature = "parallel")]
+    if parallel && n_rows >= 32 {
+        use rayon::prelude::*;
+        out.par_chunks_mut(4 * n_rows)
+            .enumerate()
+            .for_each(|(blk, slice)| {
+                let i0 = blk * 4;
+                let len = (n_rows - i0).min(4);
+                compute_block(i0, len, slice);
+            });
+        return;
+    }
+    let _ = parallel;
+    let mut i0 = 0usize;
+    while i0 < n_rows {
+        let len = (n_rows - i0).min(4);
+        compute_block(i0, len, &mut out[i0 * n_rows..(i0 + len) * n_rows]);
+        i0 += len;
+    }
+}
+
+/// Symmetric Gram matrix `W * W^T` (`n_rows x n_rows`, scaled by `scale`) for row-major
+/// `W` of shape `(n_rows, n_cols)`, using BLIS `6x6` NEON outer-product panels on `aarch64`,
+/// runtime-dispatched AVX-512F / AVX2+FMA on `x86_64`, and optional `rayon`.
+pub(crate) fn symmetric_gram(w: &[f64], n_rows: usize, n_cols: usize, scale: f64) -> Vec<f64> {
+    let mut out = vec![0.0f64; n_rows * n_rows];
+    if n_rows == 0 || n_cols == 0 {
+        return out;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        const BK: usize = 512;
+        let n_p = n_rows.div_ceil(6);
+        let bk_cap = BK.min(n_cols);
+        let mut panel = vec![0.0f64; n_p * 6 * bk_cap];
+        #[cfg(feature = "parallel")]
+        let use_par =
+            n_p >= 8 && (n_rows as u128) * (n_rows as u128) * (n_cols as u128) >= 2_000_000;
+
+        let mut k0 = 0usize;
+        while k0 < n_cols {
+            let bk = (n_cols - k0).min(bk_cap);
+            let first = k0 == 0;
+            let stride = 6 * bk;
+            let pw = &mut panel[..n_p * stride];
             #[cfg(feature = "parallel")]
-            if n_rows >= 256 {
+            if use_par {
                 use rayon::prelude::*;
-                panel[..n_rows * bk]
-                    .par_chunks_mut(bk)
+                pw.par_chunks_mut(stride)
                     .enumerate()
-                    .for_each(|(r, dst)| {
-                        dst.copy_from_slice(&w[r * n_cols + k0..r * n_cols + k0 + bk]);
+                    .for_each(|(blk, dst)| {
+                        // SAFETY: `blk * 6 < n_rows`, `k0 + bk <= n_cols`, `dst.len() == 6 * bk`.
+                        unsafe {
+                            pack_panel_6_neon(w, n_rows, n_cols, blk * 6, k0, bk, dst);
+                        }
+                    });
+                let pw_ro: &[f64] = pw;
+                out.par_chunks_mut(6 * n_rows)
+                    .enumerate()
+                    .for_each(|(ib, out_rows)| {
+                        let i0 = ib * 6;
+                        let pa = &pw_ro[ib * stride..(ib + 1) * stride];
+                        for jb in ib..n_p {
+                            let j0 = jb * 6;
+                            let pb = &pw_ro[jb * stride..(jb + 1) * stride];
+                            // SAFETY: `pa`/`pb` have length `6 * bk` and `out_rows` covers `i0..min(i0+6, n_rows)`.
+                            unsafe {
+                                blis_6x6_neon(
+                                    pa.as_ptr(),
+                                    pb.as_ptr(),
+                                    bk,
+                                    out_rows.as_mut_ptr().add(j0),
+                                    n_rows,
+                                    i0,
+                                    j0,
+                                    n_rows,
+                                    first,
+                                );
+                            }
+                        }
                     });
             } else {
+                for blk in 0..n_p {
+                    // SAFETY: `blk * 6 < n_rows`, `k0 + bk <= n_cols`.
+                    unsafe {
+                        pack_panel_6_neon(
+                            w,
+                            n_rows,
+                            n_cols,
+                            blk * 6,
+                            k0,
+                            bk,
+                            &mut pw[blk * stride..(blk + 1) * stride],
+                        );
+                    }
+                }
+                sym_gram_6x6_panel_accum_serial(pw, n_rows, bk, &mut out, first);
+            }
+            #[cfg(not(feature = "parallel"))]
+            {
+                for blk in 0..n_p {
+                    // SAFETY: `blk * 6 < n_rows`, `k0 + bk <= n_cols`.
+                    unsafe {
+                        pack_panel_6_neon(
+                            w,
+                            n_rows,
+                            n_cols,
+                            blk * 6,
+                            k0,
+                            bk,
+                            &mut pw[blk * stride..(blk + 1) * stride],
+                        );
+                    }
+                }
+                sym_gram_6x6_panel_accum_serial(pw, n_rows, bk, &mut out, first);
+            }
+            k0 += bk;
+        }
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        const BK: usize = 256;
+        let use_panel = n_cols > BK && n_rows >= 16;
+        let mut panel = if use_panel {
+            vec![0.0f64; n_rows * BK]
+        } else {
+            Vec::new()
+        };
+        let mut k0 = 0usize;
+        while k0 < n_cols {
+            let bk = (n_cols - k0).min(BK);
+            let (pw, stride): (&[f64], usize) = if use_panel {
+                #[cfg(feature = "parallel")]
+                if n_rows >= 256 {
+                    use rayon::prelude::*;
+                    panel[..n_rows * bk]
+                        .par_chunks_mut(bk)
+                        .enumerate()
+                        .for_each(|(r, dst)| {
+                            dst.copy_from_slice(&w[r * n_cols + k0..r * n_cols + k0 + bk]);
+                        });
+                } else {
+                    for r in 0..n_rows {
+                        panel[r * bk..(r + 1) * bk]
+                            .copy_from_slice(&w[r * n_cols + k0..r * n_cols + k0 + bk]);
+                    }
+                }
+                #[cfg(not(feature = "parallel"))]
                 for r in 0..n_rows {
                     panel[r * bk..(r + 1) * bk]
                         .copy_from_slice(&w[r * n_cols + k0..r * n_cols + k0 + bk]);
                 }
-            }
-            #[cfg(not(feature = "parallel"))]
-            for r in 0..n_rows {
-                panel[r * bk..(r + 1) * bk]
-                    .copy_from_slice(&w[r * n_cols + k0..r * n_cols + k0 + bk]);
-            }
-            (&panel[..n_rows * bk], bk)
-        } else {
-            (w, n_cols)
-        };
-        let k_off = if use_panel { 0 } else { k0 };
-
-        let compute_block = |i0: usize, block_len: usize, out_rows: &mut [f64]| {
-            if block_len == 4 {
-                #[cfg(target_arch = "x86_64")]
-                if use_avx512 {
-                    // SAFETY: runtime-checked `avx512f` above.
-                    unsafe {
-                        gram_block_4_avx512(pw, stride, k_off, bk, n_rows, i0, out_rows);
-                    }
-                    return;
-                } else if use_avx2 {
-                    // SAFETY: runtime-checked `avx2` + `fma` above.
-                    unsafe {
-                        gram_block_4_avx2(pw, stride, k_off, bk, n_rows, i0, out_rows);
-                    }
-                    return;
-                }
-                let _ = (use_avx512, use_avx2);
-                let r0 = &pw[i0 * stride + k_off..i0 * stride + k_off + bk];
-                let r1 = &pw[(i0 + 1) * stride + k_off..(i0 + 1) * stride + k_off + bk];
-                let r2 = &pw[(i0 + 2) * stride + k_off..(i0 + 2) * stride + k_off + bk];
-                let r3 = &pw[(i0 + 3) * stride + k_off..(i0 + 3) * stride + k_off + bk];
-                let mut j = i0;
-                while j + 3 < n_rows {
-                    let c0 = &pw[j * stride + k_off..j * stride + k_off + bk];
-                    let c1 = &pw[(j + 1) * stride + k_off..(j + 1) * stride + k_off + bk];
-                    let c2 = &pw[(j + 2) * stride + k_off..(j + 2) * stride + k_off + bk];
-                    let c3 = &pw[(j + 3) * stride + k_off..(j + 3) * stride + k_off + bk];
-                    let acc = gram_tile_4x4(r0, r1, r2, r3, c0, c1, c2, c3);
-                    for (r, row_acc) in acc.iter().enumerate() {
-                        for (c, &val) in row_acc.iter().enumerate() {
-                            if j + c >= i0 + r {
-                                out_rows[r * n_rows + j + c] += val;
-                            }
-                        }
-                    }
-                    j += 4;
-                }
-                while j < n_rows {
-                    let rj = &pw[j * stride + k_off..j * stride + k_off + bk];
-                    for r in 0..4 {
-                        if j >= i0 + r {
-                            let ri = &pw[(i0 + r) * stride + k_off..(i0 + r) * stride + k_off + bk];
-                            out_rows[r * n_rows + j] += dot_f64(ri, rj);
-                        }
-                    }
-                    j += 1;
-                }
+                (&panel[..n_rows * bk], bk)
             } else {
-                for r in 0..block_len {
-                    let i = i0 + r;
-                    let ri = &pw[i * stride + k_off..i * stride + k_off + bk];
-                    let dst = &mut out_rows[r * n_rows..(r + 1) * n_rows];
-                    for (j, slot) in dst.iter_mut().enumerate().skip(i) {
-                        let rj = &pw[j * stride + k_off..j * stride + k_off + bk];
-                        *slot += dot_f64(ri, rj);
-                    }
-                }
-            }
-        };
-
-        #[cfg(feature = "parallel")]
-        if n_rows >= 32 {
-            use rayon::prelude::*;
-            out.par_chunks_mut(4 * n_rows)
-                .enumerate()
-                .for_each(|(blk, slice)| {
-                    let i0 = blk * 4;
-                    let len = (n_rows - i0).min(4);
-                    compute_block(i0, len, slice);
-                });
-        } else {
-            let mut i0 = 0usize;
-            while i0 < n_rows {
-                let len = (n_rows - i0).min(4);
-                compute_block(i0, len, &mut out[i0 * n_rows..(i0 + len) * n_rows]);
-                i0 += len;
-            }
+                (w, n_cols)
+            };
+            let k_off = if use_panel { 0 } else { k0 };
+            sym_gram_row_panel_accum(pw, stride, k_off, bk, n_rows, &mut out, true);
+            k0 += bk;
         }
-        #[cfg(not(feature = "parallel"))]
-        {
-            let mut i0 = 0usize;
-            while i0 < n_rows {
-                let len = (n_rows - i0).min(4);
-                compute_block(i0, len, &mut out[i0 * n_rows..(i0 + len) * n_rows]);
-                i0 += len;
-            }
-        }
-
-        k0 += bk;
     }
 
     for i in 0..n_rows {

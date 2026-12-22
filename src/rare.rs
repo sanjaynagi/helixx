@@ -481,7 +481,7 @@ pub fn skat_test(
     let q_stat = score_sq / sigma2;
     // `Z` is row-major `(kept, n_samples)` so `symmetric_gram` yields the exact `(kept, kept)` kernel.
     let gram = symmetric_gram(&z, kept, n_samples, 1.0);
-    let (evals, _) = pca::sym_eigen(gram, kept);
+    let evals = pca::sym_eigenvalues_only(gram, kept);
     let pval = weighted_chi2_pvalue(q_stat, &evals);
     Ok(SetTestResult {
         n_variants: kept,
@@ -527,21 +527,20 @@ pub fn scan_genes(
     let df_burden = (n_samples - rank - 1) as f64;
     let sigma2_skat = y_ss / (n_samples - rank) as f64;
 
-    let mut out = Vec::new();
-    for feat in features {
+    let eval_feat = |feat: &Feature| -> Result<Option<GeneTestResult>> {
         if feat.contig != contig {
-            continue;
+            return Ok(None);
         }
         let s = positions.partition_point(|&p| p < feat.start);
         let e = positions.partition_point(|&p| p <= feat.end);
         if e <= s {
-            continue;
+            return Ok(None);
         }
         let sub_g = &dosages[s * n_samples..e * n_samples];
         let sub_m = e - s;
         let (z, kept) = build_rare_z(sub_g, sub_m, n_samples, &q_cols, None, maf_max)?;
         if kept == 0 {
-            continue;
+            return Ok(None);
         }
         // Burden from shared `z`
         let mut burden_col = vec![0.0f64; n_samples];
@@ -580,7 +579,7 @@ pub fn scan_genes(
                 p_value: pval,
             }
         };
-        // SKAT from shared `z`
+        // SKAT from shared `z` (eigenvalues-only solver skips all eigenvector work!)
         let skat = if sigma2_skat <= 0.0 {
             SetTestResult {
                 n_variants: kept,
@@ -597,7 +596,7 @@ pub fn scan_genes(
             }
             let q_stat = score_sq / sigma2_skat;
             let gram = symmetric_gram(&z, kept, n_samples, 1.0);
-            let (evals, _) = pca::sym_eigen(gram, kept);
+            let evals = pca::sym_eigenvalues_only(gram, kept);
             let pval = weighted_chi2_pvalue(q_stat, &evals);
             SetTestResult {
                 n_variants: kept,
@@ -613,7 +612,7 @@ pub fn scan_genes(
             .or_else(|| feat.gene_id())
             .unwrap_or(".")
             .to_owned();
-        out.push(GeneTestResult {
+        Ok(Some(GeneTestResult {
             gene_id,
             contig: feat.contig.clone(),
             start: feat.start,
@@ -621,7 +620,22 @@ pub fn scan_genes(
             burden,
             skat,
             acat_p,
-        });
-    }
-    Ok(out)
+        }))
+    };
+
+    #[cfg(feature = "parallel")]
+    let results: Vec<Option<GeneTestResult>> = if features.len() >= 4 {
+        use rayon::prelude::*;
+        features
+            .par_iter()
+            .map(eval_feat)
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        features.iter().map(eval_feat).collect::<Result<Vec<_>>>()?
+    };
+    #[cfg(not(feature = "parallel"))]
+    let results: Vec<Option<GeneTestResult>> =
+        features.iter().map(eval_feat).collect::<Result<Vec<_>>>()?;
+
+    Ok(results.into_iter().flatten().collect())
 }

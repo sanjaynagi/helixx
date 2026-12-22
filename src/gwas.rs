@@ -536,6 +536,30 @@ fn orthonormalize_subset(covars: Option<&[f64]>, n_cov: usize, keep: &[usize]) -
     cols
 }
 
+/// 8-way unrolled dot product between an `i8` dosage row and an `f64` vector.
+#[inline]
+fn dot_i8_f64(g: &[i8], v: &[f64]) -> f64 {
+    let (gc, gt) = g.as_chunks::<8>();
+    let (vc, vt) = v.as_chunks::<8>();
+    let (mut s0, mut s1, mut s2, mut s3, mut s4, mut s5, mut s6, mut s7) =
+        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    for (x, y) in gc.iter().zip(vc) {
+        s0 += f64::from(x[0]) * y[0];
+        s1 += f64::from(x[1]) * y[1];
+        s2 += f64::from(x[2]) * y[2];
+        s3 += f64::from(x[3]) * y[3];
+        s4 += f64::from(x[4]) * y[4];
+        s5 += f64::from(x[5]) * y[5];
+        s6 += f64::from(x[6]) * y[6];
+        s7 += f64::from(x[7]) * y[7];
+    }
+    let mut sum = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7));
+    for (&x, &y) in gt.iter().zip(vt) {
+        sum += f64::from(x) * y;
+    }
+    sum
+}
+
 /// Exact Frisch-Waugh-Lovell (FWL) linear regression GWAS across one or more phenotypes.
 ///
 /// * `dosages`: row-major `(n_variants, n_samples)` diploid dosages (`0, 1, 2`, negative = missing)
@@ -590,146 +614,207 @@ pub fn gwas_linear(
         y_ss.push(ss);
     }
 
-    type VariantOlsRow = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, u64, f64);
-    let eval_variant = |v: usize| -> Result<VariantOlsRow> {
-        let row = &dosages[v * n_samples..(v + 1) * n_samples];
-        let mut betas = vec![f64::NAN; n_traits];
-        let mut ses = vec![f64::NAN; n_traits];
-        let mut ts = vec![f64::NAN; n_traits];
-        let mut ps = vec![f64::NAN; n_traits];
+    let total = n_variants * n_traits;
+    let mut beta = vec![f64::NAN; total];
+    let mut se = vec![f64::NAN; total];
+    let mut t_stat = vec![f64::NAN; total];
+    let mut p_value = vec![f64::NAN; total];
+    let mut n_called = vec![0u64; n_variants];
+    let mut af = vec![f64::NAN; n_variants];
 
-        let mut called = 0u64;
-        let mut sum_g = 0.0f64;
-        for &g in row {
-            if g > 2 {
+    let eval_chunk = |v_start: usize,
+                      b_s: &mut [f64],
+                      se_s: &mut [f64],
+                      t_s: &mut [f64],
+                      p_s: &mut [f64],
+                      nc_s: &mut [u64],
+                      af_s: &mut [f64]|
+     -> Result<()> {
+        let mut g_scratch = Vec::new();
+        let mut keep = Vec::new();
+        let mut yt = Vec::new();
+        let mut qtg = vec![0.0f64; rank];
+        let count_v = nc_s.len();
+        for lv in 0..count_v {
+            let v = v_start + lv;
+            let row = &dosages[v * n_samples..(v + 1) * n_samples];
+            let mut called = 0u64;
+            let mut sum_g = 0u64;
+            let mut sum_g2 = 0u64;
+            let mut invalid = 0u8;
+            for &g in row {
+                let gu = g as u8;
+                invalid |= u8::from(g > 2);
+                let ok = u8::from(gu <= 2);
+                let gv = u64::from(gu & 3) * u64::from(ok);
+                called += u64::from(ok);
+                sum_g += gv;
+                sum_g2 += gv * gv;
+            }
+            if invalid != 0 {
                 return Err("gwas_linear expects diploid dosages in 0, 1, 2, or <0".into());
             }
-            if g >= 0 {
-                called += 1;
-                sum_g += g as f64;
-            }
-        }
-        let af = if called > 0 {
-            sum_g / (2.0 * called as f64)
-        } else {
-            f64::NAN
-        };
-        if called as usize == n_samples {
-            // Fast complete-cohort FWL path.
-            let mut g_perp: Vec<f64> = row.iter().map(|&g| g as f64).collect();
-            for q in &q_cols {
-                let proj = dot_f64(q, &g_perp);
-                for (gi, &qi) in g_perp.iter_mut().zip(q) {
-                    *gi -= proj * qi;
+            nc_s[lv] = called;
+            af_s[lv] = if called > 0 {
+                (sum_g as f64) / (2.0 * called as f64)
+            } else {
+                f64::NAN
+            };
+            let off = lv * n_traits;
+            if called as usize == n_samples {
+                // Pythagorean zero-allocation FWL on complete variants:
+                //   g_perp^T y_perp = g^T y_perp (since Q^T y_perp = 0)
+                //   ||g_perp||^2 = ||g||^2 - ||Q^T g||^2
+                // Falls back to explicit `g_perp` when near-collinear (`g_ss <= 1e-6 * sum_g2`).
+                let mut q_sq = 0.0f64;
+                for (c, q) in q_cols.iter().enumerate() {
+                    let dot = dot_i8_f64(row, q);
+                    qtg[c] = dot;
+                    q_sq += dot * dot;
                 }
-            }
-            let g_ss = dot_f64(&g_perp, &g_perp);
-            if g_ss > 1e-12 {
-                let inv_gss = 1.0 / g_ss;
-                for t in 0..n_traits {
-                    let gty = dot_f64(&g_perp, &y_perp[t]);
-                    let b = gty * inv_gss;
-                    let rss = (y_ss[t] - b * gty).max(0.0);
-                    let se = (rss / (df_complete_f * g_ss)).sqrt();
-                    let (tstat, pval) = if se > 0.0 {
-                        let ts_v = b / se;
-                        (ts_v, t_pvalue_two_sided(ts_v, df_complete_f))
-                    } else if b == 0.0 {
-                        (f64::NAN, f64::NAN)
-                    } else {
-                        (f64::INFINITY * b.signum(), 0.0)
-                    };
-                    betas[t] = b;
-                    ses[t] = se;
-                    ts[t] = tstat;
-                    ps[t] = pval;
-                }
-            }
-        } else if called as usize > 2 {
-            // Exact rank-safe FWL regression on non-missing samples (matches complete-cohort QR).
-            let keep: Vec<usize> = row
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &g)| (g >= 0).then_some(i))
-                .collect();
-            let q_sub = orthonormalize_subset(covars, n_cov, &keep);
-            let sub_rank = q_sub.len();
-            if keep.len() > sub_rank + 1 {
-                let df_f = (keep.len() - sub_rank - 1) as f64;
-                let mut g_perp: Vec<f64> = keep.iter().map(|&i| row[i] as f64).collect();
-                for q in &q_sub {
-                    let proj = dot_f64(q, &g_perp);
-                    for (gi, &qi) in g_perp.iter_mut().zip(q) {
-                        *gi -= proj * qi;
+                let g_sq_f = sum_g2 as f64;
+                let g_ss_pyth = g_sq_f - q_sq;
+                let use_explicit = sum_g2 > 0 && g_ss_pyth <= 1e-6 * g_sq_f;
+                let g_ss = if use_explicit {
+                    g_scratch.clear();
+                    g_scratch.extend(row.iter().map(|&g| f64::from(g)));
+                    for (c, q) in q_cols.iter().enumerate() {
+                        let proj = qtg[c];
+                        for (gi, &qi) in g_scratch.iter_mut().zip(q) {
+                            *gi -= proj * qi;
+                        }
                     }
-                }
-                let g_ss = dot_f64(&g_perp, &g_perp);
+                    // Second pass cleans any residual projection error near collinearity.
+                    for q in &q_cols {
+                        let proj = dot_f64(q, &g_scratch);
+                        for (gi, &qi) in g_scratch.iter_mut().zip(q) {
+                            *gi -= proj * qi;
+                        }
+                    }
+                    dot_f64(&g_scratch, &g_scratch)
+                } else {
+                    g_ss_pyth
+                };
                 if g_ss > 1e-12 {
                     let inv_gss = 1.0 / g_ss;
                     for t in 0..n_traits {
-                        let mut yt: Vec<f64> = keep.iter().map(|&i| y[i * n_traits + t]).collect();
-                        for q in &q_sub {
-                            let proj = dot_f64(q, &yt);
-                            for (yi, &qi) in yt.iter_mut().zip(q) {
-                                *yi -= proj * qi;
-                            }
-                        }
-                        let y_ss_t = dot_f64(&yt, &yt);
-                        let gty = dot_f64(&g_perp, &yt);
+                        let gty = if use_explicit {
+                            dot_f64(&g_scratch, &y_perp[t])
+                        } else {
+                            dot_i8_f64(row, &y_perp[t])
+                        };
                         let b = gty * inv_gss;
-                        let rss = (y_ss_t - b * gty).max(0.0);
-                        let se = (rss / (df_f * g_ss)).sqrt();
-                        let (tstat, pval) = if se > 0.0 {
-                            let ts_v = b / se;
-                            (ts_v, t_pvalue_two_sided(ts_v, df_f))
+                        let rss = (y_ss[t] - b * gty).max(0.0);
+                        let se_v = (rss / (df_complete_f * g_ss)).sqrt();
+                        let (tstat, pval) = if se_v > 0.0 {
+                            let ts_v = b / se_v;
+                            (ts_v, t_pvalue_two_sided(ts_v, df_complete_f))
                         } else if b == 0.0 {
                             (f64::NAN, f64::NAN)
                         } else {
                             (f64::INFINITY * b.signum(), 0.0)
                         };
-                        betas[t] = b;
-                        ses[t] = se;
-                        ts[t] = tstat;
-                        ps[t] = pval;
+                        b_s[off + t] = b;
+                        se_s[off + t] = se_v;
+                        t_s[off + t] = tstat;
+                        p_s[off + t] = pval;
+                    }
+                }
+            } else if called as usize > 2 {
+                keep.clear();
+                keep.extend(
+                    row.iter()
+                        .enumerate()
+                        .filter_map(|(i, &g)| (g >= 0).then_some(i)),
+                );
+                let q_sub = orthonormalize_subset(covars, n_cov, &keep);
+                let sub_rank = q_sub.len();
+                if keep.len() > sub_rank + 1 {
+                    let df_f = (keep.len() - sub_rank - 1) as f64;
+                    g_scratch.clear();
+                    g_scratch.extend(keep.iter().map(|&i| f64::from(row[i])));
+                    for q in &q_sub {
+                        let proj = dot_f64(q, &g_scratch);
+                        for (gi, &qi) in g_scratch.iter_mut().zip(q) {
+                            *gi -= proj * qi;
+                        }
+                    }
+                    let g_ss = dot_f64(&g_scratch, &g_scratch);
+                    if g_ss > 1e-12 {
+                        let inv_gss = 1.0 / g_ss;
+                        for t in 0..n_traits {
+                            yt.clear();
+                            yt.extend(keep.iter().map(|&i| y[i * n_traits + t]));
+                            for q in &q_sub {
+                                let proj = dot_f64(q, &yt);
+                                for (yi, &qi) in yt.iter_mut().zip(q) {
+                                    *yi -= proj * qi;
+                                }
+                            }
+                            let y_ss_t = dot_f64(&yt, &yt);
+                            let gty = dot_f64(&g_scratch, &yt);
+                            let b = gty * inv_gss;
+                            let rss = (y_ss_t - b * gty).max(0.0);
+                            let se_v = (rss / (df_f * g_ss)).sqrt();
+                            let (tstat, pval) = if se_v > 0.0 {
+                                let ts_v = b / se_v;
+                                (ts_v, t_pvalue_two_sided(ts_v, df_f))
+                            } else if b == 0.0 {
+                                (f64::NAN, f64::NAN)
+                            } else {
+                                (f64::INFINITY * b.signum(), 0.0)
+                            };
+                            b_s[off + t] = b;
+                            se_s[off + t] = se_v;
+                            t_s[off + t] = tstat;
+                            p_s[off + t] = pval;
+                        }
                     }
                 }
             }
         }
-        Ok((betas, ses, ts, ps, called, af))
+        Ok(())
     };
 
+    const CHUNK_V: usize = 64;
     #[cfg(feature = "parallel")]
-    let per_var: Vec<_> = if n_variants >= 64 {
+    if n_variants >= CHUNK_V {
         use rayon::prelude::*;
-        (0..n_variants)
-            .into_par_iter()
-            .map(eval_variant)
-            .collect::<Result<Vec<_>>>()?
+        beta.par_chunks_mut(CHUNK_V * n_traits)
+            .zip(se.par_chunks_mut(CHUNK_V * n_traits))
+            .zip(t_stat.par_chunks_mut(CHUNK_V * n_traits))
+            .zip(p_value.par_chunks_mut(CHUNK_V * n_traits))
+            .zip(n_called.par_chunks_mut(CHUNK_V))
+            .zip(af.par_chunks_mut(CHUNK_V))
+            .enumerate()
+            .try_for_each(|(ci, (((((bs, ses), ts), ps), ncs), afs))| {
+                eval_chunk(ci * CHUNK_V, bs, ses, ts, ps, ncs, afs)
+            })?;
     } else {
-        (0..n_variants)
-            .map(eval_variant)
-            .collect::<Result<Vec<_>>>()?
-    };
-    #[cfg(not(feature = "parallel"))]
-    let per_var: Vec<_> = (0..n_variants)
-        .map(eval_variant)
-        .collect::<Result<Vec<_>>>()?;
-
-    let total = n_variants * n_traits;
-    let mut beta = Vec::with_capacity(total);
-    let mut se = Vec::with_capacity(total);
-    let mut t_stat = Vec::with_capacity(total);
-    let mut p_value = Vec::with_capacity(total);
-    let mut n_called = Vec::with_capacity(n_variants);
-    let mut af = Vec::with_capacity(n_variants);
-    for (b, s, t, p, nc, a) in per_var {
-        beta.extend(b);
-        se.extend(s);
-        t_stat.extend(t);
-        p_value.extend(p);
-        n_called.push(nc);
-        af.push(a);
+        eval_chunk(
+            0,
+            &mut beta,
+            &mut se,
+            &mut t_stat,
+            &mut p_value,
+            &mut n_called,
+            &mut af,
+        )?;
     }
+    #[cfg(not(feature = "parallel"))]
+    {
+        let _ = CHUNK_V;
+        eval_chunk(
+            0,
+            &mut beta,
+            &mut se,
+            &mut t_stat,
+            &mut p_value,
+            &mut n_called,
+            &mut af,
+        )?;
+    }
+
     Ok(GwasLinearResult {
         n_variants,
         n_traits,
@@ -754,80 +839,157 @@ fn sigmoid(x: f64) -> f64 {
     }
 }
 
+/// Reusable scratch workspace for `fit_logistic` (zero heap allocations per variant).
+struct LogisticScratch {
+    eta: Vec<f64>,
+    p: Vec<f64>,
+    w: Vec<f64>,
+    resid: Vec<f64>,
+    info: Vec<f64>,
+    score: Vec<f64>,
+    step: Vec<f64>,
+    tmp_x: Vec<f64>,
+}
+
+impl LogisticScratch {
+    fn new(n: usize, m_max: usize) -> Self {
+        Self {
+            eta: vec![0.0; n],
+            p: vec![0.0; n],
+            w: vec![0.0; n],
+            resid: vec![0.0; n],
+            info: vec![0.0; m_max * m_max],
+            score: vec![0.0; m_max],
+            step: vec![0.0; m_max],
+            tmp_x: vec![0.0; m_max],
+        }
+    }
+}
+
+struct VariantLogisticScratch {
+    fit: LogisticScratch,
+    g_col: Vec<f64>,
+    init: Vec<f64>,
+    keep: Vec<usize>,
+    y_sub: Vec<f64>,
+}
+
+impl VariantLogisticScratch {
+    fn new(n: usize, m_max: usize) -> Self {
+        Self {
+            fit: LogisticScratch::new(n, m_max),
+            g_col: vec![0.0; n],
+            init: vec![0.0; m_max],
+            keep: Vec::new(),
+            y_sub: Vec::new(),
+        }
+    }
+}
+
+/// 4-way unrolled weighted dot product `sum_i w[i] * a[i] * b[i]`.
+#[inline]
+fn wdot_f64(w: &[f64], a: &[f64], b: &[f64]) -> f64 {
+    let (wc, wt) = w.as_chunks::<4>();
+    let (ac, at) = a.as_chunks::<4>();
+    let (bc, bt) = b.as_chunks::<4>();
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+    for ((wi, ai), bi) in wc.iter().zip(ac).zip(bc) {
+        s0 += wi[0] * ai[0] * bi[0];
+        s1 += wi[1] * ai[1] * bi[1];
+        s2 += wi[2] * ai[2] * bi[2];
+        s3 += wi[3] * ai[3] * bi[3];
+    }
+    let mut s = (s0 + s1) + (s2 + s3);
+    for ((&wi, &ai), &bi) in wt.iter().zip(at).zip(bt) {
+        s += wi * ai * bi;
+    }
+    s
+}
+
 /// Fit logistic regression with optional Firth penalised likelihood via IRLS.
-/// Returns `(beta, info_inv)` for design `x` (column-major `m x n`).
+/// Returns `(beta, info_inv)` for design `x_cols` (borrowed column slices `m x n`).
 fn fit_logistic(
-    x_cols: &[Vec<f64>],
+    x_cols: &[&[f64]],
     y: &[f64],
     init: &[f64],
     firth: bool,
     check_sep: bool,
+    sc: &mut LogisticScratch,
 ) -> Option<(Vec<f64>, Vec<f64>)> {
     let m = x_cols.len();
     let n = y.len();
     let mut beta = init.to_vec();
-    let mut p = vec![0.0f64; n];
-    let mut w = vec![0.0f64; n];
-    let mut info = vec![0.0f64; m * m];
-    let mut score = vec![0.0f64; m];
-    let mut tmp_x = vec![0.0f64; m];
+    sc.eta.resize(n, 0.0);
+    sc.p.resize(n, 0.0);
+    sc.w.resize(n, 0.0);
+    sc.resid.resize(n, 0.0);
+    sc.info.resize(m * m, 0.0);
+    sc.score.resize(m, 0.0);
+    sc.step.resize(m, 0.0);
+    sc.tmp_x.resize(m, 0.0);
 
     for _iter in 0..35 {
-        for i in 0..n {
-            let mut eta = 0.0f64;
-            for (j, col) in x_cols.iter().enumerate() {
-                eta += beta[j] * col[i];
-            }
-            let pi = sigmoid(eta.clamp(-30.0, 30.0));
-            p[i] = pi;
-            w[i] = (pi * (1.0 - pi)).max(1e-12);
+        // Compute linear predictor `eta = sum_j beta[j] * x_cols[j]` column-by-column (SIMD axpy).
+        let b0 = beta[0];
+        for (dst, &x0) in sc.eta[..n].iter_mut().zip(x_cols[0]) {
+            *dst = b0 * x0;
         }
+        for (j, &col) in x_cols.iter().enumerate().skip(1) {
+            let bj = beta[j];
+            for (dst, &xj) in sc.eta[..n].iter_mut().zip(col) {
+                *dst += bj * xj;
+            }
+        }
+        for i in 0..n {
+            let pi = sigmoid(sc.eta[i].clamp(-30.0, 30.0));
+            sc.p[i] = pi;
+            sc.w[i] = (pi * (1.0 - pi)).max(1e-12);
+        }
+        let info = &mut sc.info[..m * m];
         info.fill(0.0);
         for r in 0..m {
+            let cr = x_cols[r];
             for c in r..m {
-                let mut s = 0.0f64;
-                let cr = &x_cols[r];
-                let cc = &x_cols[c];
-                for i in 0..n {
-                    s += w[i] * cr[i] * cc[i];
-                }
+                let s = wdot_f64(&sc.w[..n], cr, x_cols[c]);
                 info[r * m + c] = s;
                 info[c * m + r] = s;
             }
         }
-        let inv = invert_spd(&info, m)?;
-        score.fill(0.0);
-        for i in 0..n {
-            let adj = if firth {
-                // Hat-matrix diagonal h_i = w_i * x_i^T I^{-1} x_i.
-                for (j, col) in x_cols.iter().enumerate() {
-                    tmp_x[j] = col[i];
+        let inv = invert_spd(info, m)?;
+        let score = &mut sc.score[..m];
+        if !firth {
+            for i in 0..n {
+                sc.resid[i] = y[i] - sc.p[i];
+            }
+            for (j, &col) in x_cols.iter().enumerate() {
+                score[j] = dot_f64(col, &sc.resid[..n]);
+            }
+        } else {
+            score.fill(0.0);
+            for i in 0..n {
+                for (j, &col) in x_cols.iter().enumerate() {
+                    sc.tmp_x[j] = col[i];
                 }
                 let mut quad = 0.0f64;
                 for r in 0..m {
                     let mut row_s = 0.0f64;
+                    let inv_r = &inv[r * m..(r + 1) * m];
                     for c in 0..m {
-                        row_s += inv[r * m + c] * tmp_x[c];
+                        row_s += inv_r[c] * sc.tmp_x[c];
                     }
-                    quad += tmp_x[r] * row_s;
+                    quad += sc.tmp_x[r] * row_s;
                 }
-                let h_i = w[i] * quad;
-                h_i * (0.5 - p[i])
-            } else {
-                0.0
-            };
-            let resid = y[i] - p[i] + adj;
-            for (j, col) in x_cols.iter().enumerate() {
-                score[j] += col[i] * resid;
+                let h_i = sc.w[i] * quad;
+                let resid = y[i] - sc.p[i] + h_i * (0.5 - sc.p[i]);
+                for j in 0..m {
+                    score[j] += sc.tmp_x[j] * resid;
+                }
             }
         }
         let mut max_step = 0.0f64;
-        let mut step = vec![0.0f64; m];
+        let step = &mut sc.step[..m];
         for r in 0..m {
-            let mut s = 0.0f64;
-            for c in 0..m {
-                s += inv[r * m + c] * score[c];
-            }
+            let s = dot_f64(&inv[r * m..(r + 1) * m], score);
             if !s.is_finite() {
                 return None;
             }
@@ -844,28 +1006,31 @@ fn fit_logistic(
         }
         if max_step < 1e-8 {
             // Recompute final Fisher information inverse at converged beta.
-            for i in 0..n {
-                let mut eta = 0.0f64;
-                for (j, col) in x_cols.iter().enumerate() {
-                    eta += beta[j] * col[i];
-                }
-                let pi = sigmoid(eta.clamp(-30.0, 30.0));
-                w[i] = (pi * (1.0 - pi)).max(1e-12);
+            let b0 = beta[0];
+            for (dst, &x0) in sc.eta[..n].iter_mut().zip(x_cols[0]) {
+                *dst = b0 * x0;
             }
+            for (j, &col) in x_cols.iter().enumerate().skip(1) {
+                let bj = beta[j];
+                for (dst, &xj) in sc.eta[..n].iter_mut().zip(col) {
+                    *dst += bj * xj;
+                }
+            }
+            for i in 0..n {
+                let pi = sigmoid(sc.eta[i].clamp(-30.0, 30.0));
+                sc.w[i] = (pi * (1.0 - pi)).max(1e-12);
+            }
+            let info = &mut sc.info[..m * m];
             info.fill(0.0);
             for r in 0..m {
+                let cr = x_cols[r];
                 for c in r..m {
-                    let mut s = 0.0f64;
-                    let cr = &x_cols[r];
-                    let cc = &x_cols[c];
-                    for i in 0..n {
-                        s += w[i] * cr[i] * cc[i];
-                    }
+                    let s = wdot_f64(&sc.w[..n], cr, x_cols[c]);
                     info[r * m + c] = s;
                     info[c * m + r] = s;
                 }
             }
-            let final_inv = invert_spd(&info, m)?;
+            let final_inv = invert_spd(info, m)?;
             return Some((beta, final_inv));
         }
     }
@@ -920,79 +1085,111 @@ pub fn gwas_logistic(
     }
     let mut null_init = vec![0.0f64; base_cols.len()];
     null_init[0] = (p_mean / (1.0 - p_mean)).ln();
-    let null_beta = fit_logistic(&base_cols, y, &null_init, false, false)
+    let base_refs: Vec<&[f64]> = base_cols.iter().map(Vec::as_slice).collect();
+    let mut null_sc = LogisticScratch::new(n_samples, base_cols.len() + 1);
+    let null_beta = fit_logistic(&base_refs, y, &null_init, false, false, &mut null_sc)
         .map(|(b, _)| b)
         .unwrap_or(null_init);
 
-    let eval_variant = |v: usize| -> Result<(f64, f64, f64, f64, u64, f64, bool)> {
+    let m_max = base_cols.len() + 1;
+    let eval_variant = |v: usize,
+                        sc: &mut VariantLogisticScratch|
+     -> Result<(f64, f64, f64, f64, u64, f64, bool)> {
         let row = &dosages[v * n_samples..(v + 1) * n_samples];
         let mut called = 0u64;
-        let mut sum_g = 0.0f64;
+        let mut sum_g = 0u64;
+        let mut min_g = i8::MAX;
+        let mut max_g = i8::MIN;
         for &g in row {
             if g > 2 {
                 return Err("gwas_logistic expects diploid dosages in 0, 1, 2, or <0".into());
             }
             if g >= 0 {
                 called += 1;
-                sum_g += g as f64;
+                sum_g += g as u64;
+                min_g = min_g.min(g);
+                max_g = max_g.max(g);
             }
         }
         let af = if called > 0 {
-            sum_g / (2.0 * called as f64)
+            (sum_g as f64) / (2.0 * called as f64)
         } else {
             f64::NAN
         };
-        if (called as usize) <= base_cols.len() + 1 {
+        if (called as usize) <= base_cols.len() + 1 || min_g == max_g {
             return Ok((f64::NAN, f64::NAN, f64::NAN, f64::NAN, called, af, false));
         }
 
-        let (x_cols, y_sub, init): (Vec<Vec<f64>>, Vec<f64>, Vec<f64>) =
-            if called as usize == n_samples {
-                let mut cols = base_cols.clone();
-                cols.push(row.iter().map(|&g| g as f64).collect());
-                let mut ini = null_beta.clone();
-                ini.push(0.0);
-                (cols, y.to_vec(), ini)
+        let (fit, used_firth, m) = if called as usize == n_samples {
+            sc.g_col.resize(n_samples, 0.0);
+            for (dst, &g) in sc.g_col.iter_mut().zip(row) {
+                *dst = f64::from(g);
+            }
+            let mut cols_ref: Vec<&[f64]> = Vec::with_capacity(base_cols.len() + 1);
+            cols_ref.extend(base_cols.iter().map(Vec::as_slice));
+            cols_ref.push(&sc.g_col);
+            sc.init.resize(null_beta.len() + 1, 0.0);
+            sc.init[..null_beta.len()].copy_from_slice(&null_beta);
+            sc.init[null_beta.len()] = 0.0;
+            let m = cols_ref.len();
+            let (fit, uf) = if always_firth {
+                (
+                    fit_logistic(&cols_ref, y, &sc.init, true, false, &mut sc.fit),
+                    true,
+                )
+            } else if let Some(res) = fit_logistic(&cols_ref, y, &sc.init, false, true, &mut sc.fit)
+            {
+                (Some(res), false)
             } else {
-                let keep: Vec<usize> = row
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, &g)| (g >= 0).then_some(i))
-                    .collect();
-                let mut cols = orthonormalize_subset(covars, n_cov, &keep);
-                let sq_k = (keep.len() as f64).sqrt();
-                for col in &mut cols {
-                    for x in col.iter_mut() {
-                        *x *= sq_k;
-                    }
-                }
-                let ys: Vec<f64> = keep.iter().map(|&i| y[i]).collect();
-                let y_sum: f64 = ys.iter().sum();
-                if y_sum <= 0.0 || y_sum >= ys.len() as f64 {
-                    return Ok((f64::NAN, f64::NAN, f64::NAN, f64::NAN, called, af, false));
-                }
-                let p_sub = y_sum / ys.len() as f64;
-                let mut ini = vec![0.0f64; cols.len() + 1];
-                ini[0] = (p_sub / (1.0 - p_sub)).ln();
-                cols.push(keep.iter().map(|&i| row[i] as f64).collect());
-                (cols, ys, ini)
+                (
+                    fit_logistic(&cols_ref, y, &sc.init, true, false, &mut sc.fit),
+                    true,
+                )
             };
-        let g_col = x_cols.last().unwrap();
-        let g0 = g_col[0];
-        if g_col.iter().all(|&x| x == g0) {
-            return Ok((f64::NAN, f64::NAN, f64::NAN, f64::NAN, called, af, false));
-        }
-        let y_sum: f64 = y_sub.iter().sum();
-        if y_sum <= 0.0 || y_sum >= y_sub.len() as f64 {
-            return Ok((f64::NAN, f64::NAN, f64::NAN, f64::NAN, called, af, false));
-        }
-        let m = x_cols.len();
-        let (fit, used_firth) = if always_firth {
-            (fit_logistic(&x_cols, &y_sub, &init, true, false), true)
-        } else if let Some(res) = fit_logistic(&x_cols, &y_sub, &init, false, true) {
-            (Some(res), false)
+            (fit, uf, m)
         } else {
-            (fit_logistic(&x_cols, &y_sub, &init, true, false), true)
+            sc.keep.clear();
+            sc.keep.extend(
+                row.iter()
+                    .enumerate()
+                    .filter_map(|(i, &g)| (g >= 0).then_some(i)),
+            );
+            let mut cols = orthonormalize_subset(covars, n_cov, &sc.keep);
+            let sq_k = (sc.keep.len() as f64).sqrt();
+            for col in &mut cols {
+                for x in col.iter_mut() {
+                    *x *= sq_k;
+                }
+            }
+            sc.y_sub.clear();
+            sc.y_sub.extend(sc.keep.iter().map(|&i| y[i]));
+            let y_sum: f64 = sc.y_sub.iter().sum();
+            if y_sum <= 0.0 || y_sum >= sc.y_sub.len() as f64 {
+                return Ok((f64::NAN, f64::NAN, f64::NAN, f64::NAN, called, af, false));
+            }
+            let p_sub = y_sum / sc.y_sub.len() as f64;
+            sc.init.resize(cols.len() + 1, 0.0);
+            sc.init.fill(0.0);
+            sc.init[0] = (p_sub / (1.0 - p_sub)).ln();
+            cols.push(sc.keep.iter().map(|&i| f64::from(row[i])).collect());
+            let cols_ref: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
+            let m = cols_ref.len();
+            let (fit, uf) = if always_firth {
+                (
+                    fit_logistic(&cols_ref, &sc.y_sub, &sc.init, true, false, &mut sc.fit),
+                    true,
+                )
+            } else if let Some(res) =
+                fit_logistic(&cols_ref, &sc.y_sub, &sc.init, false, true, &mut sc.fit)
+            {
+                (Some(res), false)
+            } else {
+                (
+                    fit_logistic(&cols_ref, &sc.y_sub, &sc.init, true, false, &mut sc.fit),
+                    true,
+                )
+            };
+            (fit, uf, m)
         };
         let Some((coef, inv)) = fit else {
             return Ok((
@@ -1022,17 +1219,24 @@ pub fn gwas_logistic(
         use rayon::prelude::*;
         (0..n_variants)
             .into_par_iter()
-            .map(eval_variant)
+            .map_init(
+                || VariantLogisticScratch::new(n_samples, m_max),
+                |sc, v| eval_variant(v, sc),
+            )
             .collect::<Result<Vec<_>>>()?
     } else {
+        let mut sc = VariantLogisticScratch::new(n_samples, m_max);
         (0..n_variants)
-            .map(eval_variant)
+            .map(|v| eval_variant(v, &mut sc))
             .collect::<Result<Vec<_>>>()?
     };
     #[cfg(not(feature = "parallel"))]
-    let per_var: Vec<_> = (0..n_variants)
-        .map(eval_variant)
-        .collect::<Result<Vec<_>>>()?;
+    let per_var: Vec<_> = {
+        let mut sc = VariantLogisticScratch::new(n_samples, m_max);
+        (0..n_variants)
+            .map(|v| eval_variant(v, &mut sc))
+            .collect::<Result<Vec<_>>>()?
+    };
 
     let mut beta = Vec::with_capacity(n_variants);
     let mut se = Vec::with_capacity(n_variants);

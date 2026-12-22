@@ -469,7 +469,7 @@ pub fn pc_relate(
         });
     }
 
-    // Pack sample-major matrices for `symmetric_gram` + 64-variant `popcnt` bitboards.
+    // Cache-blocked `(S_STRIP=16, V_TILE=64)` sample-major transpose + 64-variant `popcnt` bitboards.
     let n_words = mv.div_ceil(64);
     let mut z_t = vec![0.0f64; n_samples * mv];
     let mut sd_t = vec![0.0f64; n_samples * mv];
@@ -478,32 +478,46 @@ pub fn pc_relate(
     let mut b_hom0 = vec![0u64; n_samples * n_words];
     let mut b_hom2 = vec![0u64; n_samples * n_words];
 
-    let pack_sample = |s: usize,
-                       z_row: &mut [f64],
-                       sd_row: &mut [f64],
-                       mu2_row: &mut [f64],
-                       q2_row: &mut [f64],
-                       h0_row: &mut [u64],
-                       h2_row: &mut [u64]| {
-        for (vi, &orig_v) in valid_idx.iter().enumerate() {
-            let idx = orig_v * n_samples + s;
-            let g = dosages[idx];
-            if g < 0 {
-                continue;
+    const S_STRIP: usize = 16;
+    let pack_strip = |s0: usize,
+                      z_s: &mut [f64],
+                      sd_s: &mut [f64],
+                      m2_s: &mut [f64],
+                      q2_s: &mut [f64],
+                      h0_s: &mut [u64],
+                      h2_s: &mut [u64]| {
+        let slen = z_s.len() / mv;
+        for (wi, vchunk) in valid_idx.chunks(64).enumerate() {
+            let vbase = wi * 64;
+            let mut h0_loc = [0u64; S_STRIP];
+            let mut h2_loc = [0u64; S_STRIP];
+            for (bit_i, &orig_v) in vchunk.iter().enumerate() {
+                let vi = vbase + bit_i;
+                let bit = 1u64 << bit_i;
+                let row_off = orig_v * n_samples + s0;
+                let g_row = &dosages[row_off..row_off + slen];
+                let z_row = &z_all[row_off..row_off + slen];
+                let sd_row = &sd_all[row_off..row_off + slen];
+                let mu_row = &mu_all[row_off..row_off + slen];
+                for k in 0..slen {
+                    let g = g_row[k];
+                    if g < 0 {
+                        continue;
+                    }
+                    let mu = mu_row[k];
+                    let q = 1.0 - mu;
+                    let dst = k * mv + vi;
+                    z_s[dst] = z_row[k];
+                    sd_s[dst] = sd_row[k];
+                    m2_s[dst] = mu * mu;
+                    q2_s[dst] = q * q;
+                    h0_loc[k] |= bit * u64::from(g == 0);
+                    h2_loc[k] |= bit * u64::from(g == 2);
+                }
             }
-            let sd = sd_all[idx];
-            let mu = mu_all[idx];
-            let q = 1.0 - mu;
-            z_row[vi] = z_all[idx];
-            sd_row[vi] = sd;
-            mu2_row[vi] = mu * mu;
-            q2_row[vi] = q * q;
-            let w = vi / 64;
-            let bit = 1u64 << (vi & 63);
-            match g {
-                0 => h0_row[w] |= bit,
-                2 => h2_row[w] |= bit,
-                _ => {}
+            for k in 0..slen {
+                h0_s[k * n_words + wi] = h0_loc[k];
+                h2_s[k * n_words + wi] = h2_loc[k];
             }
         }
     };
@@ -511,40 +525,40 @@ pub fn pc_relate(
     #[cfg(feature = "parallel")]
     if n_samples >= 32 {
         use rayon::prelude::*;
-        z_t.par_chunks_mut(mv)
-            .zip(sd_t.par_chunks_mut(mv))
-            .zip(mu2_t.par_chunks_mut(mv))
-            .zip(q2_t.par_chunks_mut(mv))
-            .zip(b_hom0.par_chunks_mut(n_words))
-            .zip(b_hom2.par_chunks_mut(n_words))
+        z_t.par_chunks_mut(S_STRIP * mv)
+            .zip(sd_t.par_chunks_mut(S_STRIP * mv))
+            .zip(mu2_t.par_chunks_mut(S_STRIP * mv))
+            .zip(q2_t.par_chunks_mut(S_STRIP * mv))
+            .zip(b_hom0.par_chunks_mut(S_STRIP * n_words))
+            .zip(b_hom2.par_chunks_mut(S_STRIP * n_words))
             .enumerate()
-            .for_each(|(s, (((((zr, sdr), m2r), q2r), h0r), h2r))| {
-                pack_sample(s, zr, sdr, m2r, q2r, h0r, h2r);
+            .for_each(|(si, (((((zr, sdr), m2r), q2r), h0r), h2r))| {
+                pack_strip(si * S_STRIP, zr, sdr, m2r, q2r, h0r, h2r);
             });
     } else {
-        for s in 0..n_samples {
-            pack_sample(
-                s,
-                &mut z_t[s * mv..(s + 1) * mv],
-                &mut sd_t[s * mv..(s + 1) * mv],
-                &mut mu2_t[s * mv..(s + 1) * mv],
-                &mut q2_t[s * mv..(s + 1) * mv],
-                &mut b_hom0[s * n_words..(s + 1) * n_words],
-                &mut b_hom2[s * n_words..(s + 1) * n_words],
-            );
+        for (si, (((((zr, sdr), m2r), q2r), h0r), h2r)) in z_t
+            .chunks_mut(S_STRIP * mv)
+            .zip(sd_t.chunks_mut(S_STRIP * mv))
+            .zip(mu2_t.chunks_mut(S_STRIP * mv))
+            .zip(q2_t.chunks_mut(S_STRIP * mv))
+            .zip(b_hom0.chunks_mut(S_STRIP * n_words))
+            .zip(b_hom2.chunks_mut(S_STRIP * n_words))
+            .enumerate()
+        {
+            pack_strip(si * S_STRIP, zr, sdr, m2r, q2r, h0r, h2r);
         }
     }
     #[cfg(not(feature = "parallel"))]
-    for s in 0..n_samples {
-        pack_sample(
-            s,
-            &mut z_t[s * mv..(s + 1) * mv],
-            &mut sd_t[s * mv..(s + 1) * mv],
-            &mut mu2_t[s * mv..(s + 1) * mv],
-            &mut q2_t[s * mv..(s + 1) * mv],
-            &mut b_hom0[s * n_words..(s + 1) * n_words],
-            &mut b_hom2[s * n_words..(s + 1) * n_words],
-        );
+    for (si, (((((zr, sdr), m2r), q2r), h0r), h2r)) in z_t
+        .chunks_mut(S_STRIP * mv)
+        .zip(sd_t.chunks_mut(S_STRIP * mv))
+        .zip(mu2_t.chunks_mut(S_STRIP * mv))
+        .zip(q2_t.chunks_mut(S_STRIP * mv))
+        .zip(b_hom0.chunks_mut(S_STRIP * n_words))
+        .zip(b_hom2.chunks_mut(S_STRIP * n_words))
+        .enumerate()
+    {
+        pack_strip(si * S_STRIP, zr, sdr, m2r, q2r, h0r, h2r);
     }
     drop((z_all, sd_all, mu_all, is_valid));
 
@@ -557,25 +571,59 @@ pub fn pc_relate(
     // Final condensed upper-triangle pass combining Gram results with popcnt bitboards.
     // Exact IBD1-adjusted identity from k0 + k1 + k2 = 1 and phi = k1/4 + k2/2:
     //   k2 = 4*phi - 1 + k0
-    let mut phi = Vec::with_capacity(pairs);
-    let mut k0 = Vec::with_capacity(pairs);
-    let mut k2 = Vec::with_capacity(pairs);
-    let mut p_idx = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "popcnt")]
+    unsafe fn count_opp_popcnt(h0i: &[u64], h2i: &[u64], h0j: &[u64], h2j: &[u64]) -> u64 {
+        let mut n_opp = 0u64;
+        for w in 0..h0i.len() {
+            n_opp += ((h0i[w] & h2j[w]) | (h2i[w] & h0j[w])).count_ones() as u64;
+        }
+        n_opp
+    }
+    #[cfg(target_arch = "x86_64")]
+    let use_popcnt = is_x86_feature_detected!("popcnt");
+
+    let mut row_off = Vec::with_capacity(n_samples);
+    let mut acc = 0usize;
     for i in 0..n_samples.saturating_sub(1) {
+        row_off.push(acc);
+        acc += n_samples - 1 - i;
+    }
+
+    let eval_row = |i: usize| -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+        let len = n_samples - 1 - i;
+        let mut r_phi = Vec::with_capacity(len);
+        let mut r_k0 = Vec::with_capacity(len);
+        let mut r_k2 = Vec::with_capacity(len);
         let h0i = &b_hom0[i * n_words..(i + 1) * n_words];
         let h2i = &b_hom2[i * n_words..(i + 1) * n_words];
-        for j in (i + 1)..n_samples {
+        let p_base = row_off[i];
+        for (off, j) in ((i + 1)..n_samples).enumerate() {
             let h0j = &b_hom0[j * n_words..(j + 1) * n_words];
             let h2j = &b_hom2[j * n_words..(j + 1) * n_words];
-            let mut n_opp = 0u64;
-            for w in 0..n_words {
-                n_opp += ((h0i[w] & h2j[w]) | (h2i[w] & h0j[w])).count_ones() as u64;
-            }
+            #[cfg(target_arch = "x86_64")]
+            let n_opp = if use_popcnt {
+                // SAFETY: runtime-checked `popcnt` above.
+                unsafe { count_opp_popcnt(h0i, h2i, h0j, h2j) }
+            } else {
+                let mut c = 0u64;
+                for w in 0..n_words {
+                    c += ((h0i[w] & h2j[w]) | (h2i[w] & h0j[w])).count_ones() as u64;
+                }
+                c
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let n_opp = {
+                let mut c = 0u64;
+                for w in 0..n_words {
+                    c += ((h0i[w] & h2j[w]) | (h2i[w] & h0j[w])).count_ones() as u64;
+                }
+                c
+            };
             let flat = i * n_samples + j;
             let pnum = phi_num_full[flat];
             let pden = 4.0 * sd_full[flat];
-            let z0d = k0_den[p_idx];
-
+            let z0d = k0_den[p_base + off];
             let phi_ij = if pden > 0.0 { pnum / pden } else { f64::NAN };
             let k0_ij = if z0d > 0.0 {
                 n_opp as f64 / z0d
@@ -587,12 +635,33 @@ pub fn pc_relate(
             } else {
                 f64::NAN
             };
-
-            phi.push(phi_ij);
-            k0.push(k0_ij);
-            k2.push(k2_ij);
-            p_idx += 1;
+            r_phi.push(phi_ij);
+            r_k0.push(k0_ij);
+            r_k2.push(k2_ij);
         }
+        (r_phi, r_k0, r_k2)
+    };
+
+    #[cfg(feature = "parallel")]
+    let row_results: Vec<_> = if n_samples >= 64 {
+        use rayon::prelude::*;
+        (0..n_samples.saturating_sub(1))
+            .into_par_iter()
+            .map(eval_row)
+            .collect()
+    } else {
+        (0..n_samples.saturating_sub(1)).map(eval_row).collect()
+    };
+    #[cfg(not(feature = "parallel"))]
+    let row_results: Vec<_> = (0..n_samples.saturating_sub(1)).map(eval_row).collect();
+
+    let mut phi = Vec::with_capacity(pairs);
+    let mut k0 = Vec::with_capacity(pairs);
+    let mut k2 = Vec::with_capacity(pairs);
+    for (rp, r0, r2) in row_results {
+        phi.extend(rp);
+        k0.extend(r0);
+        k2.extend(r2);
     }
     Ok(PcRelateResult { phi, k0, k2 })
 }
