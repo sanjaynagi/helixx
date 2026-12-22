@@ -2,7 +2,15 @@
 name = "helixx"
 version = "0.1.0"
 edition = "2024"
-publish = false
+rust-version = "1.88"
+authors = ["Sanjay Curtis Nagi"]
+license = "MIT"
+description = "Ultrafast population & statistical genetics in Rust with streaming VCF Zarr, PLINK 1/2, VCF/BCF, tskit, cloud I/O, CLI, and Python bindings"
+readme = "README.md"
+repository = "https://github.com/sanjaynagi/helixx"
+keywords = ["genetics", "genomics", "bioinformatics", "zarr", "popgen"]
+categories = ["science", "science::bioinformatics", "command-line-utilities"]
+exclude = ["bench-data/", "notebooks/", ".venv/", "scripts/", "PLAN.md", "BENCHMARKS.md"]
 
 [lib]
 name = "helixx"

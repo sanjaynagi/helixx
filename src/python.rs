@@ -3239,9 +3239,14 @@ fn py_read_pgen_dosages<'py>(
 #[pymodule]
 fn helixx(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTreeSequence>()?;
+    let mut exports: Vec<String> = vec!["PyTreeSequence".to_owned()];
     macro_rules! add {
         ($($fn:ident),+ $(,)?) => {
-            $(m.add_function(wrap_pyfunction!($fn, m)?)?;)+
+            $(
+                let f = wrap_pyfunction!($fn, m)?;
+                exports.push(f.getattr("__name__")?.extract::<String>()?);
+                m.add_function(f)?;
+            )+
         };
     }
     add!(
@@ -3333,5 +3338,6 @@ fn helixx(m: &Bound<'_, PyModule>) -> PyResult<()> {
         py_set_progress,
         py_get_progress,
     );
+    m.add("__all__", exports)?;
     Ok(())
 }

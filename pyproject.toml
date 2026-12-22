@@ -5,10 +5,37 @@ build-backend = "maturin"
 [project]
 name = "helixx"
 version = "0.1.0"
-description = "High-performance Rust population and statistical genetics toolkit"
+description = "Ultrafast population & statistical genetics in Rust with zero-copy NumPy bindings"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Sanjay Curtis Nagi" }]
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.24"]
+keywords = ["genetics", "genomics", "bioinformatics", "population-genetics", "gwas", "zarr"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+
+[project.urls]
+Homepage = "https://github.com/sanjaynagi/helixx"
+Repository = "https://github.com/sanjaynagi/helixx"
+Issues = "https://github.com/sanjaynagi/helixx/issues"
 
 [tool.maturin]
 features = ["python"]
-module-name = "helixx"
+python-source = "python"
+module-name = "helixx.helixx"
+strip = true
+exclude = ["bench-data/**", "notebooks/**", "scripts/**", "PLAN.md", "BENCHMARKS.md"]

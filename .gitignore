@@ -1,5 +1,6 @@
 /target/
 /.venv/
 /bench-data/
+/notebooks/
 __pycache__/
 /.ruff_cache/
