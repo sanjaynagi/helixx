@@ -202,7 +202,9 @@ pub fn weir_cockerham_fst(
             seen[s] = true;
         }
     }
-    let n_alleles = max_allele + 1;
+    let n_alleles = max_allele
+        .checked_add(1)
+        .ok_or("max_allele overflow in weir_cockerham_fst")?;
     let rf = r as f64;
     let stride = n_samples * 2;
     let eval_row = |row: &[i8],
@@ -222,7 +224,6 @@ pub fn weir_cockerham_fst(
             if n_alleles == 2 {
                 let mut a0 = 0u64;
                 let mut a1 = 0u64;
-                let mut h = 0u64;
                 for &s in *pop {
                     let g0 = row[s * 2];
                     let g1 = row[s * 2 + 1];
@@ -232,15 +233,17 @@ pub fn weir_cockerham_fst(
                     let w1 = u64::from(g1 == 1);
                     a0 += v0 + w0;
                     a1 += v1 + w1;
-                    h += (v0 & w1) | (v1 & w0);
+                    // Count het when paired with any distinct valid allele (matching n_alleles > 2).
+                    if g0 >= 0 && g1 >= 0 && g0 != g1 {
+                        het_allele[0] += v0 + w0;
+                        het_allele[1] += v1 + w1;
+                    }
                 }
                 ac_row[0] = a0;
                 ac_row[1] = a1;
                 ac_total[0] += a0;
                 ac_total[1] += a1;
                 an[p_idx] = a0 + a1;
-                het_allele[0] += h;
-                het_allele[1] += h;
             } else {
                 for &s in *pop {
                     let g0 = row[s * 2];

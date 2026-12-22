@@ -325,8 +325,10 @@ pub fn joint_sfs(
         Some(n) => n,
         None => dac2.iter().copied().max().unwrap_or(0) as usize,
     };
-    let cols = n2 + 1;
-    let mut out = vec![0u64; (n1 + 1) * cols];
+    let cols = n2.checked_add(1).ok_or("joint_sfs shape overflow")?;
+    let rows = n1.checked_add(1).ok_or("joint_sfs shape overflow")?;
+    let total = rows.checked_mul(cols).ok_or("joint_sfs shape overflow")?;
+    let mut out = vec![0u64; total];
     for (&a, &b) in dac1.iter().zip(dac2) {
         let i = a as usize;
         let j = b as usize;
@@ -422,7 +424,10 @@ pub fn joint_sfs_folded_scaled(
     let (mut s, rows, cols) = joint_sfs_folded(ac1, ac2, Some(n1), Some(n2))?;
     for i in 0..rows {
         for j in 0..cols {
-            let scale = (i * j * (n1 - i) * (n2 - j)) as u64;
+            let scale = (i as u64)
+                .saturating_mul(j as u64)
+                .saturating_mul((n1 - i) as u64)
+                .saturating_mul((n2 - j) as u64);
             s[i * cols + j] = s[i * cols + j].saturating_mul(scale);
         }
     }

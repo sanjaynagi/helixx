@@ -539,10 +539,13 @@ fn compute_ihh_gaps(positions: &[u64], options: XpehhOptions<'_>) -> Result<Vec<
     if positions.windows(2).any(|w| w[1] <= w[0]) {
         return Err("positions must be strictly increasing".into());
     }
-    if let Some(m) = options.map_pos
-        && m.len() != n
-    {
-        return Err("map_pos length must match positions".into());
+    if let Some(m) = options.map_pos {
+        if m.len() != n {
+            return Err("map_pos length must match positions".into());
+        }
+        if m.iter().any(|x| !x.is_finite()) || m.windows(2).any(|w| w[1] < w[0]) {
+            return Err("map_pos must be finite and non-decreasing".into());
+        }
     }
     options.callable.validate()?;
     let mut gaps = Vec::with_capacity(n - 1);

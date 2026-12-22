@@ -549,16 +549,24 @@ pub fn randomized_pca(
         #[cfg(feature = "parallel")]
         {
             use rayon::prelude::*;
-            z.par_chunks_mut(l).enumerate().for_each(|(v, zv)| {
-                zv.fill(0.0);
-                for s in 0..n_samples {
-                    let xv = x[s * n_variants + v];
-                    let qs = &q[s * l..(s + 1) * l];
-                    for c in 0..l {
-                        zv[c] += xv * qs[c];
+            const V_TILE: usize = 256;
+            z.par_chunks_mut(V_TILE * l)
+                .enumerate()
+                .for_each(|(ti, zblk)| {
+                    zblk.fill(0.0);
+                    let v0 = ti * V_TILE;
+                    let vlen = zblk.len() / l;
+                    for s in 0..n_samples {
+                        let xs = &x[s * n_variants + v0..s * n_variants + v0 + vlen];
+                        let qs = &q[s * l..(s + 1) * l];
+                        for (lv, &xv) in xs.iter().enumerate() {
+                            let zv = &mut zblk[lv * l..(lv + 1) * l];
+                            for c in 0..l {
+                                zv[c] += xv * qs[c];
+                            }
+                        }
                     }
-                }
-            });
+                });
         }
         #[cfg(not(feature = "parallel"))]
         {

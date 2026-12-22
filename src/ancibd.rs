@@ -89,8 +89,8 @@ impl AncIbdOptions {
         if !self.error_rate.is_finite() || !(0.0..0.5).contains(&self.error_rate) {
             return Err("ancIBD error_rate must be in [0, 0.5)".into());
         }
-        if !self.min_af.is_finite() || !(0.0..0.5).contains(&self.min_af) {
-            return Err("ancIBD min_af must be in [0, 0.5)".into());
+        if !self.min_af.is_finite() || self.min_af <= 0.0 || self.min_af >= 0.5 {
+            return Err("ancIBD min_af must be in (0, 0.5)".into());
         }
         if !self.post_thresh.is_finite() || !(0.0..=1.0).contains(&self.post_thresh) {
             return Err("ancIBD post_thresh must be in [0, 1]".into());

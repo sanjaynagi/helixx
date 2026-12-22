@@ -8,9 +8,8 @@ const S_STRIP: usize = 16;
 
 /// L1-resident branchless 16-sample strip packer.
 ///
-/// Maps `0, 1, 2` directly to slots `0, 1, 2` and any `-1` missing value (`0xff & 3 == 3`)
-/// to dummy slot `3` without branching; validates all positive values > 2 and < -1 via
-/// `(g as u8).wrapping_add(1) & 0xfc` (only `-1, 0, 1, 2` yield `0`).
+/// Maps `0, 1, 2` directly to slots `0, 1, 2` and any negative value (`< 0`) to missing
+/// (multiplied by `0`), while rejecting any positive value `> 2`.
 fn pack_strip(
     dosages: &[i8],
     n_variants: usize,

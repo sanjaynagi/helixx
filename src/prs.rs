@@ -31,7 +31,10 @@ pub struct RidgePrsResult {
 impl RidgePrsResult {
     /// Predict PRS values for new `(n_variants, n_samples)` dosages (missing mean-imputed).
     pub fn predict(&self, dosages: &[i8], n_variants: usize, n_samples: usize) -> Result<Vec<f64>> {
-        if n_variants != self.weights.len() || dosages.len() != n_variants * n_samples {
+        let expected = n_variants
+            .checked_mul(n_samples)
+            .ok_or("dosage matrix shape overflow")?;
+        if n_variants != self.weights.len() || dosages.len() != expected {
             return Err("invalid dosage matrix shape for Ridge PRS predict".into());
         }
         let mut out = vec![self.intercept; n_samples];
@@ -43,6 +46,11 @@ impl RidgePrsResult {
             let mu = self.means[v];
             let row = &dosages[v * n_samples..(v + 1) * n_samples];
             for (dst, &g) in out.iter_mut().zip(row) {
+                if g > 2 {
+                    return Err(
+                        "Ridge PRS predict expects diploid dosages in 0, 1, 2, or <0".into(),
+                    );
+                }
                 let x = if g < 0 { mu } else { g as f64 };
                 *dst += w * (x - mu);
             }
@@ -90,8 +98,8 @@ pub fn prs_ct_tune(
     r2_grid: &[f64],
 ) -> Result<CtPrsResult> {
     let nv = positions.len();
-    if y_val.len() != n_val || y_val.iter().any(|x| !x.is_finite()) {
-        return Err("y_val must be finite and match n_val".into());
+    if n_val < 2 || y_val.len() != n_val || y_val.iter().any(|x| !x.is_finite()) {
+        return Err("y_val must be finite, match n_val, and have at least 2 samples".into());
     }
     if betas.len() != nv || p_values.len() != nv {
         return Err("betas and p_values must match positions length".into());
@@ -168,8 +176,9 @@ pub fn prs_ct_tune(
 /// Woodbury dual `β = X (X^T X + λ I)^{-1} y_c` when `n_variants > n_samples` (reusing
 /// SIMD-blocked [`symmetric_gram`]).
 ///
-/// For SBLUP scaling with SNP heritability `h2 ∈ (0, 1)`, pass
-/// `lambda = (n_variants as f64) * (1.0 - h2) / h2`.
+/// Note: `lambda` applies to mean-centered (unstandardized) dosages `0, 1, 2`. If applying
+/// SBLUP scaling `lambda = M * (1 - h2) / h2`, multiply by the mean variant variance
+/// `mean(2 * p_j * (1 - p_j))` (or standardize genotypes first).
 pub fn prs_ridge_estimate(
     dosages: &[i8],
     n_variants: usize,

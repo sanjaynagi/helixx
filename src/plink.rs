@@ -415,7 +415,7 @@ impl PlinkDataset {
             return Ok(());
         }
         let lut = lut_for(order);
-        let mut file = File::open(&self.bed_path)?;
+        let mut file = BufReader::new(File::open(&self.bed_path)?);
         let mut raw = vec![0u8; self.bytes_per_snp];
         let mut row = vec![0i8; self.samples.len()];
         let mut next_idx = usize::MAX;
@@ -450,7 +450,7 @@ impl PlinkDataset {
         let identity = q.samples.is_none();
         if identity && n_var > 0 && n_sel > 0 {
             let lut = lut_for(options.order);
-            let mut file = File::open(&self.bed_path)?;
+            let mut file = BufReader::new(File::open(&self.bed_path)?);
             let mut raw = vec![0u8; self.bytes_per_snp];
             let mut next_idx = usize::MAX;
             for (vi, &idx) in indices.iter().enumerate() {

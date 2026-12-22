@@ -379,8 +379,11 @@ pub fn roh_mhmm(dosages: &[i8], positions: &[u64], options: RohOptions<'_>) -> R
                 }
             }
             (false, true) => {
-                // Entering ROH right after the previous het site (or at cur_p if gap == 1).
-                let st = if gap > 1 && events[e_idx - 1].is_het {
+                // Entering ROH right after the previous het site (or at pos 1 if the first event
+                // was non-het and non-ROH, or at cur_p if gap == 1).
+                let st = if (gap > 1 && events[e_idx - 1].is_het)
+                    || (prev_p == 1 && !events[e_idx - 1].is_het && prev_s != 0)
+                {
                     prev_p + 1
                 } else {
                     cur_p

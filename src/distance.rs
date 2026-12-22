@@ -418,29 +418,42 @@ pub fn king_kinship(dosages: &[i8], n_variants: usize, n_samples: usize) -> Resu
     if pairs == 0 {
         return Ok(Vec::new());
     }
-    let has_missing = dosages.iter().any(|&g| g < 0);
+    let n_blocks = n_variants.div_ceil(64);
+    let last_mask = if n_variants.is_multiple_of(64) {
+        u64::MAX
+    } else {
+        (1u64 << (n_variants % 64)) - 1
+    };
     #[cfg(target_arch = "x86_64")]
     let use_popcnt = is_x86_feature_detected!("popcnt");
 
-    // Precompute per-sample het counts once when no genotypes are missing.
-    let het_counts: Vec<u64> = if !has_missing {
-        (0..n_samples)
-            .map(|s| {
-                cohort
-                    .sample(s)
-                    .iter()
-                    .map(|&[_, h1, _]| h1.count_ones() as u64)
-                    .sum()
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    // Derive per-sample completeness and het counts directly from packed bitboards
+    // (avoids an extra scan over `dosages` AND keeps complete pairs on the 2-popcnt path).
+    let mut complete = vec![true; n_samples];
+    let mut het_counts = vec![0u64; n_samples];
+    for s in 0..n_samples {
+        let words = cohort.sample(s);
+        let mut all_ok = true;
+        let mut hc = 0u64;
+        for (bi, &[h0, h1, h2]) in words.iter().enumerate() {
+            let expected = if bi + 1 == n_blocks {
+                last_mask
+            } else {
+                u64::MAX
+            };
+            if (h0 | h1 | h2) != expected {
+                all_ok = false;
+            }
+            hc += h1.count_ones() as u64;
+        }
+        complete[s] = all_ok;
+        het_counts[s] = hc;
+    }
 
     let compute_pair = |i: usize, j: usize| -> f64 {
         let sa = cohort.sample(i);
         let sb = cohort.sample(j);
-        let (n_het_i, n_het_j, n_het_both, n_opp_hom) = if !has_missing {
+        let (n_het_i, n_het_j, n_het_both, n_opp_hom) = if complete[i] && complete[j] {
             #[cfg(target_arch = "x86_64")]
             let (hb, oh) = if use_popcnt {
                 // SAFETY: guarded by runtime `popcnt` detection above.

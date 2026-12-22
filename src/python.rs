@@ -344,6 +344,11 @@ fn py_xpehh<'py>(
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let s1 = h1.shape();
     let s2 = h2.shape();
+    if s1[0] != pos.len() || s2[0] != pos.len() {
+        return Err(PyValueError::new_err(
+            "h1 and h2 row counts must match pos length",
+        ));
+    }
     let opts = XpehhOptions {
         map_pos: None,
         min_ehh,
@@ -518,6 +523,9 @@ fn py_find_ibd<'py>(
     call_ibd2: bool,
 ) -> PyResult<Bound<'py, PyList>> {
     let s = gn.shape();
+    if s[0] != pos.len() {
+        return Err(PyValueError::new_err("gn row count must match pos length"));
+    }
     let segs = ibis::find_ibd(
         gn.as_slice()?,
         pos.as_slice()?,
@@ -716,6 +724,11 @@ fn py_qc_scan<'py>(
     samples: Option<Vec<String>>,
     pass_only: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let region = Region {
+        start,
+        end,
+        width: checked_width(start, end)?,
+    };
     let qc = py
         .detach(|| {
             let ds = Dataset::open(path)?;
@@ -724,11 +737,7 @@ fn py_qc_scan<'py>(
                 .map(|v| v.iter().map(String::as_str).collect());
             let q = RegionQuery {
                 contig,
-                region: Region {
-                    start,
-                    end,
-                    width: checked_width(start, end)?,
-                },
+                region,
                 samples: srefs.as_deref(),
                 filter: if pass_only { Filter::Pass } else { Filter::All },
             };
@@ -754,6 +763,11 @@ fn py_load_dosages<'py>(
     Bound<'py, PyArray1<u64>>,
     Bound<'py, PyArray2<i8>>,
 )> {
+    let region = Region {
+        start,
+        end,
+        width: checked_width(start, end)?,
+    };
     let blk = py
         .detach(|| {
             let ds = Dataset::open(path)?;
@@ -762,11 +776,7 @@ fn py_load_dosages<'py>(
                 .map(|v| v.iter().map(String::as_str).collect());
             let q = RegionQuery {
                 contig,
-                region: Region {
-                    start,
-                    end,
-                    width: checked_width(start, end)?,
-                },
+                region,
                 samples: srefs.as_deref(),
                 filter: if pass_only { Filter::Pass } else { Filter::All },
             };
@@ -794,17 +804,17 @@ fn py_read_plink_dosages<'py>(
     Bound<'py, PyArray1<u64>>,
     Bound<'py, PyArray2<i8>>,
 )> {
+    let region = Region {
+        start,
+        end,
+        width: checked_width(start, end)?,
+    };
     let blk = py
         .detach(|| {
             let ds = PlinkDataset::open(path)?;
             let srefs: Option<Vec<&str>> = samples
                 .as_ref()
                 .map(|v| v.iter().map(String::as_str).collect());
-            let region = Region {
-                start,
-                end,
-                width: checked_width(start, end)?,
-            };
             let opts = PlinkOptions {
                 order: if count_a1 {
                     PlinkOrder::CountA1
@@ -836,17 +846,17 @@ fn py_plink_qc_scan<'py>(
     samples: Option<Vec<String>>,
     count_a1: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let region = Region {
+        start,
+        end,
+        width: checked_width(start, end)?,
+    };
     let qc = py
         .detach(|| {
             let ds = PlinkDataset::open(path)?;
             let srefs: Option<Vec<&str>> = samples
                 .as_ref()
                 .map(|v| v.iter().map(String::as_str).collect());
-            let region = Region {
-                start,
-                end,
-                width: checked_width(start, end)?,
-            };
             let opts = PlinkOptions {
                 order: if count_a1 {
                     PlinkOrder::CountA1
@@ -922,6 +932,11 @@ fn py_read_vcf_dosages<'py>(
     Bound<'py, PyArray1<u64>>,
     Bound<'py, PyArray2<i8>>,
 )> {
+    let region = Region {
+        start,
+        end,
+        width: checked_width(start, end)?,
+    };
     let blk = py
         .detach(|| {
             let ds = VcfDataset::open(path)?;
@@ -930,11 +945,7 @@ fn py_read_vcf_dosages<'py>(
                 .map(|v| v.iter().map(String::as_str).collect());
             let q = RegionQuery {
                 contig,
-                region: Region {
-                    start,
-                    end,
-                    width: checked_width(start, end)?,
-                },
+                region,
                 samples: srefs.as_deref(),
                 filter: if pass_only { Filter::Pass } else { Filter::All },
             };
@@ -961,6 +972,11 @@ fn py_vcf_qc_scan<'py>(
     pass_only: bool,
     skip_non_snps: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let region = Region {
+        start,
+        end,
+        width: checked_width(start, end)?,
+    };
     let qc = py
         .detach(|| {
             let ds = VcfDataset::open(path)?;
@@ -969,11 +985,7 @@ fn py_vcf_qc_scan<'py>(
                 .map(|v| v.iter().map(String::as_str).collect());
             let q = RegionQuery {
                 contig,
-                region: Region {
-                    start,
-                    end,
-                    width: checked_width(start, end)?,
-                },
+                region,
                 samples: srefs.as_deref(),
                 filter: if pass_only { Filter::Pass } else { Filter::All },
             };
@@ -1211,6 +1223,11 @@ fn py_read_bcf_dosages<'py>(
     Bound<'py, PyArray1<u64>>,
     Bound<'py, PyArray2<i8>>,
 )> {
+    let region = Region {
+        start,
+        end,
+        width: checked_width(start, end)?,
+    };
     let blk = py
         .detach(|| {
             let ds = BcfDataset::open(path)?;
@@ -1219,11 +1236,7 @@ fn py_read_bcf_dosages<'py>(
                 .map(|v| v.iter().map(String::as_str).collect());
             let q = RegionQuery {
                 contig,
-                region: Region {
-                    start,
-                    end,
-                    width: checked_width(start, end)?,
-                },
+                region,
                 samples: srefs.as_deref(),
                 filter: if pass_only { Filter::Pass } else { Filter::All },
             };
@@ -1252,6 +1265,11 @@ fn py_bcf_qc_scan<'py>(
     pass_only: bool,
     skip_non_snps: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let region = Region {
+        start,
+        end,
+        width: checked_width(start, end)?,
+    };
     let qc = py
         .detach(|| {
             let ds = BcfDataset::open(path)?;
@@ -1260,11 +1278,7 @@ fn py_bcf_qc_scan<'py>(
                 .map(|v| v.iter().map(String::as_str).collect());
             let q = RegionQuery {
                 contig,
-                region: Region {
-                    start,
-                    end,
-                    width: checked_width(start, end)?,
-                },
+                region,
                 samples: srefs.as_deref(),
                 filter: if pass_only { Filter::Pass } else { Filter::All },
             };
@@ -2756,7 +2770,13 @@ fn py_prs_ct_tune<'py>(
     p_grid: Option<Vec<f64>>,
     r2_grid: Option<Vec<f64>>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let n_val = val_dosages.shape()[1];
+    let vs = val_dosages.shape();
+    if vs[0] != positions.len() {
+        return Err(PyValueError::new_err(
+            "val_dosages row count must match positions length",
+        ));
+    }
+    let n_val = vs[1];
     let g = val_dosages.as_slice()?.to_vec();
     let pos = positions.as_slice()?.to_vec();
     let yv = y_val.as_slice()?.to_vec();
@@ -2815,17 +2835,17 @@ fn py_read_pgen_dosages<'py>(
     Bound<'py, PyArray1<u64>>,
     Bound<'py, PyArray2<i8>>,
 )> {
+    let region = Region {
+        start,
+        end,
+        width: checked_width(start, end)?,
+    };
     let blk = py
         .detach(|| {
             let ds = PgenDataset::open(path)?;
             let srefs: Option<Vec<&str>> = samples
                 .as_ref()
                 .map(|v| v.iter().map(String::as_str).collect());
-            let region = Region {
-                start,
-                end,
-                width: checked_width(start, end)?,
-            };
             let q = RegionQuery {
                 contig,
                 region,

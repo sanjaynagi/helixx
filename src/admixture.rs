@@ -688,9 +688,18 @@ pub fn admixture_em(
     if k == 0 || n_samples == 0 || n_variants == 0 {
         return Err("admixture_em requires k >= 1, n_samples >= 1, and n_variants >= 1".into());
     }
+    if !options.tol.is_finite() || options.tol < 0.0 {
+        return Err("admixture_em tol must be finite and non-negative".into());
+    }
+    let nk_s = n_samples
+        .checked_mul(k)
+        .ok_or("admixture_em Q matrix shape overflow")?;
+    let _ = n_variants
+        .checked_mul(k)
+        .ok_or("admixture_em F matrix shape overflow")?;
 
     let mut seed = options.seed ^ 0x9e37_79b9_7f4a_7c15;
-    let mut q = vec![0.0f64; n_samples * k];
+    let mut q = vec![0.0f64; nk_s];
     for x in &mut q {
         *x = 0.05 + next_uniform(&mut seed);
     }

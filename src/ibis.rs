@@ -362,10 +362,15 @@ pub fn find_ibd(
     {
         return Err("IBIS error rates must be finite and non-negative".into());
     }
+    if !options.min_cm.is_finite() || options.min_cm < 0.0 {
+        return Err("IBIS min_cm must be finite and non-negative".into());
+    }
     if let Some(m) = options.map_cm
-        && (m.len() != n_variants || m.iter().any(|x| !x.is_finite()))
+        && (m.len() != n_variants
+            || m.iter().any(|x| !x.is_finite())
+            || m.windows(2).any(|w| w[1] < w[0]))
     {
-        return Err("map_cm must match positions length and be finite".into());
+        return Err("map_cm must match positions length, be finite, and be non-decreasing".into());
     }
     let cohort = DiploidBitboards::pack(dosages, n_variants, n_samples, "IBIS")?;
     if n_samples < 2 || n_variants == 0 {

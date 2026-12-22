@@ -558,6 +558,7 @@ fn parse_var_layout(
     let mut offsets = Vec::with_capacity(n_variants);
     let mut lens = Vec::with_capacity(n_variants);
 
+    let header_end = f.stream_position()?;
     for (bi, &base_off) in base_offsets.iter().enumerate() {
         let b_start = bi * PGEN_BLOCK_SIZE;
         let b_len = (n_variants - b_start).min(PGEN_BLOCK_SIZE);
@@ -572,6 +573,10 @@ fn parse_var_layout(
         let mut len_buf = vec![0u8; b_len * vrec_len_bytes];
         f.read_exact(&mut len_buf)
             .map_err(|_| "truncated PLINK 2 .pgen record length table")?;
+        let table_end = f.stream_position()?;
+        if base_off < table_end.max(header_end) {
+            return Err("PLINK 2 .pgen block offset overlaps header table".into());
+        }
 
         let mut off = base_off;
         for i in 0..b_len {
@@ -816,11 +821,12 @@ impl PgenDataset {
                 .checked_mul(n_out_samples)
                 .ok_or("dosage matrix overflow")?,
         );
-        let mut file = File::open(&self.pgen_path)?;
+        let mut file = BufReader::new(File::open(&self.pgen_path)?);
         let mut raw = Vec::new();
         let mut row = vec![0i8; n_all];
         let mut anchor = vec![0i8; n_all];
         let mut anchor_idx: Option<usize> = None;
+        let mut cursor: Option<u64> = None;
 
         match &self.layout {
             PgenLayout::Fixed { data_offset } => {
@@ -864,9 +870,13 @@ impl PgenDataset {
                             .ok_or("PLINK 2 .pgen LD record has no preceding non-LD anchor")?;
                         if anchor_idx != Some(target_anchor) {
                             let a_len = lens[target_anchor] as usize;
+                            let a_off = offsets[target_anchor];
                             raw.resize(a_len, 0);
-                            file.seek(SeekFrom::Start(offsets[target_anchor]))?;
+                            if cursor != Some(a_off) {
+                                file.seek(SeekFrom::Start(a_off))?;
+                            }
                             file.read_exact(&mut raw)?;
+                            cursor = Some(a_off + a_len as u64);
                             decode_var_record(
                                 vrtypes[target_anchor],
                                 &raw,
@@ -877,15 +887,23 @@ impl PgenDataset {
                             anchor_idx = Some(target_anchor);
                         }
                         let r_len = lens[idx] as usize;
+                        let r_off = offsets[idx];
                         raw.resize(r_len, 0);
-                        file.seek(SeekFrom::Start(offsets[idx]))?;
+                        if cursor != Some(r_off) {
+                            file.seek(SeekFrom::Start(r_off))?;
+                        }
                         file.read_exact(&mut raw)?;
+                        cursor = Some(r_off + r_len as u64);
                         decode_var_record(vrt, &raw, n_all, Some(&anchor), &mut row)?;
                     } else {
                         let r_len = lens[idx] as usize;
+                        let r_off = offsets[idx];
                         raw.resize(r_len, 0);
-                        file.seek(SeekFrom::Start(offsets[idx]))?;
+                        if cursor != Some(r_off) {
+                            file.seek(SeekFrom::Start(r_off))?;
+                        }
                         file.read_exact(&mut raw)?;
+                        cursor = Some(r_off + r_len as u64);
                         decode_var_record(vrt, &raw, n_all, None, &mut row)?;
                         anchor.copy_from_slice(&row);
                         anchor_idx = Some(idx);

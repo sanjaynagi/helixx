@@ -63,49 +63,80 @@ fn pair_corrcoef(a: &[i8], b: &[i8], a_complete: bool, b_complete: bool) -> f64 
     let mut sxy = 0i64;
     if a_complete && b_complete {
         n = a.len() as i64;
-        let (ac, at) = a.as_chunks::<8>();
-        let (bc, bt) = b.as_chunks::<8>();
-        let mut sxv = [0i32; 8];
-        let mut syv = [0i32; 8];
-        let mut sxxv = [0i32; 8];
-        let mut syyv = [0i32; 8];
-        let mut sxyv = [0i32; 8];
-        for (x, y) in ac.iter().zip(bc) {
+        if a.len() <= 16_384 {
+            let (ac, at) = a.as_chunks::<8>();
+            let (bc, bt) = b.as_chunks::<8>();
+            let (mut sxv, mut syv, mut sxxv, mut syyv, mut sxyv) =
+                ([0i32; 8], [0i32; 8], [0i32; 8], [0i32; 8], [0i32; 8]);
+            for (x, y) in ac.iter().zip(bc) {
+                for k in 0..8 {
+                    let xi = i32::from(x[k]);
+                    let yi = i32::from(y[k]);
+                    sxv[k] += xi;
+                    syv[k] += yi;
+                    sxxv[k] += xi * xi;
+                    syyv[k] += yi * yi;
+                    sxyv[k] += xi * yi;
+                }
+            }
             for k in 0..8 {
-                let xi = i32::from(x[k]);
-                let yi = i32::from(y[k]);
-                sxv[k] += xi;
-                syv[k] += yi;
-                sxxv[k] += xi * xi;
-                syyv[k] += yi * yi;
-                sxyv[k] += xi * yi;
+                sx += i64::from(sxv[k]);
+                sy += i64::from(syv[k]);
+                sxx += i64::from(sxxv[k]);
+                syy += i64::from(syyv[k]);
+                sxy += i64::from(sxyv[k]);
+            }
+            for (&x, &y) in at.iter().zip(bt) {
+                let xi = i64::from(x);
+                let yi = i64::from(y);
+                sx += xi;
+                sy += yi;
+                sxx += xi * xi;
+                syy += yi * yi;
+                sxy += xi * yi;
+            }
+        } else {
+            // Batch in chunks of 16,384 to prevent i32 overflow even on polyploid values up to 127.
+            for (a_blk, b_blk) in a.chunks(16_384).zip(b.chunks(16_384)) {
+                let (ac, at) = a_blk.as_chunks::<8>();
+                let (bc, bt) = b_blk.as_chunks::<8>();
+                let (mut sxv, mut syv, mut sxxv, mut syyv, mut sxyv) =
+                    ([0i32; 8], [0i32; 8], [0i32; 8], [0i32; 8], [0i32; 8]);
+                for (x, y) in ac.iter().zip(bc) {
+                    for k in 0..8 {
+                        let xi = i32::from(x[k]);
+                        let yi = i32::from(y[k]);
+                        sxv[k] += xi;
+                        syv[k] += yi;
+                        sxxv[k] += xi * xi;
+                        syyv[k] += yi * yi;
+                        sxyv[k] += xi * yi;
+                    }
+                }
+                for k in 0..8 {
+                    sx += i64::from(sxv[k]);
+                    sy += i64::from(syv[k]);
+                    sxx += i64::from(sxxv[k]);
+                    syy += i64::from(syyv[k]);
+                    sxy += i64::from(sxyv[k]);
+                }
+                for (&x, &y) in at.iter().zip(bt) {
+                    let xi = i64::from(x);
+                    let yi = i64::from(y);
+                    sx += xi;
+                    sy += yi;
+                    sxx += xi * xi;
+                    syy += yi * yi;
+                    sxy += xi * yi;
+                }
             }
         }
-        for k in 0..8 {
-            sx += i64::from(sxv[k]);
-            sy += i64::from(syv[k]);
-            sxx += i64::from(sxxv[k]);
-            syy += i64::from(syyv[k]);
-            sxy += i64::from(sxyv[k]);
-        }
-        for (&x, &y) in at.iter().zip(bt) {
-            let xi = i64::from(x);
-            let yi = i64::from(y);
-            sx += xi;
-            sy += yi;
-            sxx += xi * xi;
-            syy += yi * yi;
-            sxy += xi * yi;
-        }
-    } else {
+    } else if a.len() <= 16_384 {
         let (ac, at) = a.as_chunks::<8>();
         let (bc, bt) = b.as_chunks::<8>();
-        let mut nv = [0i32; 8];
-        let mut sxv = [0i32; 8];
-        let mut syv = [0i32; 8];
-        let mut sxxv = [0i32; 8];
-        let mut syyv = [0i32; 8];
-        let mut sxyv = [0i32; 8];
+        let (mut nv, mut sxv, mut syv, mut sxxv, mut syyv, mut sxyv) = (
+            [0i32; 8], [0i32; 8], [0i32; 8], [0i32; 8], [0i32; 8], [0i32; 8],
+        );
         for (x, y) in ac.iter().zip(bc) {
             for k in 0..8 {
                 let ok = i32::from((x[k] | y[k]) >= 0);
@@ -139,6 +170,50 @@ fn pair_corrcoef(a: &[i8], b: &[i8], a_complete: bool, b_complete: bool) -> f64 
                 sxy += xi * yi;
             }
         }
+    } else {
+        for (a_blk, b_blk) in a.chunks(16_384).zip(b.chunks(16_384)) {
+            let (ac, at) = a_blk.as_chunks::<8>();
+            let (bc, bt) = b_blk.as_chunks::<8>();
+            let mut nv = [0i32; 8];
+            let mut sxv = [0i32; 8];
+            let mut syv = [0i32; 8];
+            let mut sxxv = [0i32; 8];
+            let mut syyv = [0i32; 8];
+            let mut sxyv = [0i32; 8];
+            for (x, y) in ac.iter().zip(bc) {
+                for k in 0..8 {
+                    let ok = i32::from((x[k] | y[k]) >= 0);
+                    let xi = i32::from(x[k]) * ok;
+                    let yi = i32::from(y[k]) * ok;
+                    nv[k] += ok;
+                    sxv[k] += xi;
+                    syv[k] += yi;
+                    sxxv[k] += xi * xi;
+                    syyv[k] += yi * yi;
+                    sxyv[k] += xi * yi;
+                }
+            }
+            for k in 0..8 {
+                n += i64::from(nv[k]);
+                sx += i64::from(sxv[k]);
+                sy += i64::from(syv[k]);
+                sxx += i64::from(sxxv[k]);
+                syy += i64::from(syyv[k]);
+                sxy += i64::from(sxyv[k]);
+            }
+            for (&x, &y) in at.iter().zip(bt) {
+                if x >= 0 && y >= 0 {
+                    let xi = i64::from(x);
+                    let yi = i64::from(y);
+                    n += 1;
+                    sx += xi;
+                    sy += yi;
+                    sxx += xi * xi;
+                    syy += yi * yi;
+                    sxy += xi * yi;
+                }
+            }
+        }
     }
     if n < 2 {
         return f64::NAN;
@@ -156,17 +231,118 @@ fn pair_corrcoef(a: &[i8], b: &[i8], a_complete: bool, b_complete: bool) -> f64 
 /// branchless missing-aware Rogers & Huff `r` over diploid dosages (`0, 1, 2, <0`).
 struct DosageBitboards {
     words: usize,
+    n_samples: usize,
     /// Row-major `(n_variants, words)` triples `[valid, het, hom2]`.
     data: Vec<[u64; 3]>,
+    /// Per-variant completeness flag (`true` iff zero missing calls).
+    complete: Vec<bool>,
+    /// Precomputed `(sx, sxx)` for complete variants.
+    sums: Vec<(i64, i64)>,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "popcnt")]
+unsafe fn pair_sxy_popcnt(a: &[[u64; 3]], b: &[[u64; 3]]) -> i64 {
+    let mut sxy = 0i64;
+    for (&[_, h1i, h2i], &[_, h1j, h2j]) in a.iter().zip(b) {
+        sxy += (h1i & h1j).count_ones() as i64
+            + 2 * ((h1i & h2j).count_ones() as i64 + (h2i & h1j).count_ones() as i64)
+            + 4 * (h2i & h2j).count_ones() as i64;
+    }
+    sxy
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "popcnt")]
+unsafe fn pair_stats_missing_popcnt(
+    a: &[[u64; 3]],
+    b: &[[u64; 3]],
+) -> (i64, i64, i64, i64, i64, i64) {
+    let (mut n, mut sx, mut sy, mut sxx, mut syy, mut sxy) = (0i64, 0i64, 0i64, 0i64, 0i64, 0i64);
+    for (&[vi, h1i, h2i], &[vj, h1j, h2j]) in a.iter().zip(b) {
+        let both = vi & vj;
+        let a1 = h1i & both;
+        let a2 = h2i & both;
+        let b1 = h1j & both;
+        let b2 = h2j & both;
+        let c_a1 = a1.count_ones() as i64;
+        let c_a2 = a2.count_ones() as i64;
+        let c_b1 = b1.count_ones() as i64;
+        let c_b2 = b2.count_ones() as i64;
+        n += both.count_ones() as i64;
+        sx += c_a1 + 2 * c_a2;
+        sy += c_b1 + 2 * c_b2;
+        sxx += c_a1 + 4 * c_a2;
+        syy += c_b1 + 4 * c_b2;
+        sxy += (a1 & b1).count_ones() as i64
+            + 2 * ((a1 & b2).count_ones() as i64 + (a2 & b1).count_ones() as i64)
+            + 4 * (a2 & b2).count_ones() as i64;
+    }
+    (n, sx, sy, sxx, syy, sxy)
+}
+
+#[inline]
+fn pair_sxy_scalar(a: &[[u64; 3]], b: &[[u64; 3]]) -> i64 {
+    let mut s = 0i64;
+    for (&[_, h1i, h2i], &[_, h1j, h2j]) in a.iter().zip(b) {
+        s += (h1i & h1j).count_ones() as i64
+            + 2 * ((h1i & h2j).count_ones() as i64 + (h2i & h1j).count_ones() as i64)
+            + 4 * (h2i & h2j).count_ones() as i64;
+    }
+    s
+}
+
+#[inline]
+fn pair_stats_missing_scalar(a: &[[u64; 3]], b: &[[u64; 3]]) -> (i64, i64, i64, i64, i64, i64) {
+    let (mut n, mut sx, mut sy, mut sxx, mut syy, mut sxy) = (0i64, 0i64, 0i64, 0i64, 0i64, 0i64);
+    for (&[vi, h1i, h2i], &[vj, h1j, h2j]) in a.iter().zip(b) {
+        let both = vi & vj;
+        let a1 = h1i & both;
+        let a2 = h2i & both;
+        let b1 = h1j & both;
+        let b2 = h2j & both;
+        let c_a1 = a1.count_ones() as i64;
+        let c_a2 = a2.count_ones() as i64;
+        let c_b1 = b1.count_ones() as i64;
+        let c_b2 = b2.count_ones() as i64;
+        n += both.count_ones() as i64;
+        sx += c_a1 + 2 * c_a2;
+        sy += c_b1 + 2 * c_b2;
+        sxx += c_a1 + 4 * c_a2;
+        syy += c_b1 + 4 * c_b2;
+        sxy += (a1 & b1).count_ones() as i64
+            + 2 * ((a1 & b2).count_ones() as i64 + (a2 & b1).count_ones() as i64)
+            + 4 * (a2 & b2).count_ones() as i64;
+    }
+    (n, sx, sy, sxx, syy, sxy)
+}
+
+#[inline]
+fn finalize_r(n: i64, sx: i64, sy: i64, sxx: i64, syy: i64, sxy: i64) -> f64 {
+    if n < 2 {
+        return f64::NAN;
+    }
+    let cov = (n * sxy - sx * sy) as f64;
+    let vx = (n * sxx - sx * sx) as f64;
+    let vy = (n * syy - sy * sy) as f64;
+    if vx <= 0.0 || vy <= 0.0 {
+        return f64::NAN;
+    }
+    (cov / (vx * vy).sqrt()).clamp(-1.0, 1.0)
 }
 
 impl DosageBitboards {
     fn try_pack(dosages: &[i8], n_variants: usize, n_samples: usize) -> Option<Self> {
         let words = n_samples.div_ceil(64);
         let mut data = vec![[0u64; 3]; n_variants * words];
+        let mut complete = vec![true; n_variants];
+        let mut sums = vec![(0i64, 0i64); n_variants];
         for v in 0..n_variants {
             let row = &dosages[v * n_samples..(v + 1) * n_samples];
             let dst = &mut data[v * words..(v + 1) * words];
+            let mut all_valid = true;
+            let mut sx = 0i64;
+            let mut sxx = 0i64;
             for (wi, chunk) in row.chunks(64).enumerate() {
                 let mut valid = 0u64;
                 let mut het = 0u64;
@@ -180,15 +356,29 @@ impl DosageBitboards {
                         valid |= bit;
                         if g == 1 {
                             het |= bit;
+                            sx += 1;
+                            sxx += 1;
                         } else if g == 2 {
                             hom2 |= bit;
+                            sx += 2;
+                            sxx += 4;
                         }
+                    } else {
+                        all_valid = false;
                     }
                 }
                 dst[wi] = [valid, het, hom2];
             }
+            complete[v] = all_valid;
+            sums[v] = (sx, sxx);
         }
-        Some(Self { words, data })
+        Some(Self {
+            words,
+            n_samples,
+            data,
+            complete,
+            sums,
+        })
     }
 
     #[inline]
@@ -197,43 +387,47 @@ impl DosageBitboards {
         &self.data[start..start + self.words]
     }
 
+    #[inline(always)]
+    fn pair_r_complete(&self, i: usize, j: usize) -> f64 {
+        let ra = self.row(i);
+        let rb = self.row(j);
+        let (sx, sxx) = self.sums[i];
+        let (sy, syy) = self.sums[j];
+        #[cfg(target_arch = "x86_64")]
+        let sxy = if is_x86_feature_detected!("popcnt") {
+            // SAFETY: guarded by runtime `popcnt` detection above.
+            unsafe { pair_sxy_popcnt(ra, rb) }
+        } else {
+            pair_sxy_scalar(ra, rb)
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let sxy = pair_sxy_scalar(ra, rb);
+        finalize_r(self.n_samples as i64, sx, sy, sxx, syy, sxy)
+    }
+
+    #[inline(always)]
+    fn pair_r_missing(&self, i: usize, j: usize) -> f64 {
+        let ra = self.row(i);
+        let rb = self.row(j);
+        #[cfg(target_arch = "x86_64")]
+        let (n, sx, sy, sxx, syy, sxy) = if is_x86_feature_detected!("popcnt") {
+            // SAFETY: guarded by runtime `popcnt` detection above.
+            unsafe { pair_stats_missing_popcnt(ra, rb) }
+        } else {
+            pair_stats_missing_scalar(ra, rb)
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let (n, sx, sy, sxx, syy, sxy) = pair_stats_missing_scalar(ra, rb);
+        finalize_r(n, sx, sy, sxx, syy, sxy)
+    }
+
     #[inline]
     fn pair_r(&self, i: usize, j: usize) -> f64 {
-        let mut n = 0i64;
-        let mut sx = 0i64;
-        let mut sy = 0i64;
-        let mut sxx = 0i64;
-        let mut syy = 0i64;
-        let mut sxy = 0i64;
-        for (&[vi, h1i, h2i], &[vj, h1j, h2j]) in self.row(i).iter().zip(self.row(j)) {
-            let both = vi & vj;
-            let a1 = h1i & both;
-            let a2 = h2i & both;
-            let b1 = h1j & both;
-            let b2 = h2j & both;
-            let c_a1 = a1.count_ones() as i64;
-            let c_a2 = a2.count_ones() as i64;
-            let c_b1 = b1.count_ones() as i64;
-            let c_b2 = b2.count_ones() as i64;
-            n += both.count_ones() as i64;
-            sx += c_a1 + 2 * c_a2;
-            sy += c_b1 + 2 * c_b2;
-            sxx += c_a1 + 4 * c_a2;
-            syy += c_b1 + 4 * c_b2;
-            sxy += (a1 & b1).count_ones() as i64
-                + 2 * ((a1 & b2).count_ones() as i64 + (a2 & b1).count_ones() as i64)
-                + 4 * (a2 & b2).count_ones() as i64;
+        if self.complete[i] && self.complete[j] {
+            self.pair_r_complete(i, j)
+        } else {
+            self.pair_r_missing(i, j)
         }
-        if n < 2 {
-            return f64::NAN;
-        }
-        let cov = (n * sxy - sx * sy) as f64;
-        let vx = (n * sxx - sx * sx) as f64;
-        let vy = (n * syy - sy * sy) as f64;
-        if vx <= 0.0 || vy <= 0.0 {
-            return f64::NAN;
-        }
-        (cov / (vx * vy).sqrt()).clamp(-1.0, 1.0)
     }
 }
 

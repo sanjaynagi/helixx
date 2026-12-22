@@ -93,7 +93,29 @@ impl Args {
             let tok = &raw[i];
             if let Some(name) = tok.strip_prefix("--") {
                 if let Some((k, v)) = name.split_once('=') {
-                    out.flags.insert(k.to_owned(), v.to_owned());
+                    if matches!(
+                        k,
+                        "help"
+                            | "merge"
+                            | "no-ibd2"
+                            | "phased"
+                            | "logistic"
+                            | "firth"
+                            | "impute-mean"
+                    ) {
+                        match v.to_ascii_lowercase().as_str() {
+                            "true" | "1" | "yes" => out.bools.push(k.to_owned()),
+                            "false" | "0" | "no" => {}
+                            _ => {
+                                return Err(format!(
+                                    "invalid boolean value for --{k}: {v} (expected true|false)"
+                                )
+                                .into());
+                            }
+                        }
+                    } else {
+                        out.flags.insert(k.to_owned(), v.to_owned());
+                    }
                 } else if matches!(
                     name,
                     "help" | "merge" | "no-ibd2" | "phased" | "logistic" | "firth" | "impute-mean"
@@ -226,6 +248,9 @@ fn detect_format(input: &str) -> InputFormat {
 }
 
 fn load_callable_ranges(args: &Args, contig: &str) -> Result<Option<Vec<(u64, u64)>>> {
+    if args.get("bed").is_some() && args.get("gff").is_some() {
+        return Err("specify at most one of --bed or --gff".into());
+    }
     if let Some(bed_path) = args.get("bed") {
         let ivs = intervals::read_bed(bed_path)?;
         return Ok(Some(intervals::callable_for_contig(&ivs, contig)));
@@ -743,6 +768,9 @@ fn run_ld(input: &str, args: &Args) -> Result<()> {
     }
     let min_r2 = args.get_f64("min-r2", 0.2)?;
     let mode = args.get("mode").unwrap_or("decay");
+    if !matches!(mode, "decay" | "pairs") {
+        return Err(format!("invalid --mode {mode}; expected decay or pairs").into());
+    }
     let is_json = args.format()? == "json";
 
     if phased {
