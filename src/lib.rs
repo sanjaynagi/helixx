@@ -5,6 +5,7 @@ mod bitboard;
 pub mod distance;
 pub mod genotype;
 pub mod ibis;
+pub mod intervals;
 pub mod io;
 pub mod ld;
 pub mod pc_relate;

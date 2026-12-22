@@ -14,6 +14,7 @@ parallel = ["dep:rayon"]
 gzip = ["dep:flate2"]
 vcz = ["parallel", "dep:zarrs", "dep:blosc-src", "dep:serde_json"]
 cloud = ["vcz", "dep:ureq"]
+cli = ["parallel", "vcz", "gzip", "cloud"]
 python = ["vcz", "gzip", "cloud", "dep:pyo3", "dep:numpy"]
 
 [dependencies]
@@ -25,6 +26,11 @@ serde_json = {version = "1", optional = true}
 ureq = {version = "3.6", optional = true, default-features = false, features = ["native-tls", "gzip"]}
 rayon = { version = "1.11", optional = true }
 zarrs = {version = "0.23.15", optional = true, default-features = false, features = ["filesystem", "blosc", "crc32c", "gzip", "sharding", "zstd"]}
+
+[[bin]]
+name = "helixx"
+path = "src/main.rs"
+required-features = ["cli"]
 
 [[example]]
 name = "scan"

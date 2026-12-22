@@ -297,6 +297,14 @@ Same `20,000` SNPs × `1,000` samples `cohort.bed` (1 planted twin pair, median 
 
 Remaining Phase 8/9 note: `grm` materializes an `n_samples × m` `f64` matrix (`160 MB` for `20k × 1k`) before `symmetric_gram`, which accounts for the remaining single-thread gap versus `PLINK v2.00a3` (`1,030.61 ms` vs `235.71 ms`) and Apple AMX `dgemm` (`1.239 ms` vs `0.550 ms` on `2k × 200`). Fusing dosage decoding directly into `BK`-wide packed panels (avoiding the full `W` matrix allocation) or offering an optional `f32`/GPU backend are the highest-leverage next steps.
 
+## Phase 8.5 phased haplotype LD (Apple M4)
+
+Measured via Python binding (`helixx.phased_ld_matrix`, computing `D`, `D'`, `r`, `r²`, and `n` jointly with exact `i128` determinant and single `AND + POPCNT` per 64 haplotypes on complete cohorts) versus `scikit-allel 1.3.13` `rogers_huff_r` (`r` only, internal `float32`), median of 7 runs after warm-up:
+
+| Workload | `helixx` ms | `scikit-allel` ms | Speedup | Max `|Δr|` |
+| --- | ---: | ---: | ---: | ---: |
+| `phased_ld_matrix` (`500 × 400` haps) | **1.237** | 46.778 | **37.8×** | `1.78e-7` |
+
 ## Environment and limits
 
 Apple M4, macOS 26.5.2, Rust 1.100.1 (aarch64, Cargo release defaults), Python 3.12, scikit-allel 1.3.13, bio2zarr 0.2.1. Cross-compilation for `x86_64-apple-darwin` passed (`cargo check --locked --release --target x86_64-apple-darwin --all-targets`), but x86-64 runtime execution has not been verified on this host (no Rosetta/x86-64 hardware or Docker). See [reproduction commands](README.md), [Cargo.lock](Cargo.lock) and [Python versions](scripts/requirements.txt). Both comparisons use warm local storage. Worker settings do not guarantee equal CPU utilisation. Cold caches, broad hardware coverage, very wide cohorts, and a public redistributable real-data store remain Phase 4 release checks.

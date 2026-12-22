@@ -6,7 +6,7 @@ Build a Rust library and CLI (`helixx`) that can answer population and statistic
 
 ## Progress
 
-Phases 1–3 and 5–8 (CPU pass) are complete and verified on both Apple M4 (`arm64`) and Linux `x86_64` (Intel Xeon Gold 6254, AVX-512F). See [benchmark results and limitations](BENCHMARKS.md) and [reproduction commands](README.md). Phase 4 remains open pending a public redistributable real-data fixture (Dryad API download returned HTTP 401 without a bearer token), and the private NVIDIA GPU check (`kr-colab/pg_gpu`) awaits a CUDA host. Phase 8.5 (BED/GFF/GTF parsers, phased haplotype LD, and CLI binary) and the modular statistical genetics roadmap precede Phase 9 public release.
+Phases 1–3 and 5–8.5 (CPU pass) are complete and verified on both Apple M4 (`arm64`) and Linux `x86_64` (Intel Xeon Gold 6254, AVX-512F). See [benchmark results and limitations](BENCHMARKS.md) and [reproduction commands](README.md). Phase 4 remains open pending a public redistributable real-data fixture (Dryad API download returned HTTP 401 without a bearer token), and the private NVIDIA GPU check (`kr-colab/pg_gpu`) awaits a CUDA host. Phase 9 (public release, CI, crates.io/PyPI, at-scale benchmarks, manuscript) and Phase 10 (modular `statgen` expansion) are next.
 
 - [x] Phase 1. Verify selected raw calls, storage bytes and tile counts on bio2zarr output.
 - [x] Phase 2. Match the serial and in-memory statistics across both chunk layouts and the Python reference.
@@ -138,10 +138,10 @@ Establish the Python and decode-only baselines in milestone 1. If the reader alo
 - [ ] Remaining CPU/I/O wins: fuse dosage decoding directly into `BK`-wide packed panels in `grm` (avoid full `160 MB` `W` allocation), `memchr`/word-level `\t` scanning in `src/vcf.rs`, runtime `POPCNT` in `DosageBitboards::pair_r`, `parallel` `get_partial_many` prefetching across Zarr v3 shards, and OpenEvolve-guided search.
 - [ ] Optional **GPU backend** (`wgpu` / Metal on Apple Silicon, CUDA on Linux) for genuinely compute-bound `O(M²)`/`O(N²)` kernels (dense LD, local PCA, GRM at biobank scale), keeping CPU + streaming I/O dependency-free.
 
-### 8.5. General-genetics usability & haplotype LD (Next)
-- [ ] **BED / GFF3 / GTF parsers** (`src/intervals.rs`, zero-dep under `--no-default-features`): convert 0-based half-open BED and 1-based inclusive GFF3/GTF (`ID`/`gene_id`/`gene_name`, feature-type filters) into `Region`, merged `Callable::Intervals` masks, and per-gene/feature windows.
-- [ ] **Phased haplotype LD** (`src/ld.rs`): bit-parallel `u64` packed haplotype representation with runtime-dispatched `POPCNT` for exact phased `D`, `D'`, `r`, and `r²` with missing masks, bounded-distance windows (`max_dist_bp` / `max_sites`), LD decay curves, and thresholded pair output.
-- [ ] **CLI binary** (`helixx`, feature-gated `cli` so library users pay zero extra compile cost): unified subcommands (`windows`, `qc`, `ld`, `pca`, `grm`, `king`, `ibis`, `roh`, `tskit`) across `.vcz`, PLINK `.bed`, `.vcf/.vcf.gz`, `.bcf`, and `.trees`, with `--bed`/`--gff` inputs and TSV/JSON/CSV stdout.
+### 8.5. General-genetics usability & haplotype LD (Complete)
+- [x] **BED / GFF3 / GTF parsers** (`src/intervals.rs`, zero-dep under `--no-default-features`): convert 0-based half-open BED and 1-based inclusive GFF3/GTF (`ID`/`gene_id`/`gene_name`, feature-type filters, `%XX` decoding, `##FASTA` stop) into `Region`, merged `Callable::Intervals` masks, and per-gene/feature windows.
+- [x] **Phased haplotype LD** (`src/ld.rs`): bit-parallel `u64` packed haplotype representation (single `AND + POPCNT` per 64 haplotypes on complete cohorts, runtime-dispatched `POPCNT` on `x86_64`, exact `i128` determinant) for `D`, `D'`, `r`, and `r²` with missing masks, bounded-distance windows (`phased_bounded_ld`), and streaming LD decay curves (`phased_ld_decay`). **37.8× faster** than `scikit-allel` on `500 × 400` haplotypes.
+- [x] **CLI binary** (`helixx`, feature-gated `cli` so library users pay zero extra compile cost): unified subcommands (`windows`, `qc`, `grm`, `king`, `ibis`, `pca`, `ld`, `roh`, `tskit`, `intervals`) across `.vcz`, PLINK `.bed`, `.vcf/.vcf.gz`, `.bcf`, and `.trees`, with `--bed`/`--gff` inputs and TSV/JSON stdout.
 
 ### 9. Public v0.1 / v1.0 release, at-scale testing & manuscript
 - Confirm final public name (`helixx` or replacement) and trademark/ecosystem clearance.

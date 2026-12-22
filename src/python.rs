@@ -5,6 +5,7 @@ use crate::{
     distance::{self, GrmMethod, Metric},
     genotype,
     ibis::{self, IbdKind, IbisOptions},
+    intervals,
     io::{DosageBlock, Filter, QcSummary, Query, RegionQuery},
     ld, pc_relate,
     pca::{self, Scaler},
@@ -1827,6 +1828,196 @@ impl PyTreeSequence {
     }
 }
 
+#[pyfunction]
+#[pyo3(name = "phased_ld_matrix")]
+#[allow(clippy::type_complexity)]
+fn py_phased_ld_matrix<'py>(
+    py: Python<'py>,
+    haplotypes: PyReadonlyArray2<'py, i8>,
+) -> PyResult<(
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<u64>>,
+)> {
+    let s = haplotypes.shape();
+    let data = haplotypes.as_slice()?;
+    let rows = py
+        .detach(|| ld::phased_ld_matrix(data, s[0], s[1]))
+        .map_err(py_err)?;
+    let n = rows.len();
+    let mut d = Vec::with_capacity(n);
+    let mut dp = Vec::with_capacity(n);
+    let mut r = Vec::with_capacity(n);
+    let mut r2 = Vec::with_capacity(n);
+    let mut cnt = Vec::with_capacity(n);
+    for st in rows {
+        d.push(st.d);
+        dp.push(st.d_prime);
+        r.push(st.r);
+        r2.push(st.r2);
+        cnt.push(st.n);
+    }
+    Ok((
+        d.into_pyarray(py),
+        dp.into_pyarray(py),
+        r.into_pyarray(py),
+        r2.into_pyarray(py),
+        cnt.into_pyarray(py),
+    ))
+}
+
+#[pyfunction]
+#[pyo3(name = "phased_bounded_ld", signature = (haplotypes, positions, max_distance, min_r2=0.0))]
+#[allow(clippy::type_complexity)]
+fn py_phased_bounded_ld<'py>(
+    py: Python<'py>,
+    haplotypes: PyReadonlyArray2<'py, i8>,
+    positions: PyReadonlyArray1<'py, u64>,
+    max_distance: u64,
+    min_r2: f64,
+) -> PyResult<(
+    Bound<'py, PyArray1<usize>>,
+    Bound<'py, PyArray1<usize>>,
+    Bound<'py, PyArray1<u64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<u64>>,
+)> {
+    let s = haplotypes.shape();
+    let data = haplotypes.as_slice()?;
+    let pos = positions.as_slice()?;
+    let pairs = py
+        .detach(|| ld::phased_bounded_ld(data, pos, s[1], max_distance, min_r2))
+        .map_err(py_err)?;
+    let n = pairs.len();
+    let mut ii = Vec::with_capacity(n);
+    let mut jj = Vec::with_capacity(n);
+    let mut dist = Vec::with_capacity(n);
+    let mut d = Vec::with_capacity(n);
+    let mut dp = Vec::with_capacity(n);
+    let mut r = Vec::with_capacity(n);
+    let mut r2 = Vec::with_capacity(n);
+    let mut cnt = Vec::with_capacity(n);
+    for p in pairs {
+        ii.push(p.i);
+        jj.push(p.j);
+        dist.push(p.distance);
+        d.push(p.stats.d);
+        dp.push(p.stats.d_prime);
+        r.push(p.stats.r);
+        r2.push(p.stats.r2);
+        cnt.push(p.stats.n);
+    }
+    Ok((
+        ii.into_pyarray(py),
+        jj.into_pyarray(py),
+        dist.into_pyarray(py),
+        d.into_pyarray(py),
+        dp.into_pyarray(py),
+        r.into_pyarray(py),
+        r2.into_pyarray(py),
+        cnt.into_pyarray(py),
+    ))
+}
+
+#[pyfunction]
+#[pyo3(name = "phased_ld_decay")]
+#[allow(clippy::type_complexity)]
+fn py_phased_ld_decay<'py>(
+    py: Python<'py>,
+    haplotypes: PyReadonlyArray2<'py, i8>,
+    positions: PyReadonlyArray1<'py, u64>,
+    max_distance: u64,
+    bin_size: u64,
+) -> PyResult<(
+    Bound<'py, PyArray1<u64>>,
+    Bound<'py, PyArray1<u64>>,
+    Bound<'py, PyArray1<u64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+)> {
+    let s = haplotypes.shape();
+    let data = haplotypes.as_slice()?;
+    let pos = positions.as_slice()?;
+    let bins = py
+        .detach(|| ld::phased_ld_decay(data, pos, s[1], max_distance, bin_size))
+        .map_err(py_err)?;
+    let n = bins.len();
+    let mut starts = Vec::with_capacity(n);
+    let mut ends = Vec::with_capacity(n);
+    let mut counts = Vec::with_capacity(n);
+    let mut mean_r2 = Vec::with_capacity(n);
+    let mut mean_dp = Vec::with_capacity(n);
+    for b in bins {
+        starts.push(b.start);
+        ends.push(b.end);
+        counts.push(b.count);
+        mean_r2.push(b.mean_r2);
+        mean_dp.push(b.mean_abs_d_prime);
+    }
+    Ok((
+        starts.into_pyarray(py),
+        ends.into_pyarray(py),
+        counts.into_pyarray(py),
+        mean_r2.into_pyarray(py),
+        mean_dp.into_pyarray(py),
+    ))
+}
+
+#[pyfunction]
+#[pyo3(name = "read_bed")]
+fn py_read_bed<'py>(py: Python<'py>, path: &str) -> PyResult<Bound<'py, PyList>> {
+    let ivs = py.detach(|| intervals::read_bed(path)).map_err(py_err)?;
+    let out = PyList::empty(py);
+    for iv in ivs {
+        let d = PyDict::new(py);
+        d.set_item("contig", iv.contig)?;
+        d.set_item("start", iv.start)?;
+        d.set_item("end", iv.end)?;
+        d.set_item("name", iv.name)?;
+        d.set_item("score", iv.score)?;
+        d.set_item("strand", iv.strand.as_str())?;
+        out.append(d)?;
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(name = "read_gff", signature = (path, feature_types=None))]
+fn py_read_gff<'py>(
+    py: Python<'py>,
+    path: &str,
+    feature_types: Option<Vec<String>>,
+) -> PyResult<Bound<'py, PyList>> {
+    let feats = py
+        .detach(|| {
+            let refs: Option<Vec<&str>> = feature_types
+                .as_ref()
+                .map(|v| v.iter().map(String::as_str).collect());
+            intervals::read_gff(path, refs.as_deref())
+        })
+        .map_err(py_err)?;
+    let out = PyList::empty(py);
+    for f in feats {
+        let d = PyDict::new(py);
+        d.set_item("contig", &f.contig)?;
+        d.set_item("source", &f.source)?;
+        d.set_item("type", &f.feature_type)?;
+        d.set_item("start", f.start)?;
+        d.set_item("end", f.end)?;
+        d.set_item("score", f.score)?;
+        d.set_item("strand", f.strand.as_str())?;
+        d.set_item("gene_id", f.gene_id())?;
+        d.set_item("gene_name", f.gene_name())?;
+        out.append(d)?;
+    }
+    Ok(out)
+}
+
 #[pymodule]
 fn helixx(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTreeSequence>()?;
@@ -1895,6 +2086,11 @@ fn helixx(m: &Bound<'_, PyModule>) -> PyResult<()> {
         py_tskit_f4,
         py_tskit_afs,
         py_tskit_load_dosages,
+        py_phased_ld_matrix,
+        py_phased_bounded_ld,
+        py_phased_ld_decay,
+        py_read_bed,
+        py_read_gff,
     );
     Ok(())
 }

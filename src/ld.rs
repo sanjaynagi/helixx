@@ -449,3 +449,457 @@ pub fn locate_unlinked(
     }
     Ok(keep)
 }
+
+/// Exact phased haplotype linkage disequilibrium statistics for a biallelic SNP pair.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhasedLd {
+    /// Linkage disequilibrium coefficient `D = p_11 - p_i * p_j`.
+    pub d: f64,
+    /// Signed Lewontin's `D'` in `[-1, 1]` (`|D'|` is `d_prime.abs()`).
+    pub d_prime: f64,
+    /// Correlation `r = D / sqrt(p_i * q_i * p_j * q_j)` in `[-1, 1]`.
+    pub r: f64,
+    /// Squared correlation `r^2` in `[0, 1]`.
+    pub r2: f64,
+    /// Number of jointly called haplotypes.
+    pub n: u64,
+}
+
+/// A phased variant pair within a physical distance window passing `min_r2`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhasedLdPair {
+    pub i: usize,
+    pub j: usize,
+    pub distance: u64,
+    pub stats: PhasedLd,
+}
+
+/// Summary bin for phased LD decay curves.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LdDecayBin {
+    /// Inclusive lower distance bound (bp).
+    pub start: u64,
+    /// Exclusive upper distance bound (bp).
+    pub end: u64,
+    /// Number of informative (finite `r^2`) variant pairs in this bin.
+    pub count: u64,
+    pub mean_r2: f64,
+    pub mean_abs_d_prime: f64,
+}
+
+#[inline]
+fn phased_stats_from_counts(n: u64, c_i: u64, c_j: u64, n11: u64) -> PhasedLd {
+    if n < 2 {
+        return PhasedLd {
+            d: f64::NAN,
+            d_prime: f64::NAN,
+            r: f64::NAN,
+            r2: f64::NAN,
+            n,
+        };
+    }
+    let m0_i = n - c_i;
+    let m0_j = n - c_j;
+    if c_i == 0 || m0_i == 0 || c_j == 0 || m0_j == 0 {
+        return PhasedLd {
+            d: 0.0,
+            d_prime: f64::NAN,
+            r: f64::NAN,
+            r2: f64::NAN,
+            n,
+        };
+    }
+    let n10 = c_i - n11;
+    let n01 = c_j - n11;
+    let n00 = m0_i - n01;
+    // Exact integer determinant prevents catastrophic cancellation near D = 0.
+    let det =
+        (u128::from(n00) * u128::from(n11)) as i128 - (u128::from(n01) * u128::from(n10)) as i128;
+    let det_f = det as f64;
+    let nf = n as f64;
+    let d = det_f / (nf * nf);
+    let ci_f = c_i as f64;
+    let m0i_f = m0_i as f64;
+    let cj_f = c_j as f64;
+    let m0j_f = m0_j as f64;
+    let prod = ci_f * m0i_f * cj_f * m0j_f;
+    let r = (det_f / prod.sqrt()).clamp(-1.0, 1.0);
+    let r2 = ((det_f * det_f) / prod).clamp(0.0, 1.0);
+    let d_prime = if det > 0 {
+        let d_max = (ci_f * m0j_f).min(m0i_f * cj_f);
+        (det_f / d_max).clamp(0.0, 1.0)
+    } else if det < 0 {
+        let d_max = (ci_f * cj_f).min(m0i_f * m0j_f);
+        (det_f / d_max).clamp(-1.0, 0.0)
+    } else {
+        0.0
+    };
+    PhasedLd {
+        d,
+        d_prime,
+        r,
+        r2,
+        n,
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "popcnt")]
+unsafe fn phased_n11_complete_popcnt(a: &[u64], b: &[u64]) -> u64 {
+    let mut n11 = 0u64;
+    for (&x, &y) in a.iter().zip(b) {
+        n11 += (x & y).count_ones() as u64;
+    }
+    n11
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "popcnt")]
+unsafe fn phased_counts_missing_popcnt(
+    ai: &[u64],
+    vi: &[u64],
+    aj: &[u64],
+    vj: &[u64],
+) -> (u64, u64, u64, u64) {
+    let mut n = 0u64;
+    let mut ci = 0u64;
+    let mut cj = 0u64;
+    let mut n11 = 0u64;
+    for (((&a0, &v0), &a1), &v1) in ai.iter().zip(vi).zip(aj).zip(vj) {
+        let both = v0 & v1;
+        n += both.count_ones() as u64;
+        let x = a0 & both;
+        let y = a1 & both;
+        ci += x.count_ones() as u64;
+        cj += y.count_ones() as u64;
+        n11 += (x & y).count_ones() as u64;
+    }
+    (n, ci, cj, n11)
+}
+
+/// Bit-parallel packed binary haplotypes (`0`, `1`, negative = missing).
+/// When no calls are missing, only `alt` and per-variant `alt_counts` are stored,
+/// reducing pairwise LD to a single `AND + POPCNT` per 64 haplotypes.
+struct HaplotypeBitboards {
+    n_haplotypes: usize,
+    n_blocks: usize,
+    alt: Vec<u64>,
+    valid: Vec<u64>,
+    alt_counts: Vec<u64>,
+    has_missing: bool,
+    #[cfg(target_arch = "x86_64")]
+    use_popcnt: bool,
+}
+
+impl HaplotypeBitboards {
+    fn pack(haplotypes: &[i8], n_variants: usize, n_haplotypes: usize) -> Result<Self> {
+        let expected = n_variants
+            .checked_mul(n_haplotypes)
+            .ok_or("haplotype matrix shape overflow")?;
+        if haplotypes.len() != expected {
+            return Err("invalid haplotype matrix shape".into());
+        }
+        let n_blocks = n_haplotypes.div_ceil(64);
+        let has_missing = haplotypes.iter().any(|&h| h < 0);
+        if haplotypes.iter().any(|&h| h > 1) {
+            return Err("phased haplotype LD expects binary alleles in 0, 1, or <0".into());
+        }
+        let mut alt = vec![0u64; n_variants * n_blocks];
+        let mut valid = if has_missing {
+            vec![0u64; n_variants * n_blocks]
+        } else {
+            Vec::new()
+        };
+        let mut alt_counts = if has_missing {
+            Vec::new()
+        } else {
+            vec![0u64; n_variants]
+        };
+        for v in 0..n_variants {
+            let row = &haplotypes[v * n_haplotypes..(v + 1) * n_haplotypes];
+            let a_dst = &mut alt[v * n_blocks..(v + 1) * n_blocks];
+            let mut total_alt = 0u64;
+            if has_missing {
+                let v_dst = &mut valid[v * n_blocks..(v + 1) * n_blocks];
+                for (b, chunk) in row.chunks(64).enumerate() {
+                    let mut ab = 0u64;
+                    let mut vb = 0u64;
+                    for (k, &h) in chunk.iter().enumerate() {
+                        let bit = 1u64 << k;
+                        if h == 1 {
+                            ab |= bit;
+                            vb |= bit;
+                        } else if h == 0 {
+                            vb |= bit;
+                        }
+                    }
+                    a_dst[b] = ab;
+                    v_dst[b] = vb;
+                }
+            } else {
+                for (b, chunk) in row.chunks(64).enumerate() {
+                    let mut ab = 0u64;
+                    for (k, &h) in chunk.iter().enumerate() {
+                        ab |= u64::from(h == 1) << k;
+                    }
+                    a_dst[b] = ab;
+                    total_alt += ab.count_ones() as u64;
+                }
+                alt_counts[v] = total_alt;
+            }
+        }
+        Ok(Self {
+            n_haplotypes,
+            n_blocks,
+            alt,
+            valid,
+            alt_counts,
+            has_missing,
+            #[cfg(target_arch = "x86_64")]
+            use_popcnt: is_x86_feature_detected!("popcnt"),
+        })
+    }
+
+    #[inline]
+    fn pair(&self, i: usize, j: usize) -> PhasedLd {
+        let nb = self.n_blocks;
+        let ai = &self.alt[i * nb..(i + 1) * nb];
+        let aj = &self.alt[j * nb..(j + 1) * nb];
+        if !self.has_missing {
+            #[cfg(target_arch = "x86_64")]
+            let n11 = if self.use_popcnt {
+                // SAFETY: runtime-verified `popcnt` in `pack`.
+                unsafe { phased_n11_complete_popcnt(ai, aj) }
+            } else {
+                ai.iter()
+                    .zip(aj)
+                    .map(|(&x, &y)| (x & y).count_ones() as u64)
+                    .sum()
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let n11: u64 = ai
+                .iter()
+                .zip(aj)
+                .map(|(&x, &y)| (x & y).count_ones() as u64)
+                .sum();
+            phased_stats_from_counts(
+                self.n_haplotypes as u64,
+                self.alt_counts[i],
+                self.alt_counts[j],
+                n11,
+            )
+        } else {
+            let vi = &self.valid[i * nb..(i + 1) * nb];
+            let vj = &self.valid[j * nb..(j + 1) * nb];
+            #[cfg(target_arch = "x86_64")]
+            let (n, ci, cj, n11) = if self.use_popcnt {
+                // SAFETY: runtime-verified `popcnt` in `pack`.
+                unsafe { phased_counts_missing_popcnt(ai, vi, aj, vj) }
+            } else {
+                let (mut n, mut ci, mut cj, mut n11) = (0u64, 0u64, 0u64, 0u64);
+                for (((&a0, &v0), &a1), &v1) in ai.iter().zip(vi).zip(aj).zip(vj) {
+                    let both = v0 & v1;
+                    n += both.count_ones() as u64;
+                    let x = a0 & both;
+                    let y = a1 & both;
+                    ci += x.count_ones() as u64;
+                    cj += y.count_ones() as u64;
+                    n11 += (x & y).count_ones() as u64;
+                }
+                (n, ci, cj, n11)
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let (n, ci, cj, n11) = {
+                let (mut n, mut ci, mut cj, mut n11) = (0u64, 0u64, 0u64, 0u64);
+                for (((&a0, &v0), &a1), &v1) in ai.iter().zip(vi).zip(aj).zip(vj) {
+                    let both = v0 & v1;
+                    n += both.count_ones() as u64;
+                    let x = a0 & both;
+                    let y = a1 & both;
+                    ci += x.count_ones() as u64;
+                    cj += y.count_ones() as u64;
+                    n11 += (x & y).count_ones() as u64;
+                }
+                (n, ci, cj, n11)
+            };
+            phased_stats_from_counts(n, ci, cj, n11)
+        }
+    }
+}
+
+/// Bit-parallel pairwise phased haplotype LD (`D`, `D'`, `r`, `r^2`, `n`) returned
+/// as a condensed upper triangle (`i < j`).
+///
+/// Expects row-major binary haplotypes `(n_variants, n_haplotypes)` in `0, 1`, or `<0`
+/// (missing). Uses a single `AND + POPCNT` per 64 haplotypes when no calls are missing.
+pub fn phased_ld_matrix(
+    haplotypes: &[i8],
+    n_variants: usize,
+    n_haplotypes: usize,
+) -> Result<Vec<PhasedLd>> {
+    let bb = HaplotypeBitboards::pack(haplotypes, n_variants, n_haplotypes)?;
+    let pairs = n_variants.saturating_mul(n_variants.saturating_sub(1)) / 2;
+    if pairs == 0 {
+        return Ok(Vec::new());
+    }
+    let row_fn = |i: usize| -> Vec<PhasedLd> {
+        let mut row = Vec::with_capacity(n_variants - i - 1);
+        for j in (i + 1)..n_variants {
+            row.push(bb.pair(i, j));
+        }
+        row
+    };
+    #[cfg(feature = "parallel")]
+    if n_variants >= 128 {
+        use rayon::prelude::*;
+        let rows: Vec<Vec<PhasedLd>> = (0..n_variants - 1).into_par_iter().map(row_fn).collect();
+        return Ok(rows.into_iter().flatten().collect());
+    }
+    let mut out = Vec::with_capacity(pairs);
+    for i in 0..n_variants - 1 {
+        out.extend(row_fn(i));
+    }
+    Ok(out)
+}
+
+/// Compute exact phased haplotype LD for all variant pairs `(i, j)` with
+/// `positions[j] - positions[i] <= max_distance` and `r^2 >= min_r2`.
+pub fn phased_bounded_ld(
+    haplotypes: &[i8],
+    positions: &[u64],
+    n_haplotypes: usize,
+    max_distance: u64,
+    min_r2: f64,
+) -> Result<Vec<PhasedLdPair>> {
+    let n_variants = positions.len();
+    if positions.windows(2).any(|w| w[1] < w[0]) {
+        return Err("positions must be sorted ascending".into());
+    }
+    let bb = HaplotypeBitboards::pack(haplotypes, n_variants, n_haplotypes)?;
+    let row_fn = |i: usize| -> Vec<PhasedLdPair> {
+        let pi = positions[i];
+        let mut local = Vec::new();
+        for (j, &pj) in positions.iter().enumerate().skip(i + 1) {
+            let distance = pj - pi;
+            if distance > max_distance {
+                break;
+            }
+            let stats = bb.pair(i, j);
+            if stats.r2.is_finite() && stats.r2 >= min_r2 {
+                local.push(PhasedLdPair {
+                    i,
+                    j,
+                    distance,
+                    stats,
+                });
+            }
+        }
+        local
+    };
+    #[cfg(feature = "parallel")]
+    if n_variants >= 256 {
+        use rayon::prelude::*;
+        let rows: Vec<Vec<PhasedLdPair>> = (0..n_variants).into_par_iter().map(row_fn).collect();
+        return Ok(rows.into_iter().flatten().collect());
+    }
+    let mut out = Vec::new();
+    for i in 0..n_variants {
+        out.extend(row_fn(i));
+    }
+    Ok(out)
+}
+
+/// Stream phased haplotype LD decay statistics directly into fixed `bin_size`-bp
+/// distance bins over `[0, max_distance]` without materialising pair vectors.
+pub fn phased_ld_decay(
+    haplotypes: &[i8],
+    positions: &[u64],
+    n_haplotypes: usize,
+    max_distance: u64,
+    bin_size: u64,
+) -> Result<Vec<LdDecayBin>> {
+    let n_variants = positions.len();
+    if bin_size == 0 {
+        return Err("bin_size must be positive".into());
+    }
+    if positions.windows(2).any(|w| w[1] < w[0]) {
+        return Err("positions must be sorted ascending".into());
+    }
+    let bb = HaplotypeBitboards::pack(haplotypes, n_variants, n_haplotypes)?;
+    let n_bins = (max_distance / bin_size) as usize + 1;
+    let fold_range = |start_i: usize, end_i: usize| -> (Vec<u64>, Vec<f64>, Vec<f64>) {
+        let mut counts = vec![0u64; n_bins];
+        let mut sum_r2 = vec![0.0f64; n_bins];
+        let mut sum_dp = vec![0.0f64; n_bins];
+        for i in start_i..end_i {
+            let pi = positions[i];
+            for (j, &pj) in positions.iter().enumerate().skip(i + 1) {
+                let dist = pj - pi;
+                if dist > max_distance {
+                    break;
+                }
+                let stats = bb.pair(i, j);
+                if stats.r2.is_finite() {
+                    let b = (dist / bin_size) as usize;
+                    counts[b] += 1;
+                    sum_r2[b] += stats.r2;
+                    if stats.d_prime.is_finite() {
+                        sum_dp[b] += stats.d_prime.abs();
+                    }
+                }
+            }
+        }
+        (counts, sum_r2, sum_dp)
+    };
+    #[cfg(feature = "parallel")]
+    let (counts, sum_r2, sum_dp) = if n_variants >= 256 {
+        use rayon::prelude::*;
+        let chunk = 64usize;
+        let parts: Vec<_> = (0..n_variants.div_ceil(chunk))
+            .into_par_iter()
+            .map(|c| {
+                let s = c * chunk;
+                let e = (s + chunk).min(n_variants);
+                fold_range(s, e)
+            })
+            .collect();
+        let mut c_tot = vec![0u64; n_bins];
+        let mut r2_tot = vec![0.0f64; n_bins];
+        let mut dp_tot = vec![0.0f64; n_bins];
+        for (c, r2, dp) in parts {
+            for b in 0..n_bins {
+                c_tot[b] += c[b];
+                r2_tot[b] += r2[b];
+                dp_tot[b] += dp[b];
+            }
+        }
+        (c_tot, r2_tot, dp_tot)
+    } else {
+        fold_range(0, n_variants)
+    };
+    #[cfg(not(feature = "parallel"))]
+    let (counts, sum_r2, sum_dp) = fold_range(0, n_variants);
+
+    let mut bins = Vec::with_capacity(n_bins);
+    for b in 0..n_bins {
+        let start = b as u64 * bin_size;
+        let end = start.saturating_add(bin_size);
+        let c = counts[b];
+        bins.push(LdDecayBin {
+            start,
+            end,
+            count: c,
+            mean_r2: if c > 0 {
+                sum_r2[b] / c as f64
+            } else {
+                f64::NAN
+            },
+            mean_abs_d_prime: if c > 0 {
+                sum_dp[b] / c as f64
+            } else {
+                f64::NAN
+            },
+        });
+    }
+    Ok(bins)
+}

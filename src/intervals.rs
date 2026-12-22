@@ -1,0 +1,367 @@
+//! Zero-dependency BED, GFF3, and GTF genomic interval/annotation parsers.
+//!
+//! Coordinates returned by every parser are normalised to **1-based inclusive**
+//! `(start, end)` to match `Region` and `Callable::Intervals` across `helixx`.
+use crate::{Region, Result};
+use std::{fs, path::Path};
+
+/// Genomic strand orientation parsed from column 6 (BED) or column 7 (GFF3/GTF).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Strand {
+    Plus,
+    Minus,
+    #[default]
+    Unstranded,
+}
+
+impl Strand {
+    #[inline]
+    fn parse(token: &str) -> Self {
+        match token {
+            "+" => Self::Plus,
+            "-" => Self::Minus,
+            _ => Self::Unstranded,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Plus => "+",
+            Self::Minus => "-",
+            Self::Unstranded => ".",
+        }
+    }
+}
+
+/// A single BED interval normalised to 1-based inclusive coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Interval {
+    pub contig: String,
+    /// 1-based inclusive start coordinate.
+    pub start: u64,
+    /// 1-based inclusive end coordinate.
+    pub end: u64,
+    pub name: Option<String>,
+    pub score: Option<f64>,
+    pub strand: Strand,
+}
+
+impl Interval {
+    pub fn len_bp(&self) -> u64 {
+        self.end - self.start + 1
+    }
+
+    pub fn to_region(&self, width: u64) -> Region {
+        Region {
+            start: self.start,
+            end: self.end,
+            width,
+        }
+    }
+}
+
+/// A parsed GFF3 or GTF feature record (1-based inclusive coordinates).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Feature {
+    pub contig: String,
+    pub source: String,
+    pub feature_type: String,
+    /// 1-based inclusive start coordinate.
+    pub start: u64,
+    /// 1-based inclusive end coordinate.
+    pub end: u64,
+    pub score: Option<f64>,
+    pub strand: Strand,
+    pub phase: Option<u8>,
+    pub attributes: Vec<(String, String)>,
+}
+
+impl Feature {
+    pub fn attr(&self, key: &str) -> Option<&str> {
+        self.attributes
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Return the primary identifier (`gene_id` for GTF, `ID` for GFF3).
+    pub fn gene_id(&self) -> Option<&str> {
+        self.attr("gene_id").or_else(|| self.attr("ID"))
+    }
+
+    /// Return a human-readable gene symbol (`gene_name`, `Name`, or `gene`).
+    pub fn gene_name(&self) -> Option<&str> {
+        self.attr("gene_name")
+            .or_else(|| self.attr("Name"))
+            .or_else(|| self.attr("gene"))
+    }
+
+    pub fn len_bp(&self) -> u64 {
+        self.end - self.start + 1
+    }
+
+    pub fn to_region(&self, width: u64) -> Region {
+        Region {
+            start: self.start,
+            end: self.end,
+            width,
+        }
+    }
+}
+
+/// Parse a BED document (0-based half-open `[start, end)`) into 1-based inclusive [`Interval`]s.
+///
+/// Blank lines, `#` comments, and `track`/`browser` header lines are skipped.
+pub fn parse_bed(input: &str) -> Result<Vec<Interval>> {
+    let mut out = Vec::new();
+    for (line_idx, raw) in input.lines().enumerate() {
+        let line = raw.trim_end_matches('\r');
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with("track ")
+            || line == "track"
+            || line.starts_with("browser ")
+            || line == "browser"
+        {
+            continue;
+        }
+        let mut fields = line.split('\t');
+        let contig = fields
+            .next()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("BED line {}: missing contig", line_idx + 1))?;
+        let start0: u64 = fields
+            .next()
+            .ok_or_else(|| format!("BED line {}: missing start", line_idx + 1))?
+            .parse()
+            .map_err(|_| format!("BED line {}: invalid start", line_idx + 1))?;
+        let end_excl: u64 = fields
+            .next()
+            .ok_or_else(|| format!("BED line {}: missing end", line_idx + 1))?
+            .parse()
+            .map_err(|_| format!("BED line {}: invalid end", line_idx + 1))?;
+        if end_excl <= start0 {
+            return Err(format!(
+                "BED line {}: end ({end_excl}) must exceed start ({start0})",
+                line_idx + 1
+            )
+            .into());
+        }
+        let name = fields
+            .next()
+            .filter(|s| !s.is_empty() && *s != ".")
+            .map(str::to_owned);
+        let score = fields
+            .next()
+            .filter(|s| !s.is_empty() && *s != ".")
+            .and_then(|s| s.parse::<f64>().ok());
+        let strand = fields.next().map(Strand::parse).unwrap_or_default();
+        out.push(Interval {
+            contig: contig.to_owned(),
+            start: start0 + 1,
+            end: end_excl,
+            name,
+            score,
+            strand,
+        });
+    }
+    Ok(out)
+}
+
+/// Read and parse a local BED file into 1-based inclusive [`Interval`]s.
+pub fn read_bed(path: impl AsRef<Path>) -> Result<Vec<Interval>> {
+    let text = fs::read_to_string(path)?;
+    parse_bed(&text)
+}
+
+fn percent_decode(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_owned();
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[inline]
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Parse either GFF3 (`key=value;...`) or GTF (`key "value"; ...`) column 9 attributes.
+fn parse_attributes(raw: &str) -> Vec<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for entry in trimmed.split(';') {
+        let part = entry.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = part.split_once('=') {
+            // GFF3 style: key=value
+            let key = k.trim();
+            if !key.is_empty() {
+                out.push((key.to_owned(), percent_decode(v.trim())));
+            }
+        } else if let Some((k, v)) = part.split_once(char::is_whitespace) {
+            // GTF style: key "value" or key value
+            let key = k.trim();
+            let val = v.trim().trim_matches('"');
+            if !key.is_empty() {
+                out.push((key.to_owned(), val.to_owned()));
+            }
+        }
+    }
+    out
+}
+
+/// Parse a GFF3 or GTF document (1-based inclusive `[start, end]`) into [`Feature`] records.
+///
+/// Stops at `##FASTA` per the GFF3 specification. When `feature_types` is `Some`,
+/// only features whose column 3 matches an entry in the slice are retained.
+pub fn parse_gff(input: &str, feature_types: Option<&[&str]>) -> Result<Vec<Feature>> {
+    let mut out = Vec::new();
+    for (line_idx, raw) in input.lines().enumerate() {
+        let line = raw.trim_end_matches('\r');
+        if line == "##FASTA" {
+            break;
+        }
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split('\t');
+        let contig = fields
+            .next()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("GFF line {}: missing seqid", line_idx + 1))?;
+        let source = fields.next().unwrap_or(".");
+        let feature_type = fields
+            .next()
+            .ok_or_else(|| format!("GFF line {}: missing feature type", line_idx + 1))?;
+        if let Some(allowed) = feature_types
+            && !allowed.contains(&feature_type)
+        {
+            continue;
+        }
+        let start: u64 = fields
+            .next()
+            .ok_or_else(|| format!("GFF line {}: missing start", line_idx + 1))?
+            .parse()
+            .map_err(|_| format!("GFF line {}: invalid start", line_idx + 1))?;
+        let end: u64 = fields
+            .next()
+            .ok_or_else(|| format!("GFF line {}: missing end", line_idx + 1))?
+            .parse()
+            .map_err(|_| format!("GFF line {}: invalid end", line_idx + 1))?;
+        if start == 0 || end < start {
+            return Err(format!(
+                "GFF line {}: invalid 1-based inclusive interval ({start}, {end})",
+                line_idx + 1
+            )
+            .into());
+        }
+        let score = fields
+            .next()
+            .filter(|s| !s.is_empty() && *s != ".")
+            .and_then(|s| s.parse::<f64>().ok());
+        let strand = fields.next().map(Strand::parse).unwrap_or_default();
+        let phase = fields
+            .next()
+            .filter(|s| matches!(*s, "0" | "1" | "2"))
+            .and_then(|s| s.parse::<u8>().ok());
+        let attributes = fields.next().map(parse_attributes).unwrap_or_default();
+        out.push(Feature {
+            contig: contig.to_owned(),
+            source: source.to_owned(),
+            feature_type: feature_type.to_owned(),
+            start,
+            end,
+            score,
+            strand,
+            phase,
+            attributes,
+        });
+    }
+    Ok(out)
+}
+
+/// Read and parse a local GFF3 or GTF file into [`Feature`] records.
+pub fn read_gff(path: impl AsRef<Path>, feature_types: Option<&[&str]>) -> Result<Vec<Feature>> {
+    let text = fs::read_to_string(path)?;
+    parse_gff(&text, feature_types)
+}
+
+/// Sort and merge overlapping or adjacent 1-based inclusive `(start, end)` ranges.
+///
+/// The returned vector always satisfies `Callable::Intervals(&merged).validate()`.
+pub fn merge_intervals(intervals: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut sorted: Vec<(u64, u64)> = intervals
+        .iter()
+        .copied()
+        .filter(|&(a, b)| a > 0 && b >= a)
+        .collect();
+    if sorted.is_empty() {
+        return sorted;
+    }
+    sorted.sort_unstable();
+    let mut merged = Vec::with_capacity(sorted.len());
+    let (mut cur_a, mut cur_b) = sorted[0];
+    for &(a, b) in &sorted[1..] {
+        if a <= cur_b.saturating_add(1) {
+            cur_b = cur_b.max(b);
+        } else {
+            merged.push((cur_a, cur_b));
+            cur_a = a;
+            cur_b = b;
+        }
+    }
+    merged.push((cur_a, cur_b));
+    merged
+}
+
+/// Filter BED intervals to `contig` and merge overlapping/adjacent ranges for
+/// direct use with `Callable::Intervals`.
+pub fn callable_for_contig(intervals: &[Interval], contig: &str) -> Vec<(u64, u64)> {
+    let raw: Vec<(u64, u64)> = intervals
+        .iter()
+        .filter(|iv| iv.contig == contig)
+        .map(|iv| (iv.start, iv.end))
+        .collect();
+    merge_intervals(&raw)
+}
+
+/// Return all parsed GFF3/GTF features on `contig`, preserving input order.
+pub fn features_for_contig<'a>(features: &'a [Feature], contig: &str) -> Vec<&'a Feature> {
+    features.iter().filter(|f| f.contig == contig).collect()
+}
+
+/// Convert sorted, non-overlapping feature spans on `contig` into merged callable intervals.
+pub fn feature_callable_for_contig(features: &[Feature], contig: &str) -> Vec<(u64, u64)> {
+    let raw: Vec<(u64, u64)> = features
+        .iter()
+        .filter(|f| f.contig == contig)
+        .map(|f| (f.start, f.end))
+        .collect();
+    merge_intervals(&raw)
+}
