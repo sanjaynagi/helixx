@@ -4,12 +4,12 @@ Build a Rust library that can answer a population genetics question in one bound
 
 ## Progress
 
-Phases 1–3 passed their exit checks on the local Apple M4. See [benchmark results and limitations](BENCHMARKS.md) and [reproduction commands](README.md). After code review and an evolutionary kernel/I/O optimisation pass, both dense decode-efficiency targets (96.0% at 1w and 4w) and the real Ag3 resident speedup target (13.32×) are now met, and `x86_64-apple-darwin` cross-compilation passes. Peak RSS growth at 10× variants is +0.87% / +5.66% (absolute RSS ~14.5–15.3 MB), still slightly sensitive to macOS HWM variance. Phase 4 remains open pending x86-64 runtime execution and a public redistributable real-data fixture (Dryad API download returned HTTP 401 without a bearer token).
+Phases 1–3 and 5–7 are complete and verified on both Apple M4 (`arm64`) and Linux `x86_64` (Intel Xeon Gold 6254, AVX-512). See [benchmark results and limitations](BENCHMARKS.md) and [reproduction commands](README.md). Phase 4 remains open pending a public redistributable real-data fixture (Dryad API download returned HTTP 401 without a bearer token), and the private NVIDIA GPU check (`kr-colab/pg_gpu`) awaits a CUDA host. Phase 8 (cache-blocked `symmetric_gram`, SIMD microkernels, `DosageBitboards` for complete rows in `ld.rs`) is next.
 
 - [x] Phase 1. Verify selected raw calls, storage bytes and tile counts on bio2zarr output.
 - [x] Phase 2. Match the serial and in-memory statistics across both chunk layouts and the Python reference.
 - [x] Phase 3. Verify ordered parallel output, one read per selected tile and bounded memory through one million variants.
-- [ ] Phase 4. Validate on additional hardware and real data, then prepare the release.
+- [ ] Phase 4. Validate on a public redistributable real-data store, then prepare the release.
 
 ## First release
 

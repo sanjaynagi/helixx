@@ -65,15 +65,13 @@ fn tropical_mul(a: &[f64], b: &[f64], s: usize, out: &mut [f64]) {
 
 /// Exact max-plus matrix power `M^steps` using precomputed `pows[k] = M^{2^k}`.
 #[inline]
-fn apply_pows_vec_mat(
-    dp: &[f64],
+fn tropical_pow_from_table(
     pows: &[Vec<f64>],
     mut steps: u64,
     s: usize,
     out_mat: &mut [f64],
     tmp: &mut [f64],
 ) {
-    let _ = dp;
     for i in 0..s {
         for j in 0..s {
             out_mat[i * s + j] = if i == j { 0.0 } else { f64::NEG_INFINITY };
@@ -308,7 +306,7 @@ pub fn roh_mhmm(dosages: &[i8], positions: &[u64], options: RohOptions<'_>) -> R
         for e_idx in 1..n_ev {
             let gap = events[e_idx].pos - events[e_idx - 1].pos;
             gap_lens[e_idx] = gap;
-            apply_pows_vec_mat(&dp, &pows, gap - 1, s, &mut pre_mat, &mut tmp_mat);
+            tropical_pow_from_table(&pows, gap - 1, s, &mut pre_mat, &mut tmp_mat);
             tropical_mul(&pre_mat, &log_t, s, &mut trans_mat);
             let emit = if events[e_idx].is_het {
                 &log_het

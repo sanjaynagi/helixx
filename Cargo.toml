@@ -9,9 +9,10 @@ name = "allel_rs"
 crate-type = ["rlib", "cdylib"]
 
 [features]
-default = ["vcz", "gzip", "cloud"]
+default = ["parallel", "vcz", "gzip", "cloud"]
+parallel = ["dep:rayon"]
 gzip = ["dep:flate2"]
-vcz = ["dep:zarrs", "dep:rayon", "dep:blosc-src", "dep:serde_json"]
+vcz = ["parallel", "dep:zarrs", "dep:blosc-src", "dep:serde_json"]
 cloud = ["vcz", "dep:ureq"]
 python = ["vcz", "gzip", "cloud", "dep:pyo3", "dep:numpy"]
 

@@ -18,6 +18,23 @@ const DTYPE_INT32: u8 = 4;
 const DTYPE_UINT32: u8 = 5;
 const DTYPE_FLOAT64: u8 = 9;
 
+/// Reusable scratch buffer for rare sites with `> 8` or multi-byte alleles.
+struct AlleleScratch<'a, const K: usize> {
+    bytes: Vec<&'a [u8]>,
+    counts: Vec<[u32; K]>,
+    idx: Vec<u16>,
+}
+
+impl<const K: usize> AlleleScratch<'_, K> {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            counts: Vec::new(),
+            idx: Vec::new(),
+        }
+    }
+}
+
 /// Evaluation mode for tree-sequence statistics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatMode {
@@ -569,7 +586,6 @@ impl TreeSequence {
         };
         let mut scratch = vec![0.0f64; res_dim];
         let mut tmp_counts = vec![0u64; k];
-        let mut w_mut: Vec<u64> = Vec::new();
         let mut allele_idx: Vec<usize> = Vec::new();
         let mut allele_counts: Vec<u64> = Vec::new();
         let mut allele_bytes: Vec<&[u8]> = Vec::new();
@@ -802,7 +818,6 @@ impl TreeSequence {
                                     b_cache[0] = anc0[0];
                                     n_bcache = 1;
                                 }
-                                let _ = &mut w_mut;
 
                                 for lm in 0..m_count {
                                     let mid = m_start + lm;
@@ -984,17 +999,7 @@ impl TreeSequence {
                     }
                 }
             }
-            let next_out = if j_out < n_edges {
-                self.edge_right[self.edge_removal_order[j_out] as usize]
-            } else {
-                self.sequence_length
-            };
-            let next_in = if j_in < n_edges {
-                self.edge_left[self.edge_insertion_order[j_in] as usize]
-            } else {
-                self.sequence_length
-            };
-            let t_right = next_out.min(next_in).min(self.sequence_length);
+            let t_right = self.next_edge_boundary(j_out, j_in);
             if t_right <= t_left {
                 if t_left >= self.sequence_length {
                     break;
@@ -1034,6 +1039,68 @@ impl TreeSequence {
         out
     }
 
+    /// General fallback for sites with `> 8` or multi-byte alleles (`diversity_site_one` / `f4_site_one`).
+    #[inline]
+    fn resolve_site_alleles_u32<'a, const K: usize>(
+        &'a self,
+        m_start: usize,
+        m_count: usize,
+        anc0: &'a [u8],
+        totals: [u32; K],
+        weights: &[[u32; K]],
+        scratch: &mut AlleleScratch<'a, K>,
+    ) {
+        scratch.bytes.clear();
+        scratch.counts.clear();
+        scratch.idx.clear();
+        scratch.bytes.push(anc0);
+        scratch.counts.push(totals);
+        for lm in 0..m_count {
+            let mid = m_start + lm;
+            let der = self.mutation_derived_bytes(mid);
+            let aid = match scratch.bytes.iter().position(|&b| b == der) {
+                Some(i) => i,
+                None => {
+                    let i = scratch.bytes.len();
+                    scratch.bytes.push(der);
+                    scratch.counts.push([0; K]);
+                    i
+                }
+            };
+            scratch.idx.push(aid as u16);
+            let mp = self.mutation_parent[mid];
+            let paid = if mp == -1 {
+                0
+            } else {
+                scratch.idx[(mp as usize) - m_start] as usize
+            };
+            if aid != paid {
+                let wu = weights[self.mutation_node[mid] as usize];
+                for s in 0..K {
+                    scratch.counts[aid][s] += wu[s];
+                    scratch.counts[paid][s] -= wu[s];
+                }
+            }
+        }
+    }
+
+    /// Next genomic edge-change boundary clamped to `sequence_length`.
+    #[inline(always)]
+    fn next_edge_boundary(&self, j_out: usize, j_in: usize) -> f64 {
+        let n_edges = self.num_edges();
+        let next_out = if j_out < n_edges {
+            self.edge_right[self.edge_removal_order[j_out] as usize]
+        } else {
+            self.sequence_length
+        };
+        let next_in = if j_in < n_edges {
+            self.edge_left[self.edge_insertion_order[j_in] as usize]
+        } else {
+            self.sequence_length
+        };
+        next_out.min(next_in).min(self.sequence_length)
+    }
+
     /// Fast single-population site diversity using `u32` weights (`4 B/node`), zero `branch_len`,
     /// zero-weight subtree skipping, and a stack-allocated `[u8; 8]` / `[u32; 8]` allele table.
     fn diversity_site_one(
@@ -1065,10 +1132,7 @@ impl TreeSequence {
         let mut win_idx = 0usize;
         let mut t_left = 0.0f64;
 
-        // Reusable fallback buffers for rare sites with > 8 alleles or multi-byte alleles
-        let mut fb_bytes: Vec<&[u8]> = Vec::new();
-        let mut fb_counts: Vec<u32> = Vec::new();
-        let mut fb_idx: Vec<u16> = Vec::new();
+        let mut fb = AlleleScratch::<1>::new();
 
         while j_in < n_edges || j_out < n_edges || t_left < self.sequence_length {
             while j_out < n_edges
@@ -1107,17 +1171,7 @@ impl TreeSequence {
                     }
                 }
             }
-            let next_out = if j_out < n_edges {
-                self.edge_right[self.edge_removal_order[j_out] as usize]
-            } else {
-                self.sequence_length
-            };
-            let next_in = if j_in < n_edges {
-                self.edge_left[self.edge_insertion_order[j_in] as usize]
-            } else {
-                self.sequence_length
-            };
-            let t_right = next_out.min(next_in).min(self.sequence_length);
+            let t_right = self.next_edge_boundary(j_out, j_in);
             if t_right <= t_left {
                 if t_left >= self.sequence_length {
                     break;
@@ -1194,77 +1248,32 @@ impl TreeSequence {
                             }
                             out[win_idx] += sum as f64;
                         } else {
-                            // Fallback for >8 or multi-byte alleles
-                            fb_bytes.clear();
-                            fb_counts.clear();
-                            fb_idx.clear();
-                            fb_bytes.push(anc0);
-                            fb_counts.push(nu);
-                            for lm in 0..m_count {
-                                let mid = m_start + lm;
-                                let der = self.mutation_derived_bytes(mid);
-                                let aid = match fb_bytes.iter().position(|&b| b == der) {
-                                    Some(i) => i,
-                                    None => {
-                                        let i = fb_bytes.len();
-                                        fb_bytes.push(der);
-                                        fb_counts.push(0);
-                                        i
-                                    }
-                                };
-                                fb_idx.push(aid as u16);
-                                let mp = self.mutation_parent[mid];
-                                let paid = if mp == -1 {
-                                    0
-                                } else {
-                                    fb_idx[(mp as usize) - m_start] as usize
-                                };
-                                if aid != paid {
-                                    let wu = weights[self.mutation_node[mid] as usize];
-                                    fb_counts[aid] += wu;
-                                    fb_counts[paid] -= wu;
-                                }
-                            }
+                            self.resolve_site_alleles_u32::<1>(
+                                m_start,
+                                m_count,
+                                anc0,
+                                [nu],
+                                weights.as_chunks::<1>().0,
+                                &mut fb,
+                            );
                             let mut sum = 0u64;
-                            for &c in &fb_counts {
+                            for &[c] in &fb.counts {
                                 let cu = c as u64;
                                 sum += cu * (n - cu);
                             }
                             out[win_idx] += sum as f64;
                         }
                     } else {
-                        fb_bytes.clear();
-                        fb_counts.clear();
-                        fb_idx.clear();
-                        fb_bytes.push(anc0);
-                        fb_counts.push(nu);
-                        for lm in 0..m_count {
-                            let mid = m_start + lm;
-                            let der = self.mutation_derived_bytes(mid);
-                            let aid = match fb_bytes.iter().position(|&b| b == der) {
-                                Some(i) => i,
-                                None => {
-                                    let i = fb_bytes.len();
-                                    fb_bytes.push(der);
-                                    fb_counts.push(0);
-                                    i
-                                }
-                            };
-                            fb_idx.push(aid as u16);
-                            let mp = self.mutation_parent[mid];
-                            let paid = if mp == -1 {
-                                0
-                            } else {
-                                fb_idx[(mp as usize) - m_start] as usize
-                            };
-                            if aid != paid {
-                                let wu = weights[self.mutation_node[mid] as usize];
-                                fb_counts[aid] += wu;
-                                fb_counts[paid] -= wu;
-                            }
-                        }
+                        self.resolve_site_alleles_u32::<1>(
+                            m_start,
+                            m_count,
+                            anc0,
+                            [nu],
+                            weights.as_chunks::<1>().0,
+                            &mut fb,
+                        );
                         let mut sum = 0u64;
-                        for &c in &fb_counts {
+                        for &[c] in &fb.counts {
                             let cu = c as u64;
                             sum += cu * (n - cu);
                         }
@@ -1307,14 +1316,14 @@ impl TreeSequence {
                 StatMode::Branch => self.diversity_branch_one(s, &wins, span_normalise),
                 StatMode::Site => self.diversity_site_one(s, &wins, span_normalise),
             };
-            #[cfg(feature = "vcz")]
+            #[cfg(feature = "parallel")]
             let cols: Vec<Vec<f64>> = if k >= 2 && self.num_edges() >= 10_000 {
                 use rayon::prelude::*;
                 sample_sets.par_iter().map(|s| run_one(s)).collect()
             } else {
                 sample_sets.iter().map(|s| run_one(s)).collect()
             };
-            #[cfg(not(feature = "vcz"))]
+            #[cfg(not(feature = "parallel"))]
             let cols: Vec<Vec<f64>> = sample_sets.iter().map(|s| run_one(s)).collect();
             let mut out = vec![0.0f64; n_win * k];
             for (j, col) in cols.iter().enumerate() {
@@ -1475,7 +1484,6 @@ impl TreeSequence {
                 let n_sites = self.num_sites();
                 let mut parent = vec![-1i32; n_nodes];
                 let mut out = vec![0.0f64; n_win * k];
-                let mut w_mut: Vec<u64> = Vec::new();
                 let mut allele_bytes: Vec<&[u8]> = Vec::new();
                 let mut allele_counts: Vec<u64> = Vec::new();
                 let mut allele_idx: Vec<usize> = Vec::new();
@@ -1564,8 +1572,6 @@ impl TreeSequence {
                                 allele_idx.clear();
                                 allele_bytes.push(self.site_ancestral_bytes(site_idx));
                                 allele_counts.extend_from_slice(&totals);
-                                w_mut.clear();
-                                w_mut.resize(m_count * k, 0);
                                 for lm in 0..m_count {
                                     let mid = m_start + lm;
                                     let u = self.mutation_node[mid] as usize;
@@ -1580,23 +1586,19 @@ impl TreeSequence {
                                         }
                                     };
                                     allele_idx.push(aid);
-                                    let wu = &weights[u * k..(u + 1) * k];
-                                    w_mut[lm * k..(lm + 1) * k].copy_from_slice(wu);
-                                    for s in 0..k {
-                                        allele_counts[aid * k + s] += wu[s];
-                                    }
                                     let mp = self.mutation_parent[mid];
                                     let paid = if mp == -1 {
                                         0
                                     } else {
-                                        let plm = (mp as usize) - m_start;
-                                        for s in 0..k {
-                                            w_mut[plm * k + s] -= wu[s];
-                                        }
-                                        allele_idx[plm]
+                                        allele_idx[(mp as usize) - m_start]
                                     };
-                                    for s in 0..k {
-                                        allele_counts[paid * k + s] -= wu[s];
+                                    if aid != paid {
+                                        let wu = &weights[u * k..(u + 1) * k];
+                                        for s in 0..k {
+                                            let w = wu[s];
+                                            allele_counts[aid * k + s] += w;
+                                            allele_counts[paid * k + s] -= w;
+                                        }
                                     }
                                 }
                                 let n_alleles = allele_bytes.len();
@@ -1885,17 +1887,7 @@ impl TreeSequence {
                     }
                 }
             }
-            let next_out = if j_out < n_edges {
-                self.edge_right[self.edge_removal_order[j_out] as usize]
-            } else {
-                self.sequence_length
-            };
-            let next_in = if j_in < n_edges {
-                self.edge_left[self.edge_insertion_order[j_in] as usize]
-            } else {
-                self.sequence_length
-            };
-            let t_right = next_out.min(next_in).min(self.sequence_length);
+            let t_right = self.next_edge_boundary(j_out, j_in);
             if t_right <= t_left {
                 if t_left >= self.sequence_length {
                     break;
@@ -1986,9 +1978,7 @@ impl TreeSequence {
         let mut site_idx = 0usize;
         let mut win_idx = 0usize;
         let mut t_left = 0.0f64;
-        let mut fb_bytes: Vec<&[u8]> = Vec::new();
-        let mut fb_counts: Vec<[u32; 4]> = Vec::new();
-        let mut fb_idx: Vec<u16> = Vec::new();
+        let mut fb = AlleleScratch::<4>::new();
 
         while j_in < n_edges || j_out < n_edges || t_left < self.sequence_length {
             while j_out < n_edges
@@ -2035,17 +2025,7 @@ impl TreeSequence {
                     }
                 }
             }
-            let next_out = if j_out < n_edges {
-                self.edge_right[self.edge_removal_order[j_out] as usize]
-            } else {
-                self.sequence_length
-            };
-            let next_in = if j_in < n_edges {
-                self.edge_left[self.edge_insertion_order[j_in] as usize]
-            } else {
-                self.sequence_length
-            };
-            let t_right = next_out.min(next_in).min(self.sequence_length);
+            let t_right = self.next_edge_boundary(j_out, j_in);
             if t_right <= t_left {
                 if t_left >= self.sequence_length {
                     break;
@@ -2129,40 +2109,11 @@ impl TreeSequence {
                             }
                             out[win_idx] += sum;
                         } else {
-                            fb_bytes.clear();
-                            fb_counts.clear();
-                            fb_idx.clear();
-                            fb_bytes.push(anc0);
-                            fb_counts.push(totals);
-                            for lm in 0..m_count {
-                                let mid = m_start + lm;
-                                let der = self.mutation_derived_bytes(mid);
-                                let aid = match fb_bytes.iter().position(|&b| b == der) {
-                                    Some(i) => i,
-                                    None => {
-                                        let i = fb_bytes.len();
-                                        fb_bytes.push(der);
-                                        fb_counts.push([0; 4]);
-                                        i
-                                    }
-                                };
-                                fb_idx.push(aid as u16);
-                                let mp = self.mutation_parent[mid];
-                                let paid = if mp == -1 {
-                                    0
-                                } else {
-                                    fb_idx[(mp as usize) - m_start] as usize
-                                };
-                                if aid != paid {
-                                    let wu = weights[self.mutation_node[mid] as usize];
-                                    for s in 0..4 {
-                                        fb_counts[aid][s] += wu[s];
-                                        fb_counts[paid][s] -= wu[s];
-                                    }
-                                }
-                            }
+                            self.resolve_site_alleles_u32::<4>(
+                                m_start, m_count, anc0, totals, &weights, &mut fb,
+                            );
                             let mut sum = 0.0f64;
-                            for &cnt in &fb_counts {
+                            for &cnt in &fb.counts {
                                 if cnt != [0; 4] {
                                     sum += eval_f4(cnt);
                                 }
@@ -2170,40 +2121,11 @@ impl TreeSequence {
                             out[win_idx] += sum;
                         }
                     } else {
-                        fb_bytes.clear();
-                        fb_counts.clear();
-                        fb_idx.clear();
-                        fb_bytes.push(anc0);
-                        fb_counts.push(totals);
-                        for lm in 0..m_count {
-                            let mid = m_start + lm;
-                            let der = self.mutation_derived_bytes(mid);
-                            let aid = match fb_bytes.iter().position(|&b| b == der) {
-                                Some(i) => i,
-                                None => {
-                                    let i = fb_bytes.len();
-                                    fb_bytes.push(der);
-                                    fb_counts.push([0; 4]);
-                                    i
-                                }
-                            };
-                            fb_idx.push(aid as u16);
-                            let mp = self.mutation_parent[mid];
-                            let paid = if mp == -1 {
-                                0
-                            } else {
-                                fb_idx[(mp as usize) - m_start] as usize
-                            };
-                            if aid != paid {
-                                let wu = weights[self.mutation_node[mid] as usize];
-                                for s in 0..4 {
-                                    fb_counts[aid][s] += wu[s];
-                                    fb_counts[paid][s] -= wu[s];
-                                }
-                            }
-                        }
+                        self.resolve_site_alleles_u32::<4>(
+                            m_start, m_count, anc0, totals, &weights, &mut fb,
+                        );
                         let mut sum = 0.0f64;
-                        for &cnt in &fb_counts {
+                        for &cnt in &fb.counts {
                             if cnt != [0; 4] {
                                 sum += eval_f4(cnt);
                             }
@@ -2447,17 +2369,7 @@ impl TreeSequence {
                     }
                 }
             }
-            let next_out = if j_out < n_edges {
-                self.edge_right[self.edge_removal_order[j_out] as usize]
-            } else {
-                self.sequence_length
-            };
-            let next_in = if j_in < n_edges {
-                self.edge_left[self.edge_insertion_order[j_in] as usize]
-            } else {
-                self.sequence_length
-            };
-            let t_right = next_out.min(next_in).min(self.sequence_length);
+            let t_right = self.next_edge_boundary(j_out, j_in);
             if t_right <= t_left {
                 if t_left >= self.sequence_length {
                     break;
@@ -2672,17 +2584,7 @@ impl TreeSequence {
                     &mut right_sib,
                 );
             }
-            let next_out = if j_out < n_edges {
-                self.edge_right[self.edge_removal_order[j_out] as usize]
-            } else {
-                self.sequence_length
-            };
-            let next_in = if j_in < n_edges {
-                self.edge_left[self.edge_insertion_order[j_in] as usize]
-            } else {
-                self.sequence_length
-            };
-            let t_right = next_out.min(next_in).min(self.sequence_length);
+            let t_right = self.next_edge_boundary(j_out, j_in);
             if t_right <= t_left {
                 if t_left >= self.sequence_length {
                     break;
@@ -2805,17 +2707,7 @@ impl TreeSequence {
                     cur = parent[u];
                 }
             }
-            let next_out = if j_out < n_edges {
-                self.edge_right[self.edge_removal_order[j_out] as usize]
-            } else {
-                self.sequence_length
-            };
-            let next_in = if j_in < n_edges {
-                self.edge_left[self.edge_insertion_order[j_in] as usize]
-            } else {
-                self.sequence_length
-            };
-            let t_right = next_out.min(next_in).min(self.sequence_length);
+            let t_right = self.next_edge_boundary(j_out, j_in);
             if t_right <= t_left {
                 if t_left >= self.sequence_length {
                     break;

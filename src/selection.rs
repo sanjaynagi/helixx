@@ -153,7 +153,7 @@ pub fn moving_garud_h(
     }
     let t = transpose(haplotypes, n_variants, n_haplotypes);
     let n_win = (n_variants - size) / step + 1;
-    #[cfg(feature = "vcz")]
+    #[cfg(feature = "parallel")]
     if n_win >= 16 {
         use rayon::prelude::*;
         let out: Vec<Garud> = (0..n_win)
@@ -258,7 +258,7 @@ pub fn moving_garud_g(
     }
     let t = transpose(dosages, n_variants, n_samples);
     let n_win = (n_variants - size) / step + 1;
-    #[cfg(feature = "vcz")]
+    #[cfg(feature = "parallel")]
     if n_win >= 16 {
         use rayon::prelude::*;
         let out: Vec<GarudG> = (0..n_win)
@@ -785,7 +785,7 @@ pub fn xpehh(
             }
         };
 
-    #[cfg(feature = "vcz")]
+    #[cfg(feature = "parallel")]
     let ((ihh1_fwd, ihh1_rev), (ihh2_fwd, ihh2_rev)) = rayon::join(
         || {
             rayon::join(
@@ -801,7 +801,7 @@ pub fn xpehh(
         },
     );
 
-    #[cfg(not(feature = "vcz"))]
+    #[cfg(not(feature = "parallel"))]
     let (ihh1_fwd, ihh1_rev, ihh2_fwd, ihh2_rev) = (
         run_one(h1, p1.as_ref(), n_h1, true),
         run_one(h1, p1.as_ref(), n_h1, false),
@@ -872,7 +872,7 @@ pub fn moving_haplotype_diversity(
         return Ok(vec![f64::NAN; n_win]);
     };
     let inv_nf = 1.0 / nf;
-    #[cfg(feature = "vcz")]
+    #[cfg(feature = "parallel")]
     if n_win >= 16 {
         use rayon::prelude::*;
         let out: Vec<f64> = (0..n_win)
@@ -1296,7 +1296,7 @@ pub fn ihs(
         .ok_or("ihs supports binary (0/1) haplotypes without missing calls")?;
     let gaps = compute_ihh_gaps(positions, options)?;
 
-    #[cfg(feature = "vcz")]
+    #[cfg(feature = "parallel")]
     let ((f0, f1), (b0, b1)) = rayon::join(
         || {
             ihh01_scan_bitset(
@@ -1321,7 +1321,7 @@ pub fn ihs(
             )
         },
     );
-    #[cfg(not(feature = "vcz"))]
+    #[cfg(not(feature = "parallel"))]
     let ((f0, f1), (b0, b1)) = (
         ihh01_scan_bitset(
             &packed,
@@ -1363,12 +1363,12 @@ pub fn nsl(haplotypes: &[i8], n_variants: usize, n_haplotypes: usize) -> Result<
     let (packed, words) = pack_binary(haplotypes, n_variants, n_haplotypes)
         .ok_or("nsl supports binary (0/1) haplotypes without missing calls")?;
 
-    #[cfg(feature = "vcz")]
+    #[cfg(feature = "parallel")]
     let ((f0, f1), (b0, b1)) = rayon::join(
         || sl01_scan_bitset(&packed, words, n_variants, n_haplotypes, true),
         || sl01_scan_bitset(&packed, words, n_variants, n_haplotypes, false),
     );
-    #[cfg(not(feature = "vcz"))]
+    #[cfg(not(feature = "parallel"))]
     let ((f0, f1), (b0, b1)) = (
         sl01_scan_bitset(&packed, words, n_variants, n_haplotypes, true),
         sl01_scan_bitset(&packed, words, n_variants, n_haplotypes, false),
@@ -1394,7 +1394,7 @@ pub fn xpnsl(
     let (p2, w2) = pack_binary(h2, n_variants, n_h2)
         .ok_or("xpnsl supports binary (0/1) haplotypes without missing calls")?;
 
-    #[cfg(feature = "vcz")]
+    #[cfg(feature = "parallel")]
     let ((f1, b1), (f2, b2)) = rayon::join(
         || {
             rayon::join(
@@ -1409,7 +1409,7 @@ pub fn xpnsl(
             )
         },
     );
-    #[cfg(not(feature = "vcz"))]
+    #[cfg(not(feature = "parallel"))]
     let (f1, b1, f2, b2) = (
         sl_scan_bitset(&p1, w1, n_variants, n_h1, true),
         sl_scan_bitset(&p1, w1, n_variants, n_h1, false),

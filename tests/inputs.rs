@@ -80,9 +80,13 @@ fn plink_dosages_qc_windows_and_cross_check_with_vcf() {
         end: 40,
         width: 20,
     };
-    let d1 = ds
-        .load_dosages("1", r1, None, PlinkOptions::default())
-        .unwrap();
+    let rq_all = RegionQuery {
+        contig: "1",
+        region: r1,
+        samples: None,
+        filter: Filter::All,
+    };
+    let d1 = ds.load_dosages(&rq_all, PlinkOptions::default()).unwrap();
     assert_eq!(d1.positions, vec![10, 20, 30]);
     assert_eq!(
         d1.dosages,
@@ -90,11 +94,15 @@ fn plink_dosages_qc_windows_and_cross_check_with_vcf() {
     );
 
     // CountA2 flips 0 <-> 2 and keeps 1 and -1 unchanged.
+    let rq_sub = RegionQuery {
+        contig: "1",
+        region: r1,
+        samples: Some(&["S2", "S0", "S3"]),
+        filter: Filter::All,
+    };
     let d2 = ds
         .load_dosages(
-            "1",
-            r1,
-            Some(&["S2", "S0", "S3"]),
+            &rq_sub,
             PlinkOptions {
                 order: PlinkOrder::CountA2,
                 callable: Callable::All,
@@ -105,18 +113,17 @@ fn plink_dosages_qc_windows_and_cross_check_with_vcf() {
     assert_eq!(&d2.dosages[0..3], &[0, 2, -1]);
 
     // Contig seeking on chr2.
-    let d_chr2 = ds
-        .load_dosages(
-            "2",
-            Region {
-                start: 1,
-                end: 10,
-                width: 10,
-            },
-            None,
-            PlinkOptions::default(),
-        )
-        .unwrap();
+    let rq_chr2 = RegionQuery {
+        contig: "2",
+        region: Region {
+            start: 1,
+            end: 10,
+            width: 10,
+        },
+        samples: None,
+        filter: Filter::All,
+    };
+    let d_chr2 = ds.load_dosages(&rq_chr2, PlinkOptions::default()).unwrap();
     assert_eq!(d_chr2.positions, vec![5]);
     assert_eq!(d_chr2.dosages, vec![0, 0, 2, 2, 1]);
 
@@ -163,7 +170,7 @@ fn plink_dosages_qc_windows_and_cross_check_with_vcf() {
     assert_eq!(vd.positions, d1.positions);
     assert_eq!(vd.dosages, d1.dosages);
 
-    let p_qc = ds.qc_scan("1", r1, None, PlinkOptions::default()).unwrap();
+    let p_qc = ds.qc_scan(&rq_all, PlinkOptions::default()).unwrap();
     let v_qc = vds.qc_scan(&rq, v_opts).unwrap();
     assert_eq!(p_qc.positions, v_qc.positions);
     assert_eq!(p_qc.transitions, 2);

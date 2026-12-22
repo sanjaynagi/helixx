@@ -164,7 +164,7 @@ pub(crate) fn symmetric_gram(w: &[f64], n_rows: usize, n_cols: usize, scale: f64
         }
     };
 
-    #[cfg(feature = "vcz")]
+    #[cfg(feature = "parallel")]
     if n_rows >= 32 {
         use rayon::prelude::*;
         out.par_chunks_mut(4 * n_rows)
@@ -182,7 +182,7 @@ pub(crate) fn symmetric_gram(w: &[f64], n_rows: usize, n_cols: usize, scale: f64
             i0 += len;
         }
     }
-    #[cfg(not(feature = "vcz"))]
+    #[cfg(not(feature = "parallel"))]
     {
         let mut i0 = 0usize;
         while i0 < n_rows {

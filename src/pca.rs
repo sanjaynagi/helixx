@@ -140,7 +140,7 @@ fn scale_matrix(
             v0 = v1;
         }
     };
-    #[cfg(feature = "vcz")]
+    #[cfg(feature = "parallel")]
     if n_samples >= 32 {
         use rayon::prelude::*;
         x.par_chunks_mut(S_STRIP * n_variants)
@@ -151,7 +151,7 @@ fn scale_matrix(
             fill_strip(si * S_STRIP, slice);
         }
     }
-    #[cfg(not(feature = "vcz"))]
+    #[cfg(not(feature = "parallel"))]
     for (si, slice) in x.chunks_mut(S_STRIP * n_variants).enumerate() {
         fill_strip(si * S_STRIP, slice);
     }
@@ -512,7 +512,7 @@ pub fn randomized_pca(
 
     // Helper: Q = X * Z (n_samples x l)
     let mul_x_z = |q: &mut [f64], z: &[f64]| {
-        #[cfg(feature = "vcz")]
+        #[cfg(feature = "parallel")]
         {
             use rayon::prelude::*;
             q.par_chunks_mut(l).enumerate().for_each(|(s, qs)| {
@@ -527,7 +527,7 @@ pub fn randomized_pca(
                 }
             });
         }
-        #[cfg(not(feature = "vcz"))]
+        #[cfg(not(feature = "parallel"))]
         {
             q.fill(0.0);
             for s in 0..n_samples {
@@ -546,7 +546,7 @@ pub fn randomized_pca(
 
     // Helper: Z = X^T * Q (n_variants x l)
     let mul_xt_q = |z: &mut [f64], q: &[f64]| {
-        #[cfg(feature = "vcz")]
+        #[cfg(feature = "parallel")]
         {
             use rayon::prelude::*;
             z.par_chunks_mut(l).enumerate().for_each(|(v, zv)| {
@@ -560,7 +560,7 @@ pub fn randomized_pca(
                 }
             });
         }
-        #[cfg(not(feature = "vcz"))]
+        #[cfg(not(feature = "parallel"))]
         {
             z.fill(0.0);
             for s in 0..n_samples {

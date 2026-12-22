@@ -1,6 +1,6 @@
 # allel-rs
 
-An experimental Rust library for streaming population genetic statistics from local and cloud-native VCF Zarr (v2/v3, 0.4/0.5, `https://`, `http://`, `s3://`, `gs://`), PLINK 1 (`.bed`/`.bim`/`.fam`), and plain or gzipped/BGZF VCF (`.vcf`/`.vcf.gz`). A single scan computes nucleotide diversity in each population, Dxy and Hudson’s FST. The default features enable VCF Zarr (`vcz`), gzip/BGZF VCF (`gzip`), and cloud object storage (`cloud`). Disable default features for the dependency-free in-memory, PLINK 1, and plain VCF API.
+An experimental Rust library for high-performance population genetic statistics from local and cloud-native VCF Zarr (v2/v3, 0.4/0.5, `https://`, `http://`, `s3://`, `gs://`), PLINK 1 (`.bed`/`.bim`/`.fam`), plain or Tabix/CSI-indexed gzipped/BGZF VCF (`.vcf`/`.vcf.gz`), BCF (v2.1/v2.2), and `tskit` tree sequences (`.trees`). The default features enable `parallel` (`rayon`), VCF Zarr (`vcz`), gzip/BGZF (`gzip`), and cloud object storage (`cloud`). Disable default features for the zero-dependency in-memory, PLINK 1, plain VCF, uncompressed BCF, and `tskit` API (or enable `--no-default-features --features parallel` for multi-core compute without `zarrs`/`blosc-src`).
 
 ## Run the example
 

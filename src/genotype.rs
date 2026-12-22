@@ -92,7 +92,7 @@ pub fn observed_heterozygosity(
             f64::NAN
         })
     };
-    #[cfg(feature = "vcz")]
+    #[cfg(feature = "parallel")]
     if n_variants >= 256 {
         use rayon::prelude::*;
         return calls.par_chunks_exact(stride).map(row_fn).collect();
@@ -305,7 +305,7 @@ pub fn weir_cockerham_fst(
         (a_row, b_row, c_row)
     };
 
-    #[cfg(feature = "vcz")]
+    #[cfg(feature = "parallel")]
     let rows: Vec<(Vec<f64>, Vec<f64>, Vec<f64>)> = if n_variants >= 256 {
         use rayon::prelude::*;
         calls
@@ -345,7 +345,7 @@ pub fn weir_cockerham_fst(
             })
             .collect()
     };
-    #[cfg(not(feature = "vcz"))]
+    #[cfg(not(feature = "parallel"))]
     let rows: Vec<(Vec<f64>, Vec<f64>, Vec<f64>)> = {
         let mut ac = vec![0u64; r * n_alleles];
         let mut an = vec![0u64; r];

@@ -66,7 +66,7 @@ impl DiploidBitboards {
         let n_blocks = n_variants.div_ceil(64);
         let mut blocks = vec![[0u64; 3]; n_samples * n_blocks];
         if n_samples > 0 && n_blocks > 0 {
-            #[cfg(feature = "vcz")]
+            #[cfg(feature = "parallel")]
             if n_samples >= 32 {
                 use rayon::prelude::*;
                 blocks
@@ -96,7 +96,7 @@ impl DiploidBitboards {
                     )?;
                 }
             }
-            #[cfg(not(feature = "vcz"))]
+            #[cfg(not(feature = "parallel"))]
             for (strip_idx, slice) in blocks.chunks_mut(S_STRIP * n_blocks).enumerate() {
                 pack_strip(
                     dosages,

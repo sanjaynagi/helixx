@@ -789,9 +789,13 @@ fn py_read_plink_dosages<'py>(
         },
         callable: Callable::All,
     };
-    let blk = ds
-        .load_dosages(contig, region, srefs.as_deref(), opts)
-        .map_err(py_err)?;
+    let q = RegionQuery {
+        contig,
+        region,
+        samples: srefs.as_deref(),
+        filter: Filter::All,
+    };
+    let blk = ds.load_dosages(&q, opts).map_err(py_err)?;
     dosages_to_pytuple(py, blk)
 }
 
@@ -823,9 +827,13 @@ fn py_plink_qc_scan<'py>(
         },
         callable: Callable::All,
     };
-    let qc = ds
-        .qc_scan(contig, region, srefs.as_deref(), opts)
-        .map_err(py_err)?;
+    let q = RegionQuery {
+        contig,
+        region,
+        samples: srefs.as_deref(),
+        filter: Filter::All,
+    };
+    let qc = ds.qc_scan(&q, opts).map_err(py_err)?;
     qc_to_pydict(py, qc)
 }
 
@@ -1544,6 +1552,27 @@ impl PyTreeSequence {
         Ok(Self { inner })
     }
 
+    fn info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let ts = &self.inner;
+        let d = PyDict::new(py);
+        d.set_item("sequence_length", ts.sequence_length)?;
+        d.set_item("num_nodes", ts.num_nodes())?;
+        d.set_item("num_edges", ts.num_edges())?;
+        d.set_item("num_sites", ts.num_sites())?;
+        d.set_item("num_mutations", ts.num_mutations())?;
+        d.set_item("num_samples", ts.num_samples())?;
+        d.set_item("num_individuals", ts.num_individuals)?;
+        d.set_item("num_populations", ts.num_populations)?;
+        d.set_item("num_migrations", ts.num_migrations)?;
+        d.set_item("time_units", ts.time_units.clone())?;
+        d.set_item("uuid", ts.uuid.clone())?;
+        d.set_item(
+            "samples",
+            ts.samples.iter().map(|&x| x as u64).collect::<Vec<_>>(),
+        )?;
+        Ok(d)
+    }
+
     #[pyo3(signature = (sample_sets, mode="site", windows=None, span_normalise=true))]
     fn diversity<'py>(
         &self,
@@ -1566,6 +1595,152 @@ impl PyTreeSequence {
             })
             .map_err(py_err)?;
         to_py_arr2(py, data, n_win, k)
+    }
+
+    #[pyo3(signature = (sample_sets, indexes, mode="site", windows=None, span_normalise=true))]
+    fn divergence<'py>(
+        &self,
+        py: Python<'py>,
+        sample_sets: Vec<Vec<usize>>,
+        indexes: Vec<(usize, usize)>,
+        mode: &str,
+        windows: Option<Vec<f64>>,
+        span_normalise: bool,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let st = parse_stat_mode(mode)?;
+        let m = indexes.len();
+        let (data, n_win) = py
+            .detach(|| {
+                let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
+                let v = self.inner.divergence(
+                    &refs,
+                    &indexes,
+                    st,
+                    windows.as_deref(),
+                    span_normalise,
+                )?;
+                let n_win = v.len() / m.max(1);
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
+            })
+            .map_err(py_err)?;
+        to_py_arr2(py, data, n_win, m)
+    }
+
+    #[pyo3(signature = (sample_sets, indexes, mode="site", windows=None))]
+    fn fst<'py>(
+        &self,
+        py: Python<'py>,
+        sample_sets: Vec<Vec<usize>>,
+        indexes: Vec<(usize, usize)>,
+        mode: &str,
+        windows: Option<Vec<f64>>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let st = parse_stat_mode(mode)?;
+        let m = indexes.len();
+        let (data, n_win) = py
+            .detach(|| {
+                let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
+                let v = self.inner.fst(&refs, &indexes, st, windows.as_deref())?;
+                let n_win = v.len() / m.max(1);
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
+            })
+            .map_err(py_err)?;
+        to_py_arr2(py, data, n_win, m)
+    }
+
+    #[pyo3(signature = (sample_sets, mode="site", windows=None, span_normalise=true))]
+    fn segregating_sites<'py>(
+        &self,
+        py: Python<'py>,
+        sample_sets: Vec<Vec<usize>>,
+        mode: &str,
+        windows: Option<Vec<f64>>,
+        span_normalise: bool,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let st = parse_stat_mode(mode)?;
+        let k = sample_sets.len();
+        let (data, n_win) = py
+            .detach(|| {
+                let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
+                let v =
+                    self.inner
+                        .segregating_sites(&refs, st, windows.as_deref(), span_normalise)?;
+                let n_win = v.len() / k.max(1);
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
+            })
+            .map_err(py_err)?;
+        to_py_arr2(py, data, n_win, k)
+    }
+
+    #[pyo3(signature = (sample_sets, mode="site", windows=None))]
+    fn tajimas_d<'py>(
+        &self,
+        py: Python<'py>,
+        sample_sets: Vec<Vec<usize>>,
+        mode: &str,
+        windows: Option<Vec<f64>>,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let st = parse_stat_mode(mode)?;
+        let k = sample_sets.len();
+        let (data, n_win) = py
+            .detach(|| {
+                let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
+                let v = self.inner.tajimas_d(&refs, st, windows.as_deref())?;
+                let n_win = v.len() / k.max(1);
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
+            })
+            .map_err(py_err)?;
+        to_py_arr2(py, data, n_win, k)
+    }
+
+    #[pyo3(signature = (sample_sets, indexes, mode="site", windows=None, span_normalise=true))]
+    fn f2<'py>(
+        &self,
+        py: Python<'py>,
+        sample_sets: Vec<Vec<usize>>,
+        indexes: Vec<(usize, usize)>,
+        mode: &str,
+        windows: Option<Vec<f64>>,
+        span_normalise: bool,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let st = parse_stat_mode(mode)?;
+        let m = indexes.len();
+        let (data, n_win) = py
+            .detach(|| {
+                let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
+                let v = self
+                    .inner
+                    .f2(&refs, &indexes, st, windows.as_deref(), span_normalise)?;
+                let n_win = v.len() / m.max(1);
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
+            })
+            .map_err(py_err)?;
+        to_py_arr2(py, data, n_win, m)
+    }
+
+    #[pyo3(signature = (sample_sets, indexes, mode="site", windows=None, span_normalise=true))]
+    fn f3<'py>(
+        &self,
+        py: Python<'py>,
+        sample_sets: Vec<Vec<usize>>,
+        indexes: Vec<(usize, usize, usize)>,
+        mode: &str,
+        windows: Option<Vec<f64>>,
+        span_normalise: bool,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let st = parse_stat_mode(mode)?;
+        let m = indexes.len();
+        let (data, n_win) = py
+            .detach(|| {
+                let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
+                let v = self
+                    .inner
+                    .f3(&refs, &indexes, st, windows.as_deref(), span_normalise)?;
+                let n_win = v.len() / m.max(1);
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
+            })
+            .map_err(py_err)?;
+        to_py_arr2(py, data, n_win, m)
     }
 
     #[pyo3(signature = (sample_sets, indexes, mode="site", windows=None, span_normalise=true))]
@@ -1610,6 +1785,21 @@ impl PyTreeSequence {
             })
             .map_err(py_err)?;
         Ok(v.into_pyarray(py))
+    }
+
+    #[pyo3(signature = (diploid=false))]
+    fn load_dosages<'py>(
+        &self,
+        py: Python<'py>,
+        diploid: bool,
+    ) -> PyResult<(Bound<'py, PyArray1<u64>>, Bound<'py, PyArray2<i8>>)> {
+        let blk = py
+            .detach(|| self.inner.load_dosages(diploid))
+            .map_err(py_err)?;
+        Ok((
+            blk.positions.into_pyarray(py),
+            to_py_arr2(py, blk.dosages, blk.n_variants, blk.n_samples)?,
+        ))
     }
 }
 

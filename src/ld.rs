@@ -274,7 +274,7 @@ pub fn rogers_huff_r(dosages: &[i8], n_variants: usize, n_samples: usize) -> Res
         }
         row
     };
-    #[cfg(feature = "vcz")]
+    #[cfg(feature = "parallel")]
     if n_variants >= 128 {
         use rayon::prelude::*;
         let rows: Vec<Vec<f64>> = (0..n_variants - 1).into_par_iter().map(row_fn).collect();
@@ -317,7 +317,7 @@ pub fn rogers_huff_r_between(
             }
         }
     };
-    #[cfg(feature = "vcz")]
+    #[cfg(feature = "parallel")]
     if n_a * n_b >= 4096 {
         use rayon::prelude::*;
         out.par_chunks_mut(n_b)

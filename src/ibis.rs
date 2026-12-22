@@ -389,7 +389,7 @@ pub fn find_ibd(
         local
     };
 
-    #[cfg(feature = "vcz")]
+    #[cfg(feature = "parallel")]
     if n_samples >= 16 {
         use rayon::prelude::*;
         let chunks: Vec<Vec<IbdSegment>> = (0..n_samples.saturating_sub(1))

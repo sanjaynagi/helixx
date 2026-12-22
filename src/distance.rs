@@ -166,7 +166,7 @@ pub fn pairwise_distance(
     }
     let t = transpose_samples(x, n_variants, n_samples);
 
-    #[cfg(feature = "vcz")]
+    #[cfg(feature = "parallel")]
     if n_samples >= 32 {
         use rayon::prelude::*;
         let rows: Vec<Vec<f64>> = (0..n_samples.saturating_sub(1))
@@ -303,7 +303,7 @@ pub fn grm(
         }))
     };
 
-    #[cfg(feature = "vcz")]
+    #[cfg(feature = "parallel")]
     let scanned: Vec<Option<(usize, f64, f64, f64)>> = if n_variants >= 256 {
         use rayon::prelude::*;
         (0..n_variants)
@@ -313,7 +313,7 @@ pub fn grm(
     } else {
         (0..n_variants).map(scan_row).collect::<Result<Vec<_>>>()?
     };
-    #[cfg(not(feature = "vcz"))]
+    #[cfg(not(feature = "parallel"))]
     let scanned: Vec<Option<(usize, f64, f64, f64)>> =
         (0..n_variants).map(scan_row).collect::<Result<Vec<_>>>()?;
 
@@ -357,7 +357,7 @@ pub fn grm(
         }
     };
     const S_STRIP: usize = 16;
-    #[cfg(feature = "vcz")]
+    #[cfg(feature = "parallel")]
     if n_samples >= 32 {
         use rayon::prelude::*;
         w.par_chunks_mut(S_STRIP * m)
@@ -368,7 +368,7 @@ pub fn grm(
             fill_strip(si * S_STRIP, slice);
         }
     }
-    #[cfg(not(feature = "vcz"))]
+    #[cfg(not(feature = "parallel"))]
     for (si, slice) in w.chunks_mut(S_STRIP * m).enumerate() {
         fill_strip(si * S_STRIP, slice);
     }
@@ -406,7 +406,7 @@ pub fn king_kinship(dosages: &[i8], n_variants: usize, n_samples: usize) -> Resu
         }
     };
 
-    #[cfg(feature = "vcz")]
+    #[cfg(feature = "parallel")]
     if n_samples >= 32 {
         use rayon::prelude::*;
         let rows: Vec<Vec<f64>> = (0..n_samples.saturating_sub(1))
@@ -486,7 +486,7 @@ pub fn all_pairs_fst(populations: &[&[Counts]]) -> Result<Vec<f64>> {
                 (d_sum - h_sum) / d_sum
             }
         };
-        #[cfg(feature = "vcz")]
+        #[cfg(feature = "parallel")]
         if pairs.len() >= 16 {
             use rayon::prelude::*;
             return Ok(pairs.into_par_iter().map(eval_fast).collect());
@@ -513,7 +513,7 @@ pub fn all_pairs_fst(populations: &[&[Counts]]) -> Result<Vec<f64>> {
         }
         if den == 0.0 { f64::NAN } else { num / den }
     };
-    #[cfg(feature = "vcz")]
+    #[cfg(feature = "parallel")]
     if pairs.len() >= 16 {
         use rayon::prelude::*;
         return Ok(pairs.into_par_iter().map(eval).collect());

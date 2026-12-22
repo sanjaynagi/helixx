@@ -25,77 +25,59 @@ pub struct PcRelateResult {
 const MAX_STACK_M: usize = 16;
 
 /// Solve symmetric positive-definite `A x = b` (`m x m`) via Cholesky decomposition.
-/// Uses stack storage for `m <= 16`.
+/// Uses caller-supplied scratch slices `l` (`m * m`) and `y` (`m`) — zero allocations.
+#[inline]
+fn solve_spd_buf(
+    a: &[f64],
+    b: &[f64],
+    m: usize,
+    l: &mut [f64],
+    y: &mut [f64],
+    out: &mut [f64],
+) -> bool {
+    for i in 0..m {
+        for j in 0..=i {
+            let mut sum = a[i * m + j];
+            for k in 0..j {
+                sum -= l[i * m + k] * l[j * m + k];
+            }
+            if i == j {
+                if sum <= 1e-12 {
+                    return false;
+                }
+                l[i * m + j] = sum.sqrt();
+            } else {
+                l[i * m + j] = sum / l[j * m + j];
+            }
+        }
+    }
+    for i in 0..m {
+        let mut sum = b[i];
+        for k in 0..i {
+            sum -= l[i * m + k] * y[k];
+        }
+        y[i] = sum / l[i * m + i];
+    }
+    for i in (0..m).rev() {
+        let mut sum = y[i];
+        for k in (i + 1)..m {
+            sum -= l[k * m + i] * out[k];
+        }
+        out[i] = sum / l[i * m + i];
+    }
+    true
+}
+
 #[inline]
 fn solve_spd_into(a: &[f64], b: &[f64], m: usize, out: &mut [f64]) -> bool {
     if m <= MAX_STACK_M {
         let mut l = [0.0f64; MAX_STACK_M * MAX_STACK_M];
         let mut y = [0.0f64; MAX_STACK_M];
-        for i in 0..m {
-            for j in 0..=i {
-                let mut sum = a[i * m + j];
-                for k in 0..j {
-                    sum -= l[i * m + k] * l[j * m + k];
-                }
-                if i == j {
-                    if sum <= 1e-12 {
-                        return false;
-                    }
-                    l[i * m + j] = sum.sqrt();
-                } else {
-                    l[i * m + j] = sum / l[j * m + j];
-                }
-            }
-        }
-        for i in 0..m {
-            let mut sum = b[i];
-            for k in 0..i {
-                sum -= l[i * m + k] * y[k];
-            }
-            y[i] = sum / l[i * m + i];
-        }
-        for i in (0..m).rev() {
-            let mut sum = y[i];
-            for k in (i + 1)..m {
-                sum -= l[k * m + i] * out[k];
-            }
-            out[i] = sum / l[i * m + i];
-        }
-        true
+        solve_spd_buf(a, b, m, &mut l[..m * m], &mut y[..m], out)
     } else {
         let mut l = vec![0.0f64; m * m];
         let mut y = vec![0.0f64; m];
-        for i in 0..m {
-            for j in 0..=i {
-                let mut sum = a[i * m + j];
-                for k in 0..j {
-                    sum -= l[i * m + k] * l[j * m + k];
-                }
-                if i == j {
-                    if sum <= 1e-12 {
-                        return false;
-                    }
-                    l[i * m + j] = sum.sqrt();
-                } else {
-                    l[i * m + j] = sum / l[j * m + j];
-                }
-            }
-        }
-        for i in 0..m {
-            let mut sum = b[i];
-            for k in 0..i {
-                sum -= l[i * m + k] * y[k];
-            }
-            y[i] = sum / l[i * m + i];
-        }
-        for i in (0..m).rev() {
-            let mut sum = y[i];
-            for k in (i + 1)..m {
-                sum -= l[k * m + i] * out[k];
-            }
-            out[i] = sum / l[i * m + i];
-        }
-        true
+        solve_spd_buf(a, b, m, &mut l, &mut y, out)
     }
 }
 
@@ -170,7 +152,7 @@ fn sym_cross_upper(a: &[f64], b: &[f64], n_samples: usize, mv: usize, out: &mut 
             }
         }
     };
-    #[cfg(feature = "vcz")]
+    #[cfg(feature = "parallel")]
     if n_samples >= 32 {
         use rayon::prelude::*;
         let n_blk = n_samples.saturating_sub(1).div_ceil(4);
@@ -420,7 +402,7 @@ pub fn pc_relate(
     };
 
     let chunk_v = 128usize;
-    #[cfg(feature = "vcz")]
+    #[cfg(feature = "parallel")]
     if n_variants >= chunk_v {
         use rayon::prelude::*;
         z_all
@@ -435,7 +417,7 @@ pub fn pc_relate(
     } else {
         fit_slice(0, &mut z_all, &mut sd_all, &mut mu_all, &mut is_valid)?;
     }
-    #[cfg(not(feature = "vcz"))]
+    #[cfg(not(feature = "parallel"))]
     {
         let _ = chunk_v;
         fit_slice(0, &mut z_all, &mut sd_all, &mut mu_all, &mut is_valid)?;
@@ -494,7 +476,7 @@ pub fn pc_relate(
         }
     };
 
-    #[cfg(feature = "vcz")]
+    #[cfg(feature = "parallel")]
     if n_samples >= 32 {
         use rayon::prelude::*;
         z_t.par_chunks_mut(mv)
@@ -520,7 +502,7 @@ pub fn pc_relate(
             );
         }
     }
-    #[cfg(not(feature = "vcz"))]
+    #[cfg(not(feature = "parallel"))]
     for s in 0..n_samples {
         pack_sample(
             s,

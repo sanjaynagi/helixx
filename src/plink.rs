@@ -6,7 +6,10 @@
 //! allele counts.
 use crate::{
     Callable, Counts, Region, Result, Window, Windows,
-    io::{DosageBlock, QcAccumulator, QcSummary, resolve_population_map, resolve_sample_indices},
+    io::{
+        DosageBlock, QcAccumulator, QcSummary, RegionQuery, resolve_population_map,
+        resolve_sample_indices,
+    },
 };
 use std::{
     collections::HashMap,
@@ -427,23 +430,21 @@ impl PlinkDataset {
     }
 
     /// Load diploid biallelic dosages (`0, 1, 2`, `-1` missing) for a contig/region and optional
-    /// sample subset.
+    /// sample subset. (`q.filter` is ignored because PLINK 1 `.bed`/`.bim` carries no filter flags.)
     pub fn load_dosages(
         &self,
-        contig: &str,
-        region: Region,
-        samples: Option<&[&str]>,
+        q: &RegionQuery<'_>,
         options: PlinkOptions<'_>,
     ) -> Result<DosageBlock> {
-        let selected = resolve_sample_indices(&self.samples, samples)?;
-        let (indices, _masked) = self.select_variants(contig, region, options.callable)?;
+        let selected = resolve_sample_indices(&self.samples, q.samples)?;
+        let (indices, _masked) = self.select_variants(q.contig, q.region, options.callable)?;
         let n_sel = selected.len();
         let n_var = indices.len();
         let sample_ids: Vec<String> = selected.iter().map(|&i| self.samples[i].clone()).collect();
         let positions: Vec<u64> = indices.iter().map(|&i| self.positions[i]).collect();
         let mut dosages = vec![-1i8; n_var * n_sel];
 
-        let identity = samples.is_none();
+        let identity = q.samples.is_none();
         if identity && n_var > 0 && n_sel > 0 {
             let lut = lut_for(options.order);
             let mut file = File::open(&self.bed_path)?;
@@ -480,15 +481,10 @@ impl PlinkDataset {
     }
 
     /// Single-pass sample and variant QC scan over a PLINK region.
-    pub fn qc_scan(
-        &self,
-        contig: &str,
-        region: Region,
-        samples: Option<&[&str]>,
-        options: PlinkOptions<'_>,
-    ) -> Result<QcSummary> {
-        let selected = resolve_sample_indices(&self.samples, samples)?;
-        let (indices, masked) = self.select_variants(contig, region, options.callable)?;
+    /// (`q.filter` is ignored because PLINK 1 `.bed`/`.bim` carries no filter flags.)
+    pub fn qc_scan(&self, q: &RegionQuery<'_>, options: PlinkOptions<'_>) -> Result<QcSummary> {
+        let selected = resolve_sample_indices(&self.samples, q.samples)?;
+        let (indices, masked) = self.select_variants(q.contig, q.region, options.callable)?;
         let sample_ids: Vec<String> = selected.iter().map(|&i| self.samples[i].clone()).collect();
         let mut acc = QcAccumulator::new(sample_ids);
 
@@ -537,8 +533,8 @@ impl PlinkDataset {
 
         let n_sites = indices.len();
         acc.finish(
-            region.start,
-            region.end,
+            q.region.start,
+            q.region.end,
             options.callable,
             0,
             masked,
