@@ -1,0 +1,885 @@
+//! Zero-dependency pure-Rust PLINK 2 `.pgen` / `.pvar` / `.psam` reader.
+//!
+//! Supports:
+//! * **`.pvar`** (VCF-like header `#CHROM POS ID REF ALT ...`, skipping `##` meta-lines)
+//! * **`.psam`** (`#IID` or `#FID IID`, optional `SEX`/phenotype columns)
+//! * **`.pgen` magic `0x6C 0x1B`**:
+//!   * Mode **`0x02`**: fixed-width SNP-major 2-bit hardcalls (3-byte header, no counts).
+//!   * Mode **`0x03`**: fixed-width SNP-major 2-bit hardcalls (12-byte header with counts).
+//!   * Mode **`0x10`**: standard variable-width SNP-major encoding supporting all 8 base
+//!     hardcall record types:
+//!     * `0x0`: uncompressed 2-bit (`n_samples.div_ceil(4)` bytes)
+//!     * `0x1`: 1-bit packed two-state bitmap + trailing difflist
+//!     * `0x2`: LD-copy of previous non-LD variant + difflist
+//!     * `0x3`: LD-inverted copy (`0 <-> 2`, `1 <-> 1`, `3 <-> 3`) + difflist
+//!     * `0x4..=0x7`: majority `0`/`1`/`2`/`3` + difflist
+//!       (and trailing phase tracks when `vrtype & 0x10` is set are safely skipped when
+//!       loading unphased dosages).
+//!
+//! PLINK 2 2-bit dosage encoding is **`0 = hom_ref, 1 = het, 2 = hom_alt, 3 = missing`**
+//! (different from PLINK 1 `.bed`). Returned [`DosageBlock`] uses `0, 1, 2`, `-1 = missing`.
+use crate::{
+    Callable, Result,
+    io::{DosageBlock, RegionQuery, resolve_sample_indices},
+};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+};
+
+const PGEN_MAGIC: [u8; 2] = [0x6c, 0x1b];
+const PGEN_BLOCK_SIZE: usize = 65_536;
+
+/// PLINK 2 `.pgen` 2-bit LUT: `0 -> 0 (hom_ref)`, `1 -> 1 (het)`, `2 -> 2 (hom_alt)`, `3 -> -1 (missing)`.
+const fn build_pgen_lut() -> [[i8; 4]; 256] {
+    const MAP: [i8; 4] = [0, 1, 2, -1];
+    let mut table = [[0i8; 4]; 256];
+    let mut byte = 0usize;
+    while byte < 256 {
+        table[byte] = [
+            MAP[byte & 0b11],
+            MAP[(byte >> 2) & 0b11],
+            MAP[(byte >> 4) & 0b11],
+            MAP[(byte >> 6) & 0b11],
+        ];
+        byte += 1;
+    }
+    table
+}
+
+const PGEN_LUT: [[i8; 4]; 256] = build_pgen_lut();
+
+#[inline]
+fn decode_2bit_row(raw: &[u8], out: &mut [i8]) {
+    let n = out.len();
+    let full = n / 4;
+    for (bi, &byte) in raw[..full].iter().enumerate() {
+        let base = bi * 4;
+        out[base..base + 4].copy_from_slice(&PGEN_LUT[byte as usize]);
+    }
+    let rem = n % 4;
+    if rem > 0 {
+        let vals = PGEN_LUT[raw[full] as usize];
+        out[full * 4..].copy_from_slice(&vals[..rem]);
+    }
+}
+
+#[inline]
+fn code_to_dosage(code: u8) -> i8 {
+    match code & 0b11 {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        _ => -1,
+    }
+}
+
+#[inline]
+fn invert_dosage(d: i8) -> i8 {
+    match d {
+        0 => 2,
+        2 => 0,
+        other => other,
+    }
+}
+
+fn read_varint(data: &[u8], pos: &mut usize) -> Result<usize> {
+    let mut val = 0usize;
+    let mut shift = 0u32;
+    loop {
+        let &b = data
+            .get(*pos)
+            .ok_or("truncated varint in PLINK 2 .pgen difflist")?;
+        *pos += 1;
+        if shift >= usize::BITS {
+            return Err("varint overflow in PLINK 2 .pgen difflist".into());
+        }
+        val |= ((b & 0x7f) as usize) << shift;
+        if b & 0x80 == 0 {
+            return Ok(val);
+        }
+        shift += 7;
+    }
+}
+
+fn sample_id_byte_ct(n_samples: usize) -> usize {
+    if n_samples <= 65_536 {
+        2
+    } else if n_samples <= 16_777_216 {
+        3
+    } else {
+        4
+    }
+}
+
+fn read_le_uint(data: &[u8], pos: &mut usize, width: usize) -> Result<usize> {
+    let end = pos
+        .checked_add(width)
+        .ok_or("PLINK 2 .pgen offset overflow")?;
+    let slice = data
+        .get(*pos..end)
+        .ok_or("truncated integer in PLINK 2 .pgen")?;
+    *pos = end;
+    let mut v = 0usize;
+    for (i, &b) in slice.iter().enumerate() {
+        v |= (b as usize) << (8 * i);
+    }
+    Ok(v)
+}
+
+/// Apply a PLINK 2 `difflist` starting at `data[*pos..]` onto `out`.
+///
+/// Binary layout (verified against `PLINK v2.00a3`):
+/// 1. `count`: LEB128 varint (0 = no exceptions).
+/// 2. `group_ct = count.div_ceil(64)`.
+/// 3. `group_starts`: `group_ct` sample indices, each `sample_id_byte_ct(n_samples)` bytes LE.
+/// 4. `group_excess`: `group_ct - 1` bytes (excess delta bytes above 63 per full group).
+/// 5. `exc_vals`: `count.div_ceil(4)` bytes, 2 bits per exception (LSB-first).
+/// 6. For each group `g` of size `g_len`: emit `(group_starts[g], exc_vals[base])`, then
+///    read `g_len - 1` LEB128 sample-index deltas and emit `(sample, exc_vals[base + k])`.
+fn apply_difflist(data: &[u8], pos: &mut usize, out: &mut [i8]) -> Result<()> {
+    let n_samples = out.len();
+    let count = read_varint(data, pos)?;
+    if count == 0 {
+        return Ok(());
+    }
+    if count > n_samples {
+        return Err(
+            format!("PLINK 2 .pgen difflist count {count} exceeds n_samples {n_samples}").into(),
+        );
+    }
+    let group_ct = count.div_ceil(64);
+    let sid_bytes = sample_id_byte_ct(n_samples);
+    let mut starts = Vec::with_capacity(group_ct);
+    for _ in 0..group_ct {
+        starts.push(read_le_uint(data, pos, sid_bytes)?);
+    }
+    // Skip `group_ct - 1` excess delta byte counts (used only for random-access skipping).
+    let extra_end = pos
+        .checked_add(group_ct - 1)
+        .ok_or("PLINK 2 .pgen difflist overflow")?;
+    if extra_end > data.len() {
+        return Err("truncated PLINK 2 .pgen difflist group header".into());
+    }
+    *pos = extra_end;
+
+    let val_bytes = count.div_ceil(4);
+    let val_end = pos
+        .checked_add(val_bytes)
+        .ok_or("PLINK 2 .pgen difflist overflow")?;
+    let vals = data
+        .get(*pos..val_end)
+        .ok_or("truncated PLINK 2 .pgen difflist exception values")?;
+    *pos = val_end;
+
+    let mut val_idx = 0usize;
+    for (g, &start) in starts.iter().enumerate() {
+        let g_len = (count - g * 64).min(64);
+        let mut s_idx = start;
+        if s_idx >= n_samples {
+            return Err("PLINK 2 .pgen difflist sample index out of bounds".into());
+        }
+        let code = (vals[val_idx / 4] >> (2 * (val_idx % 4))) & 0b11;
+        out[s_idx] = code_to_dosage(code);
+        val_idx += 1;
+        for _ in 1..g_len {
+            let delta = read_varint(data, pos)?;
+            s_idx = s_idx
+                .checked_add(delta)
+                .ok_or("PLINK 2 .pgen difflist sample index overflow")?;
+            if s_idx >= n_samples {
+                return Err("PLINK 2 .pgen difflist sample index out of bounds".into());
+            }
+            let code = (vals[val_idx / 4] >> (2 * (val_idx % 4))) & 0b11;
+            out[s_idx] = code_to_dosage(code);
+            val_idx += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Decode a single PLINK 2 mode `0x10` variant record into `out`.
+///
+/// `prev_non_ld` must hold the most recent variant whose `vrtype & 0x07` was NOT `0x02` or
+/// `0x03` (verified against `PLINK v2.00a3`: chained LD-compressed records always reference
+/// the latest non-LD record).
+fn decode_var_record(
+    vrtype: u8,
+    data: &[u8],
+    n_samples: usize,
+    prev_non_ld: Option<&[i8]>,
+    out: &mut [i8],
+) -> Result<()> {
+    if vrtype & 0x08 != 0 || vrtype & 0xe0 != 0 {
+        return Err(format!(
+            "unsupported PLINK 2 .pgen vrtype {vrtype:#x} (multiallelic/dosage aux tracks not yet supported)"
+        )
+        .into());
+    }
+    let kind = vrtype & 0x07;
+    match kind {
+        0x0 => {
+            let nbytes = n_samples.div_ceil(4);
+            if data.len() < nbytes {
+                return Err("truncated PLINK 2 .pgen 2-bit variant record".into());
+            }
+            decode_2bit_row(&data[..nbytes], out);
+        }
+        0x1 => {
+            let nbytes = n_samples.div_ceil(8);
+            if data.len() < 1 + nbytes {
+                return Err("truncated PLINK 2 .pgen 1-bit variant record".into());
+            }
+            let pair = data[0];
+            let lo = (pair >> 2) & 0b11;
+            let hi = lo
+                .checked_add(pair & 0b11)
+                .filter(|&v| v <= 3)
+                .ok_or_else(|| format!("invalid PLINK 2 .pgen 1-bit allele pair code {pair:#x}"))?;
+            let v0 = code_to_dosage(lo);
+            let v1 = code_to_dosage(hi);
+            let bitmap = &data[1..1 + nbytes];
+            for (i, slot) in out.iter_mut().enumerate() {
+                let bit = (bitmap[i / 8] >> (i % 8)) & 1;
+                *slot = if bit == 0 { v0 } else { v1 };
+            }
+            let mut pos = 1 + nbytes;
+            apply_difflist(data, &mut pos, out)?;
+        }
+        0x2 => {
+            let prev = prev_non_ld.ok_or("PLINK 2 .pgen LD-copy record without prior anchor")?;
+            out.copy_from_slice(prev);
+            let mut pos = 0usize;
+            apply_difflist(data, &mut pos, out)?;
+        }
+        0x3 => {
+            let prev = prev_non_ld.ok_or("PLINK 2 .pgen LD-invert record without prior anchor")?;
+            out.copy_from_slice(prev);
+            let mut pos = 0usize;
+            apply_difflist(data, &mut pos, out)?;
+            // PLINK 2 stores `vrtype = 0x3` difflist exceptions in pre-inversion polarity
+            // (verified against PLINK v2.00a3: exception 2 decodes to dosage 0 after 0<->2 flip).
+            for slot in out.iter_mut() {
+                *slot = invert_dosage(*slot);
+            }
+        }
+        0x4..=0x7 => {
+            let maj = code_to_dosage(kind - 0x4);
+            out.fill(maj);
+            let mut pos = 0usize;
+            apply_difflist(data, &mut pos, out)?;
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+fn resolve_pgen_paths(path: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let ext = path.extension().and_then(|s| s.to_str());
+    let base = match ext {
+        Some("pgen" | "pvar" | "psam") => path.with_extension(""),
+        _ => path.to_path_buf(),
+    };
+    let with_ext = |e: &str| {
+        let mut os = base.as_os_str().to_os_string();
+        os.push(".");
+        os.push(e);
+        PathBuf::from(os)
+    };
+    (with_ext("pgen"), with_ext("pvar"), with_ext("psam"))
+}
+
+struct PsamData {
+    fid: Vec<String>,
+    iid: Vec<String>,
+    sex: Vec<i8>,
+}
+
+fn parse_psam(path: &Path) -> Result<PsamData> {
+    let reader = BufReader::new(File::open(path)?);
+    let mut fid_col: Option<usize> = None;
+    let mut iid_col: Option<usize> = None;
+    let mut sex_col: Option<usize> = None;
+    let mut header_seen = false;
+
+    let mut fid = Vec::new();
+    let mut iid = Vec::new();
+    let mut sex = Vec::new();
+
+    for (line_no, line) in reader.lines().enumerate() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(hdr) = trimmed.strip_prefix('#') {
+            if hdr.starts_with('#') {
+                continue;
+            }
+            header_seen = true;
+            for (i, name) in hdr.split_whitespace().enumerate() {
+                match name.to_ascii_uppercase().as_str() {
+                    "FID" => fid_col = Some(i),
+                    "IID" => iid_col = Some(i),
+                    "SEX" => sex_col = Some(i),
+                    _ => {}
+                }
+            }
+            if iid_col.is_none() {
+                return Err(
+                    format!(".psam header on line {} missing IID column", line_no + 1).into(),
+                );
+            }
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if !header_seen {
+            // Headerless fallback: assume FID IID ...
+            if cols.len() < 2 {
+                return Err(format!("invalid .psam line {}", line_no + 1).into());
+            }
+            fid.push(cols[0].to_owned());
+            iid.push(cols[1].to_owned());
+            sex.push(0);
+            continue;
+        }
+        let ic = iid_col.unwrap();
+        let sample = *cols
+            .get(ic)
+            .ok_or_else(|| format!(".psam line {} missing IID column", line_no + 1))?;
+        let fam = fid_col.and_then(|fc| cols.get(fc).copied()).unwrap_or("0");
+        let sx = sex_col
+            .and_then(|sc| cols.get(sc).copied())
+            .and_then(|s| s.parse::<i8>().ok())
+            .unwrap_or(0);
+        fid.push(fam.to_owned());
+        iid.push(sample.to_owned());
+        sex.push(sx);
+    }
+    Ok(PsamData { fid, iid, sex })
+}
+
+struct PvarData {
+    contigs: Vec<String>,
+    contig_lookup: HashMap<String, usize>,
+    contig_idx: Vec<usize>,
+    positions: Vec<u64>,
+    variant_ids: Vec<String>,
+    refs: Vec<String>,
+    alts: Vec<String>,
+}
+
+fn parse_pvar(path: &Path) -> Result<PvarData> {
+    let reader = BufReader::new(File::open(path)?);
+    let mut chrom_col = 0usize;
+    let mut pos_col = 1usize;
+    let mut id_col = Some(2usize);
+    let mut ref_col = Some(3usize);
+    let mut alt_col = Some(4usize);
+    let mut min_cols = 5usize;
+
+    let mut contigs = Vec::new();
+    let mut contig_lookup: HashMap<String, usize> = HashMap::new();
+    let mut contig_idx = Vec::new();
+    let mut positions = Vec::new();
+    let mut variant_ids = Vec::new();
+    let mut refs = Vec::new();
+    let mut alts = Vec::new();
+
+    for (line_no, line) in reader.lines().enumerate() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(hdr) = trimmed.strip_prefix('#') {
+            if hdr.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = hdr.split_whitespace().collect();
+            let mut found_chrom = None;
+            let mut found_pos = None;
+            id_col = None;
+            ref_col = None;
+            alt_col = None;
+            for (i, name) in cols.iter().enumerate() {
+                match name.to_ascii_uppercase().as_str() {
+                    "CHROM" => found_chrom = Some(i),
+                    "POS" => found_pos = Some(i),
+                    "ID" => id_col = Some(i),
+                    "REF" => ref_col = Some(i),
+                    "ALT" => alt_col = Some(i),
+                    _ => {}
+                }
+            }
+            chrom_col = found_chrom
+                .ok_or_else(|| format!(".pvar header on line {} missing CHROM", line_no + 1))?;
+            pos_col = found_pos
+                .ok_or_else(|| format!(".pvar header on line {} missing POS", line_no + 1))?;
+            min_cols = chrom_col.max(pos_col) + 1;
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split_whitespace().collect();
+        if cols.len() < min_cols {
+            return Err(format!("invalid .pvar line {}: too few columns", line_no + 1).into());
+        }
+        let chrom = cols[chrom_col];
+        let cid = if let Some(&id) = contig_lookup.get(chrom) {
+            id
+        } else {
+            let id = contigs.len();
+            contigs.push(chrom.to_owned());
+            contig_lookup.insert(chrom.to_owned(), id);
+            id
+        };
+        let pos: u64 = cols[pos_col]
+            .parse()
+            .map_err(|_| format!("invalid POS on .pvar line {}", line_no + 1))?;
+        contig_idx.push(cid);
+        positions.push(pos);
+        variant_ids.push(
+            id_col
+                .and_then(|c| cols.get(c).copied())
+                .unwrap_or(".")
+                .to_owned(),
+        );
+        refs.push(
+            ref_col
+                .and_then(|c| cols.get(c).copied())
+                .unwrap_or(".")
+                .to_owned(),
+        );
+        alts.push(
+            alt_col
+                .and_then(|c| cols.get(c).copied())
+                .unwrap_or(".")
+                .to_owned(),
+        );
+    }
+
+    Ok(PvarData {
+        contigs,
+        contig_lookup,
+        contig_idx,
+        positions,
+        variant_ids,
+        refs,
+        alts,
+    })
+}
+
+#[derive(Debug, Clone)]
+enum PgenLayout {
+    /// Fixed-width SNP-major 2-bit records starting at `data_offset`.
+    Fixed { data_offset: u64 },
+    /// Variable-width mode `0x10` record index parsed from the file header.
+    Variable {
+        vrtypes: Vec<u8>,
+        offsets: Vec<u64>,
+        lens: Vec<u32>,
+    },
+}
+
+/// Handle to a validated local PLINK 2 `.pgen`/`.pvar`/`.psam` fileset.
+#[derive(Debug, Clone)]
+pub struct PgenDataset {
+    pgen_path: PathBuf,
+    fid: Vec<String>,
+    samples: Vec<String>,
+    sex: Vec<i8>,
+    contigs: Vec<String>,
+    contig_lookup: HashMap<String, usize>,
+    contig_idx: Vec<usize>,
+    positions: Vec<u64>,
+    variant_ids: Vec<String>,
+    refs: Vec<String>,
+    alts: Vec<String>,
+    layout: PgenLayout,
+}
+
+fn parse_var_layout(
+    f: &mut File,
+    file_len: u64,
+    n_variants: usize,
+    n_samples: usize,
+    hdr_ctl: u8,
+) -> Result<PgenLayout> {
+    // Verified layout: `hdr_ctl` in `0x40..=0x47`:
+    //   bits 0..2: vrec_len bytes = (hdr_ctl & 3) + 1
+    //   bit 2 (0x04): 0 -> 4-bit vrtype, 1 -> 8-bit vrtype (with phase/aux flags)
+    if hdr_ctl & 0xf8 != 0x40 {
+        return Err(format!(
+            "unsupported PLINK 2 .pgen header control byte {hdr_ctl:#x} (expected 0x40..=0x47)"
+        )
+        .into());
+    }
+    let vrec_len_bytes = ((hdr_ctl & 0x03) + 1) as usize;
+    let byte_vrtype = (hdr_ctl & 0x04) != 0;
+    let block_ct = n_variants.div_ceil(PGEN_BLOCK_SIZE);
+
+    let mut base_offsets = Vec::with_capacity(block_ct);
+    let mut b8 = [0u8; 8];
+    for _ in 0..block_ct {
+        f.read_exact(&mut b8)
+            .map_err(|_| "truncated PLINK 2 .pgen block offset table")?;
+        base_offsets.push(u64::from_le_bytes(b8));
+    }
+
+    let mut vrtypes = Vec::with_capacity(n_variants);
+    let mut offsets = Vec::with_capacity(n_variants);
+    let mut lens = Vec::with_capacity(n_variants);
+
+    for (bi, &base_off) in base_offsets.iter().enumerate() {
+        let b_start = bi * PGEN_BLOCK_SIZE;
+        let b_len = (n_variants - b_start).min(PGEN_BLOCK_SIZE);
+        let vr_bytes = if byte_vrtype {
+            b_len
+        } else {
+            b_len.div_ceil(2)
+        };
+        let mut vr_buf = vec![0u8; vr_bytes];
+        f.read_exact(&mut vr_buf)
+            .map_err(|_| "truncated PLINK 2 .pgen vrtype table")?;
+        let mut len_buf = vec![0u8; b_len * vrec_len_bytes];
+        f.read_exact(&mut len_buf)
+            .map_err(|_| "truncated PLINK 2 .pgen record length table")?;
+
+        let mut off = base_off;
+        for i in 0..b_len {
+            let vrt = if byte_vrtype {
+                vr_buf[i]
+            } else {
+                (vr_buf[i / 2] >> (4 * (i % 2))) & 0x0f
+            };
+            let mut ln = 0u32;
+            for b in 0..vrec_len_bytes {
+                ln |= u32::from(len_buf[i * vrec_len_bytes + b]) << (8 * b);
+            }
+            let next_off = off
+                .checked_add(u64::from(ln))
+                .ok_or("PLINK 2 .pgen record offset overflow")?;
+            if next_off > file_len {
+                return Err("PLINK 2 .pgen record extends past end of file".into());
+            }
+            vrtypes.push(vrt);
+            offsets.push(off);
+            lens.push(ln);
+            off = next_off;
+        }
+    }
+    let _ = n_samples;
+    Ok(PgenLayout::Variable {
+        vrtypes,
+        offsets,
+        lens,
+    })
+}
+
+impl PgenDataset {
+    /// Open a PLINK 2 fileset from a prefix (`"cohort"`) or any of `.pgen`/`.pvar`/`.psam`.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let (pgen, pvar, psam) = resolve_pgen_paths(path.as_ref());
+        Self::open_files(pgen, pvar, psam)
+    }
+
+    /// Open a PLINK 2 fileset from explicit `.pgen`, `.pvar`, and `.psam` paths.
+    pub fn open_files(
+        pgen: impl AsRef<Path>,
+        pvar: impl AsRef<Path>,
+        psam: impl AsRef<Path>,
+    ) -> Result<Self> {
+        let pgen_path = pgen.as_ref().to_path_buf();
+        let psam = parse_psam(psam.as_ref())?;
+        let pvar = parse_pvar(pvar.as_ref())?;
+
+        let n_samples = psam.iid.len();
+        let n_variants = pvar.positions.len();
+        let bytes_per_snp = n_samples.div_ceil(4) as u64;
+
+        let mut f = File::open(&pgen_path)?;
+        let file_len = f.metadata()?.len();
+        let mut prefix = [0u8; 3];
+        f.read_exact(&mut prefix)
+            .map_err(|_| "truncated PLINK 2 .pgen header")?;
+        if prefix[0..2] != PGEN_MAGIC {
+            return Err("invalid PLINK 2 .pgen magic bytes (expected 6c 1b)".into());
+        }
+
+        let layout = match prefix[2] {
+            0x01 => {
+                return Err("PLINK 1 .bed file (mode 0x01); use PlinkDataset::open instead".into());
+            }
+            0x02 => {
+                let expected = 3u64
+                    .checked_add(
+                        (n_variants as u64)
+                            .checked_mul(bytes_per_snp)
+                            .ok_or("PLINK 2 .pgen size overflow")?,
+                    )
+                    .ok_or("PLINK 2 .pgen size overflow")?;
+                if file_len != expected {
+                    return Err(format!(
+                        "PLINK 2 .pgen (mode 0x02) size mismatch: expected {expected}, got {file_len}"
+                    )
+                    .into());
+                }
+                PgenLayout::Fixed { data_offset: 3 }
+            }
+            0x03 => {
+                let mut rest = [0u8; 9];
+                f.read_exact(&mut rest)
+                    .map_err(|_| "truncated PLINK 2 .pgen mode 0x03 header")?;
+                let hdr_nv = u32::from_le_bytes(rest[0..4].try_into().unwrap()) as usize;
+                let hdr_ns = u32::from_le_bytes(rest[4..8].try_into().unwrap()) as usize;
+                if hdr_nv != n_variants || hdr_ns != n_samples {
+                    return Err(format!(
+                        "PLINK 2 .pgen header ({hdr_nv}x{hdr_ns}) does not match .pvar/.psam ({n_variants}x{n_samples})"
+                    )
+                    .into());
+                }
+                let expected = 12u64
+                    .checked_add(
+                        (n_variants as u64)
+                            .checked_mul(bytes_per_snp)
+                            .ok_or("PLINK 2 .pgen size overflow")?,
+                    )
+                    .ok_or("PLINK 2 .pgen size overflow")?;
+                if file_len != expected {
+                    return Err(format!(
+                        "PLINK 2 .pgen (mode 0x03) size mismatch: expected {expected}, got {file_len}"
+                    )
+                    .into());
+                }
+                PgenLayout::Fixed { data_offset: 12 }
+            }
+            0x10 => {
+                let mut rest = [0u8; 9];
+                f.read_exact(&mut rest)
+                    .map_err(|_| "truncated PLINK 2 .pgen mode 0x10 header")?;
+                let hdr_nv = u32::from_le_bytes(rest[0..4].try_into().unwrap()) as usize;
+                let hdr_ns = u32::from_le_bytes(rest[4..8].try_into().unwrap()) as usize;
+                let hdr_ctl = rest[8];
+                if hdr_nv != n_variants || hdr_ns != n_samples {
+                    return Err(format!(
+                        "PLINK 2 .pgen header ({hdr_nv}x{hdr_ns}) does not match .pvar/.psam ({n_variants}x{n_samples})"
+                    )
+                    .into());
+                }
+                parse_var_layout(&mut f, file_len, n_variants, n_samples, hdr_ctl)?
+            }
+            other => {
+                return Err(format!(
+                    "unsupported PLINK 2 .pgen storage mode {other:#x} (supported: 0x02, 0x03, 0x10)"
+                )
+                .into());
+            }
+        };
+
+        Ok(Self {
+            pgen_path,
+            fid: psam.fid,
+            samples: psam.iid,
+            sex: psam.sex,
+            contigs: pvar.contigs,
+            contig_lookup: pvar.contig_lookup,
+            contig_idx: pvar.contig_idx,
+            positions: pvar.positions,
+            variant_ids: pvar.variant_ids,
+            refs: pvar.refs,
+            alts: pvar.alts,
+            layout,
+        })
+    }
+
+    pub fn fid(&self) -> &[String] {
+        &self.fid
+    }
+    pub fn samples(&self) -> &[String] {
+        &self.samples
+    }
+    pub fn sex(&self) -> &[i8] {
+        &self.sex
+    }
+    pub fn contigs(&self) -> &[String] {
+        &self.contigs
+    }
+    pub fn positions(&self) -> &[u64] {
+        &self.positions
+    }
+    pub fn variant_ids(&self) -> &[String] {
+        &self.variant_ids
+    }
+    pub fn refs(&self) -> &[String] {
+        &self.refs
+    }
+    pub fn alts(&self) -> &[String] {
+        &self.alts
+    }
+    pub fn n_variants(&self) -> usize {
+        self.positions.len()
+    }
+    pub fn n_samples(&self) -> usize {
+        self.samples.len()
+    }
+
+    fn select_variants(
+        &self,
+        contig: &str,
+        region: crate::Region,
+        callable: Callable<'_>,
+    ) -> Result<Vec<usize>> {
+        callable.validate()?;
+        if region.start == 0 || region.end < region.start {
+            return Err("invalid region".into());
+        }
+        let Some(&cid) = self.contig_lookup.get(contig) else {
+            return Err(format!("unknown contig {contig}").into());
+        };
+        let mut prev_pos = 0u64;
+        let mut prev_kept = 0u64;
+        let mut indices = Vec::new();
+        for (i, (&v_cid, &pos)) in self.contig_idx.iter().zip(&self.positions).enumerate() {
+            if v_cid != cid {
+                continue;
+            }
+            if pos < prev_pos {
+                return Err(format!("unsorted positions on contig {contig}").into());
+            }
+            prev_pos = pos;
+            if pos < region.start || pos > region.end {
+                continue;
+            }
+            if !callable.contains(pos) {
+                continue;
+            }
+            if pos <= prev_kept {
+                return Err("duplicate retained positions".into());
+            }
+            prev_kept = pos;
+            indices.push(i);
+        }
+        Ok(indices)
+    }
+
+    /// Load diploid biallelic dosages (`0 = hom_ref, 1 = het, 2 = hom_alt, -1 = missing`)
+    /// for a contig/region and optional sample subset.
+    pub fn load_dosages(&self, q: &RegionQuery<'_>, callable: Callable<'_>) -> Result<DosageBlock> {
+        let selected = resolve_sample_indices(&self.samples, q.samples)?;
+        let indices = self.select_variants(q.contig, q.region, callable)?;
+        let n_out_samples = selected.len();
+        let n_out_variants = indices.len();
+        let sample_ids: Vec<String> = selected.iter().map(|&i| self.samples[i].clone()).collect();
+        let positions: Vec<u64> = indices.iter().map(|&i| self.positions[i]).collect();
+
+        if n_out_variants == 0 || n_out_samples == 0 {
+            return Ok(DosageBlock {
+                sample_ids,
+                positions,
+                n_variants: n_out_variants,
+                n_samples: n_out_samples,
+                dosages: Vec::new(),
+            });
+        }
+
+        let n_all = self.samples.len();
+        let mut dosages = Vec::with_capacity(
+            n_out_variants
+                .checked_mul(n_out_samples)
+                .ok_or("dosage matrix overflow")?,
+        );
+        let mut file = File::open(&self.pgen_path)?;
+        let mut raw = Vec::new();
+        let mut row = vec![0i8; n_all];
+        let mut anchor = vec![0i8; n_all];
+        let mut anchor_idx: Option<usize> = None;
+
+        match &self.layout {
+            PgenLayout::Fixed { data_offset } => {
+                let bytes_per_snp = n_all.div_ceil(4);
+                raw.resize(bytes_per_snp, 0);
+                let mut next_idx = usize::MAX;
+                for &idx in &indices {
+                    if idx != next_idx {
+                        file.seek(SeekFrom::Start(
+                            data_offset + (idx as u64) * (bytes_per_snp as u64),
+                        ))?;
+                    }
+                    file.read_exact(&mut raw)?;
+                    next_idx = idx + 1;
+                    decode_2bit_row(&raw, &mut row);
+                    if selected.len() == n_all && selected.iter().enumerate().all(|(i, &s)| i == s)
+                    {
+                        dosages.extend_from_slice(&row);
+                    } else {
+                        for &s in &selected {
+                            dosages.push(row[s]);
+                        }
+                    }
+                }
+            }
+            PgenLayout::Variable {
+                vrtypes,
+                offsets,
+                lens,
+            } => {
+                let is_identity =
+                    selected.len() == n_all && selected.iter().enumerate().all(|(i, &s)| i == s);
+                for &idx in &indices {
+                    let vrt = vrtypes[idx];
+                    let kind = vrt & 0x07;
+                    if matches!(kind, 0x2 | 0x3) {
+                        // Find the latest preceding non-LD variant (may be before region start).
+                        let target_anchor = (0..idx)
+                            .rev()
+                            .find(|&j| !matches!(vrtypes[j] & 0x07, 0x2 | 0x3))
+                            .ok_or("PLINK 2 .pgen LD record has no preceding non-LD anchor")?;
+                        if anchor_idx != Some(target_anchor) {
+                            let a_len = lens[target_anchor] as usize;
+                            raw.resize(a_len, 0);
+                            file.seek(SeekFrom::Start(offsets[target_anchor]))?;
+                            file.read_exact(&mut raw)?;
+                            decode_var_record(
+                                vrtypes[target_anchor],
+                                &raw,
+                                n_all,
+                                None,
+                                &mut anchor,
+                            )?;
+                            anchor_idx = Some(target_anchor);
+                        }
+                        let r_len = lens[idx] as usize;
+                        raw.resize(r_len, 0);
+                        file.seek(SeekFrom::Start(offsets[idx]))?;
+                        file.read_exact(&mut raw)?;
+                        decode_var_record(vrt, &raw, n_all, Some(&anchor), &mut row)?;
+                    } else {
+                        let r_len = lens[idx] as usize;
+                        raw.resize(r_len, 0);
+                        file.seek(SeekFrom::Start(offsets[idx]))?;
+                        file.read_exact(&mut raw)?;
+                        decode_var_record(vrt, &raw, n_all, None, &mut row)?;
+                        anchor.copy_from_slice(&row);
+                        anchor_idx = Some(idx);
+                    }
+                    if is_identity {
+                        dosages.extend_from_slice(&row);
+                    } else {
+                        for &s in &selected {
+                            dosages.push(row[s]);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(DosageBlock {
+            sample_ids,
+            positions,
+            n_variants: n_out_variants,
+            n_samples: n_out_samples,
+            dosages,
+        })
+    }
+}

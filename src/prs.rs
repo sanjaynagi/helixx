@@ -1,0 +1,279 @@
+//! Polygenic Risk Score (**PRS**) estimation:
+//!
+//! * **Clumping + Thresholding (`prs_ct_tune`)** across a grid of `(p_thresh, r2_thresh)`
+//!   thresholds, picking the highest validation `R²` (`corr(y_val, score)²`).
+//! * **Ridge / SBLUP shrinkage estimation (`prs_ridge_estimate`)**: exact primal
+//!   `(G^T G + λ I) β = G^T y` when `M <= N` and Woodbury dual `G^T (G G^T + λ I)^{-1} y`
+//!   when `M > N` (reusing SIMD-blocked [`symmetric_gram`]).
+use crate::{Result, dot_f64, gwas, ld, statgen, symmetric_gram};
+
+/// Fitted C+T PRS model.
+#[derive(Debug, Clone)]
+pub struct CtPrsResult {
+    pub best_p_thresh: f64,
+    pub best_r2_thresh: f64,
+    pub best_val_r2: f64,
+    pub n_snps: usize,
+    /// Sparse `(variant_idx, weight)` entries for the winning threshold combination.
+    pub weights: Vec<(usize, f64)>,
+}
+
+/// Fitted Ridge / SBLUP PRS weights (mean-centered per variant).
+#[derive(Debug, Clone)]
+pub struct RidgePrsResult {
+    pub lambda: f64,
+    pub intercept: f64,
+    pub weights: Vec<f64>,
+    pub means: Vec<f64>,
+    pub train_r2: f64,
+}
+
+impl RidgePrsResult {
+    /// Predict PRS values for new `(n_variants, n_samples)` dosages (missing mean-imputed).
+    pub fn predict(&self, dosages: &[i8], n_variants: usize, n_samples: usize) -> Result<Vec<f64>> {
+        if n_variants != self.weights.len() || dosages.len() != n_variants * n_samples {
+            return Err("invalid dosage matrix shape for Ridge PRS predict".into());
+        }
+        let mut out = vec![self.intercept; n_samples];
+        for v in 0..n_variants {
+            let w = self.weights[v];
+            if w == 0.0 {
+                continue;
+            }
+            let mu = self.means[v];
+            let row = &dosages[v * n_samples..(v + 1) * n_samples];
+            for (dst, &g) in out.iter_mut().zip(row) {
+                let x = if g < 0 { mu } else { g as f64 };
+                *dst += w * (x - mu);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Squared Pearson correlation `R² = corr(y, pred)²` (returns `0.0` for constant vectors).
+pub fn r2_score(y: &[f64], pred: &[f64]) -> f64 {
+    let n = y.len();
+    if n < 2 || pred.len() != n {
+        return f64::NAN;
+    }
+    let inv = 1.0 / n as f64;
+    let my = y.iter().sum::<f64>() * inv;
+    let mp = pred.iter().sum::<f64>() * inv;
+    let (mut sxx, mut syy, mut sxy) = (0.0f64, 0.0f64, 0.0f64);
+    for (&yi, &pi) in y.iter().zip(pred) {
+        let dy = yi - my;
+        let dp = pi - mp;
+        sxx += dp * dp;
+        syy += dy * dy;
+        sxy += dp * dy;
+    }
+    if sxx <= 0.0 || syy <= 0.0 {
+        0.0
+    } else {
+        (sxy * sxy) / (sxx * syy)
+    }
+}
+
+/// Tune a **C+T PRS** model against validation phenotype `y_val` and return the winning
+/// sparse SNP weights and validation `R²`.
+#[allow(clippy::too_many_arguments)]
+pub fn prs_ct_tune(
+    val_dosages: &[i8],
+    positions: &[u64],
+    n_val: usize,
+    y_val: &[f64],
+    betas: &[f64],
+    p_values: &[f64],
+    max_dist_bp: u64,
+    p_grid: &[f64],
+    r2_grid: &[f64],
+) -> Result<CtPrsResult> {
+    let nv = positions.len();
+    if y_val.len() != n_val || y_val.iter().any(|x| !x.is_finite()) {
+        return Err("y_val must be finite and match n_val".into());
+    }
+    if betas.len() != nv || p_values.len() != nv {
+        return Err("betas and p_values must match positions length".into());
+    }
+    if p_grid.is_empty() || r2_grid.is_empty() {
+        return Err("p_grid and r2_grid must be non-empty".into());
+    }
+    if val_dosages.len() != nv.checked_mul(n_val).ok_or("shape overflow")? {
+        return Err("invalid validation dosage matrix shape".into());
+    }
+    let min_r2 = r2_grid.iter().copied().fold(f64::INFINITY, f64::min);
+    let pairs = ld::bounded_ld(val_dosages, positions, n_val, max_dist_bp, min_r2)?;
+
+    let mut best = CtPrsResult {
+        best_p_thresh: p_grid[0],
+        best_r2_thresh: r2_grid[0],
+        best_val_r2: -1.0,
+        n_snps: 0,
+        weights: Vec::new(),
+    };
+    let mut scores = vec![0.0f64; n_val];
+    for &r2_t in r2_grid {
+        for &p_t in p_grid {
+            let clumps = statgen::ld_clump_from_dosage_pairs(p_values, &pairs, p_t, p_t, r2_t)?;
+            scores.fill(0.0);
+            let mut weights = Vec::with_capacity(clumps.len());
+            for c in clumps {
+                let idx = c.index;
+                let w = betas[idx];
+                if !w.is_finite() || w == 0.0 {
+                    continue;
+                }
+                weights.push((idx, w));
+                let row = &val_dosages[idx * n_val..(idx + 1) * n_val];
+                let mut called = 0u64;
+                let mut sum = 0i64;
+                for &g in row {
+                    if g >= 0 {
+                        called += 1;
+                        sum += i64::from(g);
+                    }
+                }
+                let mu = if called > 0 {
+                    sum as f64 / called as f64
+                } else {
+                    0.0
+                };
+                for (sc, &g) in scores.iter_mut().zip(row) {
+                    *sc += w * if g < 0 { mu } else { g as f64 };
+                }
+            }
+            let r2 = if weights.is_empty() {
+                0.0
+            } else {
+                r2_score(y_val, &scores)
+            };
+            if r2 > best.best_val_r2 {
+                best = CtPrsResult {
+                    best_p_thresh: p_t,
+                    best_r2_thresh: r2_t,
+                    best_val_r2: r2,
+                    n_snps: weights.len(),
+                    weights,
+                };
+            }
+        }
+    }
+    Ok(best)
+}
+
+/// Exact **Ridge / SBLUP** PRS weight estimation on `(n_variants, n_samples)` dosages.
+///
+/// Uses the primal system `(X X^T + λ I) β = X y_c` when `n_variants <= n_samples` and the
+/// Woodbury dual `β = X (X^T X + λ I)^{-1} y_c` when `n_variants > n_samples` (reusing
+/// SIMD-blocked [`symmetric_gram`]).
+///
+/// For SBLUP scaling with SNP heritability `h2 ∈ (0, 1)`, pass
+/// `lambda = (n_variants as f64) * (1.0 - h2) / h2`.
+pub fn prs_ridge_estimate(
+    dosages: &[i8],
+    n_variants: usize,
+    n_samples: usize,
+    y: &[f64],
+    lambda: f64,
+) -> Result<RidgePrsResult> {
+    let expected = n_variants
+        .checked_mul(n_samples)
+        .ok_or("dosage matrix shape overflow")?;
+    if dosages.len() != expected {
+        return Err("invalid dosage matrix shape".into());
+    }
+    if y.len() != n_samples || n_samples == 0 || y.iter().any(|x| !x.is_finite()) {
+        return Err("y must be finite and match n_samples".into());
+    }
+    if !lambda.is_finite() || lambda <= 0.0 {
+        return Err("lambda must be finite and positive".into());
+    }
+
+    let intercept = y.iter().sum::<f64>() / n_samples as f64;
+    let yc: Vec<f64> = y.iter().map(|&yi| yi - intercept).collect();
+
+    // Mean-center variants (imputing missing calls with variant mean).
+    let mut x = vec![0.0f64; n_variants * n_samples];
+    let mut means = vec![0.0f64; n_variants];
+    for v in 0..n_variants {
+        let row = &dosages[v * n_samples..(v + 1) * n_samples];
+        let mut called = 0u64;
+        let mut sum = 0i64;
+        for &g in row {
+            if g > 2 {
+                return Err("prs_ridge_estimate expects diploid dosages in 0, 1, 2, or <0".into());
+            }
+            if g >= 0 {
+                called += 1;
+                sum += i64::from(g);
+            }
+        }
+        let mu = if called > 0 {
+            sum as f64 / called as f64
+        } else {
+            0.0
+        };
+        means[v] = mu;
+        let dst = &mut x[v * n_samples..(v + 1) * n_samples];
+        for (d, &g) in dst.iter_mut().zip(row) {
+            *d = if g < 0 { 0.0 } else { g as f64 - mu };
+        }
+    }
+
+    if n_variants == 0 {
+        return Ok(RidgePrsResult {
+            lambda,
+            intercept,
+            weights: Vec::new(),
+            means: Vec::new(),
+            train_r2: 0.0,
+        });
+    }
+    let weights = if n_variants <= n_samples {
+        // Primal: (X X^T + lambda I) beta = X y_c
+        let mut a = symmetric_gram(&x, n_variants, n_samples, 1.0);
+        for i in 0..n_variants {
+            a[i * n_variants + i] += lambda;
+        }
+        let rhs: Vec<f64> = (0..n_variants)
+            .map(|v| dot_f64(&x[v * n_samples..(v + 1) * n_samples], &yc))
+            .collect();
+        gwas::solve_spd(&a, &rhs, n_variants).ok_or("ridge primal system failed Cholesky")?
+    } else {
+        // Woodbury dual: transpose to `(n_samples, n_variants)` so symmetric_gram builds X^T X.
+        let mut xt = vec![0.0f64; n_samples * n_variants];
+        for v in 0..n_variants {
+            let row = &x[v * n_samples..(v + 1) * n_samples];
+            for (s, &val) in row.iter().enumerate() {
+                xt[s * n_variants + v] = val;
+            }
+        }
+        let mut k = symmetric_gram(&xt, n_samples, n_variants, 1.0);
+        for i in 0..n_samples {
+            k[i * n_samples + i] += lambda;
+        }
+        let alpha =
+            gwas::solve_spd(&k, &yc, n_samples).ok_or("ridge dual system failed Cholesky")?;
+        (0..n_variants)
+            .map(|v| dot_f64(&x[v * n_samples..(v + 1) * n_samples], &alpha))
+            .collect()
+    };
+
+    let mut pred = vec![intercept; n_samples];
+    for v in 0..n_variants {
+        let w = weights[v];
+        let row = &x[v * n_samples..(v + 1) * n_samples];
+        for (p, &val) in pred.iter_mut().zip(row) {
+            *p += w * val;
+        }
+    }
+    let train_r2 = r2_score(y, &pred);
+    Ok(RidgePrsResult {
+        lambda,
+        intercept,
+        weights,
+        means,
+        train_r2,
+    })
+}

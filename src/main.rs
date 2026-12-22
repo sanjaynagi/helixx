@@ -10,6 +10,7 @@ use helixx::{
     io::{DosageBlock, Filter, Query, RegionQuery},
     ld,
     pca::{self, Scaler},
+    pgen::PgenDataset,
     plink::{PlinkDataset, PlinkOptions},
     roh::{self, RohOptions},
     statgen,
@@ -188,6 +189,7 @@ impl Args {
 enum InputFormat {
     Vcz,
     Plink,
+    Pgen,
     Vcf,
     Bcf,
     Trees,
@@ -204,6 +206,8 @@ fn detect_format(input: &str) -> InputFormat {
     let lower = input.to_ascii_lowercase();
     if lower.ends_with(".trees") {
         InputFormat::Trees
+    } else if lower.ends_with(".pgen") || lower.ends_with(".pvar") || lower.ends_with(".psam") {
+        InputFormat::Pgen
     } else if lower.ends_with(".bed") || lower.ends_with(".bim") || lower.ends_with(".fam") {
         InputFormat::Plink
     } else if lower.ends_with(".bcf") || lower.ends_with(".bcf.gz") {
@@ -212,6 +216,8 @@ fn detect_format(input: &str) -> InputFormat {
         InputFormat::Vcf
     } else if lower.ends_with(".vcz") || Path::new(input).is_dir() {
         InputFormat::Vcz
+    } else if Path::new(&format!("{input}.pgen")).exists() {
+        InputFormat::Pgen
     } else if Path::new(&format!("{input}.bed")).exists() {
         InputFormat::Plink
     } else {
@@ -264,6 +270,7 @@ fn load_dosages_any(input: &str, args: &Args) -> Result<DosageBlock> {
                 ..Default::default()
             },
         ),
+        InputFormat::Pgen => PgenDataset::open(input)?.load_dosages(&rq, callable),
         InputFormat::Vcf => VcfDataset::open(input)?.load_dosages(
             &rq,
             VcfOptions {
@@ -393,6 +400,9 @@ fn run_windows(input: &str, args: &Args) -> Result<()> {
         InputFormat::Trees => {
             return Err("use `helixx tskit` for .trees files".into());
         }
+        InputFormat::Pgen => {
+            return Err("streaming windows is not yet supported for .pgen files".into());
+        }
     }
 
     if args.format()? == "json" {
@@ -490,6 +500,7 @@ fn run_qc(input: &str, args: &Args) -> Result<()> {
             )?
         }
         InputFormat::Trees => return Err("qc is not supported on .trees files".into()),
+        InputFormat::Pgen => return Err("streaming qc is not yet supported for .pgen files".into()),
     };
 
     if args.format()? == "json" {

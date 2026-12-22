@@ -13,9 +13,12 @@ pub mod io;
 pub mod ld;
 pub mod pc_relate;
 pub mod pca;
+pub mod pgen;
 pub mod plink;
+pub mod prs;
 #[cfg(feature = "python")]
 mod python;
+pub mod rare;
 pub mod roh;
 pub mod selection;
 pub mod sfs;

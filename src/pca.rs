@@ -162,7 +162,7 @@ fn scale_matrix(
 /// (`tqli`) for a real symmetric matrix `a` of shape `(m, m)`.
 /// Returns `(eigenvalues_desc, eigenvectors_cols)` where column `k` is stored at
 /// `vecs[r * m + k]`.
-fn sym_eigen(mut z: Vec<f64>, m: usize) -> (Vec<f64>, Vec<f64>) {
+pub(crate) fn sym_eigen(mut z: Vec<f64>, m: usize) -> (Vec<f64>, Vec<f64>) {
     if m == 0 {
         return (Vec::new(), Vec::new());
     }

@@ -89,7 +89,7 @@ fn median_in_place(xs: &mut [f64]) -> f64 {
 }
 
 /// Lanczos approximation to `ln(Gamma(x))` for `x > 0` (`< 1e-14` relative error).
-fn ln_gamma(x: f64) -> f64 {
+pub(crate) fn ln_gamma(x: f64) -> f64 {
     const COEFFS: [f64; 9] = [
         0.999_999_999_999_809_9,
         676.520_368_121_885_1,
@@ -270,7 +270,7 @@ fn inv_chi2_1_from_p(p: f64) -> f64 {
 
 /// Orthonormalize `[1, covars]` using modified Gram-Schmidt QR.
 /// Returns `(q_cols, n_samples)` where each column in `q_cols` has unit L2 norm.
-fn orthonormalize_covars(
+pub(crate) fn orthonormalize_covars(
     covars: Option<&[f64]>,
     n_samples: usize,
     n_cov: usize,
@@ -323,7 +323,7 @@ fn orthonormalize_covars(
 }
 
 /// Solve symmetric positive-definite system `A x = b` via Cholesky (`m x m`).
-fn solve_spd(a: &[f64], b: &[f64], m: usize) -> Option<Vec<f64>> {
+pub(crate) fn solve_spd(a: &[f64], b: &[f64], m: usize) -> Option<Vec<f64>> {
     let mut l = vec![0.0f64; m * m];
     for i in 0..m {
         for j in 0..=i {

@@ -9,7 +9,9 @@ use crate::{
     io::{DosageBlock, Filter, QcSummary, Query, RegionQuery},
     ld, pc_relate,
     pca::{self, Scaler},
+    pgen::PgenDataset,
     plink::{PlinkDataset, PlinkOptions, PlinkOrder},
+    prs, rare,
     roh::{self, RohOptions},
     selection::{self, XpehhOptions},
     sfs, statgen,
@@ -2505,6 +2507,303 @@ fn py_qp_f3<'py>(
     Ok(out)
 }
 
+#[pyfunction]
+#[pyo3(name = "beta_maf_weights", signature = (af, a=1.0, b=25.0))]
+fn py_beta_maf_weights<'py>(
+    py: Python<'py>,
+    af: PyReadonlyArray1<'py, f64>,
+    a: f64,
+    b: f64,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let freqs = af.as_slice()?.to_vec();
+    let w = py.detach(move || rare::beta_maf_weights(&freqs, a, b));
+    Ok(w.into_pyarray(py))
+}
+
+#[pyfunction]
+#[pyo3(name = "acat_combine", signature = (p_values, weights=None))]
+fn py_acat_combine<'py>(
+    py: Python<'py>,
+    p_values: PyReadonlyArray1<'py, f64>,
+    weights: Option<PyReadonlyArray1<'py, f64>>,
+) -> PyResult<f64> {
+    let ps = p_values.as_slice()?.to_vec();
+    let ws = match weights {
+        Some(w) => Some(w.as_slice()?.to_vec()),
+        None => None,
+    };
+    py.detach(move || rare::acat_combine(&ps, ws.as_deref()))
+        .map_err(py_err)
+}
+
+fn set_test_to_dict<'py>(py: Python<'py>, r: rare::SetTestResult) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("n_variants", r.n_variants)?;
+    out.set_item("stat", r.stat)?;
+    out.set_item("beta", r.beta)?;
+    out.set_item("se", r.se)?;
+    out.set_item("p_value", r.p_value)?;
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(name = "burden_test", signature = (dosages, y, covars=None, weights=None, maf_max=0.05))]
+#[allow(clippy::too_many_arguments)]
+fn py_burden_test<'py>(
+    py: Python<'py>,
+    dosages: PyReadonlyArray2<'py, i8>,
+    y: PyReadonlyArray1<'py, f64>,
+    covars: Option<PyReadonlyArray2<'py, f64>>,
+    weights: Option<PyReadonlyArray1<'py, f64>>,
+    maf_max: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let shape = dosages.shape();
+    let (nv, ns) = (shape[0], shape[1]);
+    let g = dosages.as_slice()?.to_vec();
+    let yv = y.as_slice()?.to_vec();
+    let (cov, n_cov) = match covars {
+        Some(c) => {
+            let cs = c.shape();
+            if cs[0] != ns {
+                return Err(PyValueError::new_err("covars rows must match n_samples"));
+            }
+            (Some(c.as_slice()?.to_vec()), cs[1])
+        }
+        None => (None, 0),
+    };
+    let ws = match weights {
+        Some(w) => Some(w.as_slice()?.to_vec()),
+        None => None,
+    };
+    let res = py
+        .detach(move || {
+            rare::burden_test(
+                &g,
+                nv,
+                ns,
+                &yv,
+                cov.as_deref(),
+                n_cov,
+                ws.as_deref(),
+                maf_max,
+            )
+        })
+        .map_err(py_err)?;
+    set_test_to_dict(py, res)
+}
+
+#[pyfunction]
+#[pyo3(name = "skat_test", signature = (dosages, y, covars=None, weights=None, maf_max=0.05))]
+#[allow(clippy::too_many_arguments)]
+fn py_skat_test<'py>(
+    py: Python<'py>,
+    dosages: PyReadonlyArray2<'py, i8>,
+    y: PyReadonlyArray1<'py, f64>,
+    covars: Option<PyReadonlyArray2<'py, f64>>,
+    weights: Option<PyReadonlyArray1<'py, f64>>,
+    maf_max: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let shape = dosages.shape();
+    let (nv, ns) = (shape[0], shape[1]);
+    let g = dosages.as_slice()?.to_vec();
+    let yv = y.as_slice()?.to_vec();
+    let (cov, n_cov) = match covars {
+        Some(c) => {
+            let cs = c.shape();
+            if cs[0] != ns {
+                return Err(PyValueError::new_err("covars rows must match n_samples"));
+            }
+            (Some(c.as_slice()?.to_vec()), cs[1])
+        }
+        None => (None, 0),
+    };
+    let ws = match weights {
+        Some(w) => Some(w.as_slice()?.to_vec()),
+        None => None,
+    };
+    let res = py
+        .detach(move || {
+            rare::skat_test(
+                &g,
+                nv,
+                ns,
+                &yv,
+                cov.as_deref(),
+                n_cov,
+                ws.as_deref(),
+                maf_max,
+            )
+        })
+        .map_err(py_err)?;
+    set_test_to_dict(py, res)
+}
+
+#[pyfunction]
+#[pyo3(name = "scan_genes", signature = (dosages, positions, contig, gff_path, y, covars=None, feature_types=None, maf_max=0.05))]
+#[allow(clippy::too_many_arguments)]
+fn py_scan_genes<'py>(
+    py: Python<'py>,
+    dosages: PyReadonlyArray2<'py, i8>,
+    positions: PyReadonlyArray1<'py, u64>,
+    contig: &str,
+    gff_path: &str,
+    y: PyReadonlyArray1<'py, f64>,
+    covars: Option<PyReadonlyArray2<'py, f64>>,
+    feature_types: Option<Vec<String>>,
+    maf_max: f64,
+) -> PyResult<Bound<'py, PyList>> {
+    let shape = dosages.shape();
+    let (nv, ns) = (shape[0], shape[1]);
+    let pos = positions.as_slice()?.to_vec();
+    if pos.len() != nv {
+        return Err(PyValueError::new_err(
+            "positions length must match dosages rows",
+        ));
+    }
+    let g = dosages.as_slice()?.to_vec();
+    let yv = y.as_slice()?.to_vec();
+    let (cov, n_cov) = match covars {
+        Some(c) => {
+            let cs = c.shape();
+            if cs[0] != ns {
+                return Err(PyValueError::new_err("covars rows must match n_samples"));
+            }
+            (Some(c.as_slice()?.to_vec()), cs[1])
+        }
+        None => (None, 0),
+    };
+    let contig_owned = contig.to_owned();
+    let gff_owned = gff_path.to_owned();
+    let results = py
+        .detach(move || {
+            let ft_refs: Option<Vec<&str>> = feature_types
+                .as_ref()
+                .map(|v| v.iter().map(String::as_str).collect());
+            let feats = intervals::read_gff(&gff_owned, ft_refs.as_deref())?;
+            rare::scan_genes(
+                &g,
+                &pos,
+                ns,
+                &contig_owned,
+                &feats,
+                &yv,
+                cov.as_deref(),
+                n_cov,
+                maf_max,
+            )
+        })
+        .map_err(py_err)?;
+    let out = PyList::empty(py);
+    for r in results {
+        let d = PyDict::new(py);
+        d.set_item("gene_id", r.gene_id)?;
+        d.set_item("contig", r.contig)?;
+        d.set_item("start", r.start)?;
+        d.set_item("end", r.end)?;
+        d.set_item("burden", set_test_to_dict(py, r.burden)?)?;
+        d.set_item("skat", set_test_to_dict(py, r.skat)?)?;
+        d.set_item("acat_p", r.acat_p)?;
+        out.append(d)?;
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(name = "prs_ct_tune", signature = (val_dosages, positions, y_val, betas, p_values, max_dist_bp=250_000, p_grid=None, r2_grid=None))]
+#[allow(clippy::too_many_arguments)]
+fn py_prs_ct_tune<'py>(
+    py: Python<'py>,
+    val_dosages: PyReadonlyArray2<'py, i8>,
+    positions: PyReadonlyArray1<'py, u64>,
+    y_val: PyReadonlyArray1<'py, f64>,
+    betas: PyReadonlyArray1<'py, f64>,
+    p_values: PyReadonlyArray1<'py, f64>,
+    max_dist_bp: u64,
+    p_grid: Option<Vec<f64>>,
+    r2_grid: Option<Vec<f64>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let n_val = val_dosages.shape()[1];
+    let g = val_dosages.as_slice()?.to_vec();
+    let pos = positions.as_slice()?.to_vec();
+    let yv = y_val.as_slice()?.to_vec();
+    let bs = betas.as_slice()?.to_vec();
+    let ps = p_values.as_slice()?.to_vec();
+    let pg = p_grid.unwrap_or_else(|| vec![5e-8, 1e-6, 1e-4, 1e-3, 1e-2, 0.05, 0.1, 0.5, 1.0]);
+    let rg = r2_grid.unwrap_or_else(|| vec![0.1, 0.2, 0.5]);
+    let res = py
+        .detach(move || prs::prs_ct_tune(&g, &pos, n_val, &yv, &bs, &ps, max_dist_bp, &pg, &rg))
+        .map_err(py_err)?;
+    let out = PyDict::new(py);
+    out.set_item("best_p_thresh", res.best_p_thresh)?;
+    out.set_item("best_r2_thresh", res.best_r2_thresh)?;
+    out.set_item("best_val_r2", res.best_val_r2)?;
+    out.set_item("n_snps", res.n_snps)?;
+    out.set_item("weights", res.weights)?;
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(name = "prs_ridge_estimate", signature = (dosages, y, lambda_val))]
+fn py_prs_ridge_estimate<'py>(
+    py: Python<'py>,
+    dosages: PyReadonlyArray2<'py, i8>,
+    y: PyReadonlyArray1<'py, f64>,
+    lambda_val: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let shape = dosages.shape();
+    let (nv, ns) = (shape[0], shape[1]);
+    let g = dosages.as_slice()?.to_vec();
+    let yv = y.as_slice()?.to_vec();
+    let res = py
+        .detach(move || prs::prs_ridge_estimate(&g, nv, ns, &yv, lambda_val))
+        .map_err(py_err)?;
+    let out = PyDict::new(py);
+    out.set_item("lambda", res.lambda)?;
+    out.set_item("intercept", res.intercept)?;
+    out.set_item("weights", res.weights.into_pyarray(py))?;
+    out.set_item("means", res.means.into_pyarray(py))?;
+    out.set_item("train_r2", res.train_r2)?;
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(name = "read_pgen_dosages", signature = (path, contig, start, end, samples=None))]
+#[allow(clippy::type_complexity)]
+fn py_read_pgen_dosages<'py>(
+    py: Python<'py>,
+    path: &str,
+    contig: &str,
+    start: u64,
+    end: u64,
+    samples: Option<Vec<String>>,
+) -> PyResult<(
+    Vec<String>,
+    Bound<'py, PyArray1<u64>>,
+    Bound<'py, PyArray2<i8>>,
+)> {
+    let blk = py
+        .detach(|| {
+            let ds = PgenDataset::open(path)?;
+            let srefs: Option<Vec<&str>> = samples
+                .as_ref()
+                .map(|v| v.iter().map(String::as_str).collect());
+            let region = Region {
+                start,
+                end,
+                width: checked_width(start, end)?,
+            };
+            let q = RegionQuery {
+                contig,
+                region,
+                samples: srefs.as_deref(),
+                filter: Filter::All,
+            };
+            ds.load_dosages(&q, Callable::All)
+        })
+        .map_err(py_err)?;
+    dosages_to_pytuple(py, blk)
+}
+
 #[pymodule]
 fn helixx(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTreeSequence>()?;
@@ -2591,6 +2890,14 @@ fn helixx(m: &Bound<'_, PyModule>) -> PyResult<()> {
         py_read_relatedness,
         py_qp_dstat,
         py_qp_f3,
+        py_beta_maf_weights,
+        py_acat_combine,
+        py_burden_test,
+        py_skat_test,
+        py_scan_genes,
+        py_prs_ct_tune,
+        py_prs_ridge_estimate,
+        py_read_pgen_dosages,
     );
     Ok(())
 }
