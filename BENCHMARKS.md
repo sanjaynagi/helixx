@@ -330,6 +330,12 @@ Measured via [scripts/bench_sgkit.py](scripts/bench_sgkit.py) (note: in-memory `
 
 On synthetic `K=3` admixed diploid cohorts (`2,000` variants × `300` samples, `tol=1e-2`), `admixture_em` with SQUAREM-1 converged in **106 iterations (`606.1 ms`, `ll = -603,138.18`, `ll3 >= ll2` monotone safeguard)**, whereas plain EM (one `em_step`/iter) reached **200 iterations (`277.9 ms`, `ll = -603,183.20`)** without converging.
 
+## `ancIBD` 5-state continuous-time HMM (Apple M4)
+
+Measured via Python binding (`helixx.ancibd_hap`, exact Walsh–Hadamard eigen-decomposition of `exp(Q · r)` verified to `< 1e-13` vs 60-term dense Taylor `expm`, stack-only `[f64; 5]` Forward–Backward with reusable per-thread `alpha` buffers and `rayon` over pairs): `2,000` SNPs × `30` diploid samples (`435` pairs = `870,000` marker-pairs) with a planted `15 cM` IBD segment (`15.0–30.0 cM`), mid-segment phase switch, 15% missingness, and 1% genotyping error:
+
+- **`5.55 ms`** median over 5 runs (**`156.7M` marker-pairs/s**), recovering **`15.1–29.9 cM`** with **0 false positives**.
+
 ## Environment and limits
 
 Apple M4, macOS 26.5.2, Rust 1.100.1 (aarch64, Cargo release defaults), Python 3.12, scikit-allel 1.3.13, bio2zarr 0.2.1. Cross-compilation for `x86_64-apple-darwin` passed (`cargo check --locked --release --target x86_64-apple-darwin --all-targets`). Runtime `x86_64` verification and external benchmarks were executed on Ubuntu 22.04, 72-core Intel Xeon Gold 6254 (AVX-512F). See [reproduction commands](README.md), [Cargo.lock](Cargo.lock) and [Python versions](scripts/requirements.txt). Both comparisons use warm local storage. Worker settings do not guarantee equal CPU utilisation. Cold caches, broad hardware coverage, very wide cohorts, and a public redistributable real-data store remain Phase 4 release checks.

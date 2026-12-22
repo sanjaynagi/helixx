@@ -60,7 +60,11 @@ fn h5_ld_zero_samples_and_zero_targets_no_panic() {
             .iter()
             .all(|x| x.is_nan())
     );
-    assert!(rogers_huff_r_between(&[0; 6], &[], 2, 0, 3).unwrap().is_empty());
+    assert!(
+        rogers_huff_r_between(&[0; 6], &[], 2, 0, 3)
+            .unwrap()
+            .is_empty()
+    );
     assert!(bounded_ld(&[], &[10, 20], 0, 100, 0.0).unwrap().is_empty());
     assert_eq!(
         locate_unlinked(&[], 2, 0, 2, 1, 0.2).unwrap(),

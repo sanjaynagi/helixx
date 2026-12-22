@@ -1,6 +1,6 @@
 //! Coarse-grained Python bindings via PyO3 + zero-copy NumPy arrays.
 use crate::{
-    Callable, Counts, Region, Window, admixture,
+    Callable, Counts, Region, Window, admixture, ancibd,
     bcf::{BcfDataset, BcfOptions},
     distance::{self, GrmMethod, Metric},
     genotype, gwas,
@@ -2229,6 +2229,178 @@ fn py_admixture_em<'py>(
     Ok(d)
 }
 
+#[pyfunction]
+#[pyo3(name = "ancibd_hap", signature = (hap_probs, positions, map_cm, af=None, ibd_in=1.0, ibd_out=10.0, ibd_switch=10.0, error_rate=0.001, min_af=0.01, post_thresh=0.95, max_gap_cm=0.75, min_cm=8.0, min_snps=220))]
+#[allow(clippy::too_many_arguments)]
+fn py_ancibd_hap<'py>(
+    py: Python<'py>,
+    hap_probs: PyReadonlyArray2<'py, f64>,
+    positions: PyReadonlyArray1<'py, u64>,
+    map_cm: PyReadonlyArray1<'py, f64>,
+    af: Option<PyReadonlyArray1<'py, f64>>,
+    ibd_in: f64,
+    ibd_out: f64,
+    ibd_switch: f64,
+    error_rate: f64,
+    min_af: f64,
+    post_thresh: f64,
+    max_gap_cm: f64,
+    min_cm: f64,
+    min_snps: usize,
+) -> PyResult<Bound<'py, PyList>> {
+    let s = hap_probs.shape();
+    if !s[1].is_multiple_of(2) {
+        return Err(PyValueError::new_err(
+            "hap_probs must have 2 * n_samples columns",
+        ));
+    }
+    let n_samples = s[1] / 2;
+    let hp = hap_probs.as_slice()?.to_vec();
+    let pos = positions.as_slice()?.to_vec();
+    let cm = map_cm.as_slice()?.to_vec();
+    let af_vec = af.map(|a| a.as_slice().map(<[f64]>::to_vec)).transpose()?;
+    let opts = ancibd::AncIbdOptions {
+        ibd_in,
+        ibd_out,
+        ibd_switch,
+        error_rate,
+        min_af,
+        post_thresh,
+        max_gap_cm,
+        min_cm,
+        min_snps,
+    };
+    let segs = py
+        .detach(move || ancibd::ancibd_hap(&hp, &pos, &cm, af_vec.as_deref(), n_samples, opts))
+        .map_err(py_err)?;
+    let out = PyList::empty(py);
+    for seg in segs {
+        let d = PyDict::new(py);
+        d.set_item("sample_a", seg.sample_a)?;
+        d.set_item("sample_b", seg.sample_b)?;
+        d.set_item("start_idx", seg.start_idx)?;
+        d.set_item("end_idx", seg.end_idx)?;
+        d.set_item("start_pos", seg.start_pos)?;
+        d.set_item("end_pos", seg.end_pos)?;
+        d.set_item("start_cm", seg.start_cm)?;
+        d.set_item("end_cm", seg.end_cm)?;
+        d.set_item("length_cm", seg.length_cm)?;
+        d.set_item("n_snps", seg.n_snps)?;
+        d.set_item("max_post", seg.max_post)?;
+        d.set_item("mean_post", seg.mean_post)?;
+        out.append(d)?;
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(name = "ancibd_gp", signature = (gp, positions, map_cm, af=None, ibd_in=1.0, ibd_out=10.0, ibd_switch=10.0, error_rate=0.001, min_af=0.01, post_thresh=0.95, max_gap_cm=0.75, min_cm=8.0, min_snps=220))]
+#[allow(clippy::too_many_arguments)]
+fn py_ancibd_gp<'py>(
+    py: Python<'py>,
+    gp: PyReadonlyArray3<'py, f64>,
+    positions: PyReadonlyArray1<'py, u64>,
+    map_cm: PyReadonlyArray1<'py, f64>,
+    af: Option<PyReadonlyArray1<'py, f64>>,
+    ibd_in: f64,
+    ibd_out: f64,
+    ibd_switch: f64,
+    error_rate: f64,
+    min_af: f64,
+    post_thresh: f64,
+    max_gap_cm: f64,
+    min_cm: f64,
+    min_snps: usize,
+) -> PyResult<Bound<'py, PyList>> {
+    let s = gp.shape();
+    if s[2] != 3 {
+        return Err(PyValueError::new_err(
+            "gp must have shape (n_variants, n_samples, 3)",
+        ));
+    }
+    let n_samples = s[1];
+    let gp_vec = gp.as_slice()?.to_vec();
+    let pos = positions.as_slice()?.to_vec();
+    let cm = map_cm.as_slice()?.to_vec();
+    let af_vec = af.map(|a| a.as_slice().map(<[f64]>::to_vec)).transpose()?;
+    let opts = ancibd::AncIbdOptions {
+        ibd_in,
+        ibd_out,
+        ibd_switch,
+        error_rate,
+        min_af,
+        post_thresh,
+        max_gap_cm,
+        min_cm,
+        min_snps,
+    };
+    let segs = py
+        .detach(move || ancibd::ancibd_gp(&gp_vec, &pos, &cm, af_vec.as_deref(), n_samples, opts))
+        .map_err(py_err)?;
+    let out = PyList::empty(py);
+    for seg in segs {
+        let d = PyDict::new(py);
+        d.set_item("sample_a", seg.sample_a)?;
+        d.set_item("sample_b", seg.sample_b)?;
+        d.set_item("start_idx", seg.start_idx)?;
+        d.set_item("end_idx", seg.end_idx)?;
+        d.set_item("start_pos", seg.start_pos)?;
+        d.set_item("end_pos", seg.end_pos)?;
+        d.set_item("start_cm", seg.start_cm)?;
+        d.set_item("end_cm", seg.end_cm)?;
+        d.set_item("length_cm", seg.length_cm)?;
+        d.set_item("n_snps", seg.n_snps)?;
+        d.set_item("max_post", seg.max_post)?;
+        d.set_item("mean_post", seg.mean_post)?;
+        out.append(d)?;
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(name = "ancibd_posteriors_hap", signature = (hap_probs, positions, map_cm, i, j, af=None, ibd_in=1.0, ibd_out=10.0, ibd_switch=10.0, error_rate=0.001, min_af=0.01))]
+#[allow(clippy::too_many_arguments)]
+fn py_ancibd_posteriors_hap<'py>(
+    py: Python<'py>,
+    hap_probs: PyReadonlyArray2<'py, f64>,
+    positions: PyReadonlyArray1<'py, u64>,
+    map_cm: PyReadonlyArray1<'py, f64>,
+    i: usize,
+    j: usize,
+    af: Option<PyReadonlyArray1<'py, f64>>,
+    ibd_in: f64,
+    ibd_out: f64,
+    ibd_switch: f64,
+    error_rate: f64,
+    min_af: f64,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let s = hap_probs.shape();
+    if !s[1].is_multiple_of(2) {
+        return Err(PyValueError::new_err(
+            "hap_probs must have 2 * n_samples columns",
+        ));
+    }
+    let n_samples = s[1] / 2;
+    let hp = hap_probs.as_slice()?.to_vec();
+    let pos = positions.as_slice()?.to_vec();
+    let cm = map_cm.as_slice()?.to_vec();
+    let af_vec = af.map(|a| a.as_slice().map(<[f64]>::to_vec)).transpose()?;
+    let opts = ancibd::AncIbdOptions {
+        ibd_in,
+        ibd_out,
+        ibd_switch,
+        error_rate,
+        min_af,
+        ..ancibd::AncIbdOptions::default()
+    };
+    let post = py
+        .detach(move || {
+            ancibd::ancibd_posteriors_hap(&hp, &pos, &cm, af_vec.as_deref(), n_samples, i, j, opts)
+        })
+        .map_err(py_err)?;
+    Ok(post.into_pyarray(py))
+}
+
 #[pymodule]
 fn helixx(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTreeSequence>()?;
@@ -2308,6 +2480,9 @@ fn helixx(m: &Bound<'_, PyModule>) -> PyResult<()> {
         py_prs_score,
         py_ld_clump,
         py_admixture_em,
+        py_ancibd_hap,
+        py_ancibd_gp,
+        py_ancibd_posteriors_hap,
     );
     Ok(())
 }
