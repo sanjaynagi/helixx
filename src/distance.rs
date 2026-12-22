@@ -375,10 +375,42 @@ pub fn grm(
     Ok(symmetric_gram(&w, n_samples, m, inv_denom))
 }
 
+/// Runtime-dispatched hardware `POPCNT` fast path for complete KING pairs on `x86_64`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "popcnt")]
+unsafe fn king_counts_complete_popcnt(a: &[[u64; 3]], b: &[[u64; 3]]) -> (u64, u64) {
+    let mut n_het_both = 0u64;
+    let mut n_opp_hom = 0u64;
+    for (&[h0i, h1i, h2i], &[h0j, h1j, h2j]) in a.iter().zip(b) {
+        n_het_both += (h1i & h1j).count_ones() as u64;
+        n_opp_hom += ((h0i & h2j) | (h2i & h0j)).count_ones() as u64;
+    }
+    (n_het_both, n_opp_hom)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "popcnt")]
+unsafe fn king_counts_missing_popcnt(a: &[[u64; 3]], b: &[[u64; 3]]) -> (u64, u64, u64, u64) {
+    let mut n_het_i = 0u64;
+    let mut n_het_j = 0u64;
+    let mut n_het_both = 0u64;
+    let mut n_opp_hom = 0u64;
+    for (&[h0i, h1i, h2i], &[h0j, h1j, h2j]) in a.iter().zip(b) {
+        let both = (h0i | h1i | h2i) & (h0j | h1j | h2j);
+        n_het_i += (h1i & both).count_ones() as u64;
+        n_het_j += (h1j & both).count_ones() as u64;
+        n_het_both += (h1i & h1j).count_ones() as u64;
+        n_opp_hom += ((h0i & h2j) | (h2i & h0j)).count_ones() as u64;
+    }
+    (n_het_i, n_het_j, n_het_both, n_opp_hom)
+}
+
 /// Bit-parallel KING-robust kinship coefficient (Manichaikul et al. 2010, Eq. 9):
 /// `phi_ij = (N_AaAa - 2 * N_AAaa) / (N_Aa,i + N_Aa,j)` across jointly called diploid
 /// biallelic dosages (`0, 1, 2`, negative = missing).
 ///
+/// Phase 8: detects complete cohorts (precomputing per-sample `N_Aa` once to halve inner-loop
+/// `popcnt` work) and uses runtime-dispatched hardware `POPCNT` on `x86_64`.
 /// Returns condensed upper-triangle values (`i < j`).
 pub fn king_kinship(dosages: &[i8], n_variants: usize, n_samples: usize) -> Result<Vec<f64>> {
     let cohort = DiploidBitboards::pack(dosages, n_variants, n_samples, "KING kinship")?;
@@ -386,18 +418,82 @@ pub fn king_kinship(dosages: &[i8], n_variants: usize, n_samples: usize) -> Resu
     if pairs == 0 {
         return Ok(Vec::new());
     }
+    let has_missing = dosages.iter().any(|&g| g < 0);
+    #[cfg(target_arch = "x86_64")]
+    let use_popcnt = is_x86_feature_detected!("popcnt");
+
+    // Precompute per-sample het counts once when no genotypes are missing.
+    let het_counts: Vec<u64> = if !has_missing {
+        (0..n_samples)
+            .map(|s| {
+                cohort
+                    .sample(s)
+                    .iter()
+                    .map(|&[_, h1, _]| h1.count_ones() as u64)
+                    .sum()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let compute_pair = |i: usize, j: usize| -> f64 {
-        let mut n_het_i = 0u64;
-        let mut n_het_j = 0u64;
-        let mut n_het_both = 0u64;
-        let mut n_opp_hom = 0u64;
-        for (&[h0i, h1i, h2i], &[h0j, h1j, h2j]) in cohort.sample(i).iter().zip(cohort.sample(j)) {
-            let both = (h0i | h1i | h2i) & (h0j | h1j | h2j);
-            n_het_i += (h1i & both).count_ones() as u64;
-            n_het_j += (h1j & both).count_ones() as u64;
-            n_het_both += (h1i & h1j).count_ones() as u64;
-            n_opp_hom += ((h0i & h2j) | (h2i & h0j)).count_ones() as u64;
-        }
+        let sa = cohort.sample(i);
+        let sb = cohort.sample(j);
+        let (n_het_i, n_het_j, n_het_both, n_opp_hom) = if !has_missing {
+            #[cfg(target_arch = "x86_64")]
+            let (hb, oh) = if use_popcnt {
+                // SAFETY: guarded by runtime `popcnt` detection above.
+                unsafe { king_counts_complete_popcnt(sa, sb) }
+            } else {
+                let (mut hb, mut oh) = (0u64, 0u64);
+                for (&[h0i, h1i, h2i], &[h0j, h1j, h2j]) in sa.iter().zip(sb) {
+                    hb += (h1i & h1j).count_ones() as u64;
+                    oh += ((h0i & h2j) | (h2i & h0j)).count_ones() as u64;
+                }
+                (hb, oh)
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let (hb, oh) = {
+                let (mut hb, mut oh) = (0u64, 0u64);
+                for (&[h0i, h1i, h2i], &[h0j, h1j, h2j]) in sa.iter().zip(sb) {
+                    hb += (h1i & h1j).count_ones() as u64;
+                    oh += ((h0i & h2j) | (h2i & h0j)).count_ones() as u64;
+                }
+                (hb, oh)
+            };
+            (het_counts[i], het_counts[j], hb, oh)
+        } else {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if use_popcnt {
+                    // SAFETY: guarded by runtime `popcnt` detection above.
+                    unsafe { king_counts_missing_popcnt(sa, sb) }
+                } else {
+                    let (mut hi, mut hj, mut hb, mut oh) = (0u64, 0u64, 0u64, 0u64);
+                    for (&[h0i, h1i, h2i], &[h0j, h1j, h2j]) in sa.iter().zip(sb) {
+                        let both = (h0i | h1i | h2i) & (h0j | h1j | h2j);
+                        hi += (h1i & both).count_ones() as u64;
+                        hj += (h1j & both).count_ones() as u64;
+                        hb += (h1i & h1j).count_ones() as u64;
+                        oh += ((h0i & h2j) | (h2i & h0j)).count_ones() as u64;
+                    }
+                    (hi, hj, hb, oh)
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let (mut hi, mut hj, mut hb, mut oh) = (0u64, 0u64, 0u64, 0u64);
+                for (&[h0i, h1i, h2i], &[h0j, h1j, h2j]) in sa.iter().zip(sb) {
+                    let both = (h0i | h1i | h2i) & (h0j | h1j | h2j);
+                    hi += (h1i & both).count_ones() as u64;
+                    hj += (h1j & both).count_ones() as u64;
+                    hb += (h1i & h1j).count_ones() as u64;
+                    oh += ((h0i & h2j) | (h2i & h0j)).count_ones() as u64;
+                }
+                (hi, hj, hb, oh)
+            }
+        };
         let den = n_het_i + n_het_j;
         if den == 0 {
             f64::NAN

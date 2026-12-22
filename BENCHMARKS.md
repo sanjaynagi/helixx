@@ -257,6 +257,46 @@ Full test suites (`default` and `--no-default-features`) passed on Linux `x86_64
 
 Key Phase 8 finding discovered on `x86_64`: `symmetric_gram` lacks `K`-dimension cache blocking (`20,000 × 8 = 160 KB` per row overflows Xeon L1/L2 cache!) and uses default SSE2 instead of AVX2/AVX-512. Adding `BK = 256` cache blocking + SIMD microkernels targets an immediate order-of-magnitude speedup on wide cohorts.
 
+## Phase 8 optimisations (SIMD, cache blocking, complete bitboards, GIL release)
+
+Implemented in `src/lib.rs`, `src/ld.rs`, `src/distance.rs`, `src/ibis.rs`, `src/pc_relate.rs`, and `src/python.rs`:
+
+1. **Outer `BK = 256` L3-packed `symmetric_gram` + runtime-dispatched x86-64 SIMD** (`src/lib.rs`): packs a single contiguous `(n_rows, bk)` panel (`2 MB` for `1,000` samples) per `k0` tile (parallelized across rows under `parallel` when `n_rows >= 256`), eliminating DRAM/TLB thrashing on wide cohorts. Adds zero-call-overhead block loops for **AVX-512F** (single-pass `4×4`, 16 `zmm` accumulators + 8 loads = 24/32 regs, 2.0 FMAs/load) and **AVX2+FMA** (two-pass `4×2`, 8 `ymm` accumulators + 6 loads = 14/16 regs), falling back cleanly to portable dual-lane `f64x2` on ARM64 / baseline targets.
+2. **Complete diploid `DosageBitboards` in `ld.rs`**: routes both complete and missing diploid matrices (`n_variants >= 16`) through 64-sample bitboards, eliminating the `f64` normalized matrix allocation.
+3. **Complete-cohort `king_kinship` + runtime `POPCNT`** (`src/distance.rs`): precomputes per-sample `N_Aa` once when no calls are missing (halving inner-loop `popcnt` work) and dispatches `#[target_feature(enable = "popcnt")]` on `x86_64`.
+4. **Deferred `both` mask + runtime `POPCNT` in `ibis::find_ibd`** (`src/ibis.rs`): skips computing the joint-called mask in IBD1 blocks that fail `errs <= max_block_errors && !active`, and dispatches `scan_pair_mode_popcnt` on `x86_64`.
+5. **GIL release (`py.detach`)** on all PLINK and VCF Python entry points (`src/python.rs`).
+
+### Linux `x86_64` portable binary results (Xeon Gold 6254, default release flags, zero `RUSTFLAGS`)
+
+Same `20,000` SNPs × `1,000` samples `cohort.bed` (1 planted twin pair, median of 5 runs):
+
+| Workload | Threads | Phase 7 ms | Phase 8 ms | Internal gain | External reference ms | Tool | Ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | ---: |
+| `grm` VanRaden (in-mem) | 4 | 1,062.06 | **350.53** (348.65–359.09) | **3.03×** | 1,085.85 | `PLINK v2.00a3` | **3.10× faster** |
+| `grm` VanRaden (in-mem) | 1 | 4,384.12 | **1,030.61** (1,021.41–1,056.34) | **4.25×** | 235.71 | `PLINK v2.00a3` | 0.23× |
+| `king_kinship` (in-mem) | 4 | 192.06 | **93.34** (91.91–95.58) | **2.06×** | 261.15 | `PLINK v2.00a3` | **2.80× faster** |
+| `king_kinship` (in-mem) | 1 | 779.60 | **310.12** (307.58–313.54) | **2.51×** | 547.33 | `PLINK v2.00a3` | **1.76× faster** |
+| `ibis::find_ibd` (IBD1+2) | 4 | 500.57 | **245.52** (245.40–254.39) | **2.04×** | 494.14 | `williamslab/ibis` C++ v1.21.0 `-ibd2` | **2.01× faster** |
+| `ibis::find_ibd` (IBD1+2) | 1 | 1,999.69 | **971.08** (956.50–999.74) | **2.06×** | 1,414.59 | `williamslab/ibis` C++ v1.21.0 `-ibd2` | **1.46× faster** |
+
+### Apple M4 matrix highlights after Phase 8 (`scripts/bench_matrix.py`, 45/45 PASS)
+
+| Workload | Before | After | Ref ms | Speedup vs ref | Max err |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `rogers_huff_r` (200×200, complete) | 0.251 ms | **0.161 ms** | 3.676 (`scikit-allel`) | **22.83×** | `3.8e-7` |
+| `rogers_huff_r` (5% missing) | 0.164 ms | **0.152 ms** | 4.740 (`scikit-allel`) | **31.16×** | `3.7e-7` |
+| `weir_cockerham_fst` (3p) | 0.410 ms | **0.372 ms** | 10.951 (`scikit-allel`) | **29.42×** | `3.5e-18` |
+| `xpehh` (1k × 200) | 1.356 ms | **1.351 ms** | 175.964 (`scikit-allel`) | **130.24×** | `0.0` |
+| `moving_tajima_d` (100/10) | 0.016 ms | **0.016 ms** | 4.655 (`scikit-allel`) | **294.76×** | `3.9e-13` |
+| `pc_relate` (2k × 200) | 4.132 ms | **5.024 ms** | 20.082 (`sgkit 0.10.0`) | **4.00×** | `4.2e-14` |
+| `grm vanraden` (2k × 200) | — | **1.239 ms** | 0.550 (NumPy AMX BLAS) | 0.44× | `1.1e-14` |
+| `king_kinship` (2k × 100) | — | **0.209 ms** | — | — | — |
+| `find_ibd` IBIS (2k × 100) | — | **0.200 ms** | — | — | — |
+| `tskit` `diversity (branch)` | 33.381 ms | **33.191 ms** | 264.998 (`tskit 1.0 C`) | **7.98×** | `1.1e-10` |
+
+Remaining Phase 8/9 note: `grm` materializes an `n_samples × m` `f64` matrix (`160 MB` for `20k × 1k`) before `symmetric_gram`, which accounts for the remaining single-thread gap versus `PLINK v2.00a3` (`1,030.61 ms` vs `235.71 ms`) and Apple AMX `dgemm` (`1.239 ms` vs `0.550 ms` on `2k × 200`). Fusing dosage decoding directly into `BK`-wide packed panels (avoiding the full `W` matrix allocation) or offering an optional `f32`/GPU backend are the highest-leverage next steps.
+
 ## Environment and limits
 
 Apple M4, macOS 26.5.2, Rust 1.100.1 (aarch64, Cargo release defaults), Python 3.12, scikit-allel 1.3.13, bio2zarr 0.2.1. Cross-compilation for `x86_64-apple-darwin` passed (`cargo check --locked --release --target x86_64-apple-darwin --all-targets`), but x86-64 runtime execution has not been verified on this host (no Rosetta/x86-64 hardware or Docker). See [reproduction commands](README.md), [Cargo.lock](Cargo.lock) and [Python versions](scripts/requirements.txt). Both comparisons use warm local storage. Worker settings do not guarantee equal CPU utilisation. Cold caches, broad hardware coverage, very wide cohorts, and a public redistributable real-data store remain Phase 4 release checks.

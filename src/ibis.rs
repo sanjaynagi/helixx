@@ -142,6 +142,21 @@ fn emit_if_valid(
     });
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "popcnt")]
+unsafe fn scan_pair_mode_popcnt(
+    cohort: &DiploidBitboards,
+    i: usize,
+    j: usize,
+    positions: &[u64],
+    map_cm: Option<&[f64]>,
+    params: SegParams,
+    out: &mut Vec<IbdSegment>,
+) {
+    scan_pair_mode(cohort, i, j, positions, map_cm, params, out);
+}
+
+#[inline(always)]
 fn scan_pair_mode(
     cohort: &DiploidBitboards,
     i: usize,
@@ -178,13 +193,22 @@ fn scan_pair_mode(
         };
         let [h0i, h1i, h2i] = si[b];
         let [h0j, h1j, h2j] = sj[b];
-        let both = (h0i | h1i | h2i) & (h0j | h1j | h2j) & valid_mask;
-        let err_mask = if ibd2 {
-            ((h0i ^ h0j) | (h2i ^ h2j)) & both
+        // For IBD1, `err_mask` depends only on opposite homozygotes — defer `both` until needed!
+        let (err_mask, errs, pre_both) = if ibd2 {
+            let both = (h0i | h1i | h2i) & (h0j | h1j | h2j) & valid_mask;
+            let em = ((h0i ^ h0j) | (h2i ^ h2j)) & both;
+            (em, em.count_ones(), Some(both))
         } else {
-            ((h0i & h2j) | (h2i & h0j)) & valid_mask
+            let em = ((h0i & h2j) | (h2i & h0j)) & valid_mask;
+            (em, em.count_ones(), None)
         };
-        let errs = err_mask.count_ones();
+        if errs > params.max_block_errors && !active {
+            continue;
+        }
+        let both = match pre_both {
+            Some(v) => v,
+            None => (h0i | h1i | h2i) & (h0j | h1j | h2j) & valid_mask,
+        };
         let block_start = b * 64;
         let block_end = (block_start + 64).min(nv) - 1;
 
@@ -370,9 +394,31 @@ pub fn find_ibd(
         max_block_errors: options.max_block_errors,
     });
 
+    #[cfg(target_arch = "x86_64")]
+    let use_popcnt = is_x86_feature_detected!("popcnt");
+
     let scan_i = |i: usize| -> Vec<IbdSegment> {
         let mut local = Vec::new();
         for j in (i + 1)..n_samples {
+            #[cfg(target_arch = "x86_64")]
+            if use_popcnt {
+                // SAFETY: guarded by runtime `popcnt` detection above.
+                unsafe {
+                    scan_pair_mode_popcnt(&cohort, i, j, positions, options.map_cm, p1, &mut local);
+                    if let Some(params2) = p2 {
+                        scan_pair_mode_popcnt(
+                            &cohort,
+                            i,
+                            j,
+                            positions,
+                            options.map_cm,
+                            params2,
+                            &mut local,
+                        );
+                    }
+                }
+                continue;
+            }
             scan_pair_mode(&cohort, i, j, positions, options.map_cm, p1, &mut local);
             if let Some(params2) = p2 {
                 scan_pair_mode(

@@ -82,8 +82,16 @@ fn solve_spd_into(a: &[f64], b: &[f64], m: usize, out: &mut [f64]) -> bool {
 }
 
 /// General upper-triangle symmetric cross matrix `A B^T + B A^T` (condensed `i < j`)
-/// using the evolved `4×4` dual-lane `gram_tile_4x4` microkernel + optional `rayon`.
+/// using `BK = 256` L1/L2 cache blocking, `4×4` dual-lane microkernel (AVX2+FMA on x86-64),
+/// and optional `rayon`.
 fn sym_cross_upper(a: &[f64], b: &[f64], n_samples: usize, mv: usize, out: &mut [f64]) {
+    const BK: usize = 256;
+    const BJ: usize = 64;
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+
     let mut row_off = Vec::with_capacity(n_samples);
     let mut acc = 0usize;
     for i in 0..n_samples.saturating_sub(1) {
@@ -92,51 +100,65 @@ fn sym_cross_upper(a: &[f64], b: &[f64], n_samples: usize, mv: usize, out: &mut 
     }
     let compute_block = |i0: usize, block_len: usize, dst_all: &mut [f64]| {
         if block_len == 4 {
-            let a0 = &a[i0 * mv..(i0 + 1) * mv];
-            let a1 = &a[(i0 + 1) * mv..(i0 + 2) * mv];
-            let a2 = &a[(i0 + 2) * mv..(i0 + 3) * mv];
-            let a3 = &a[(i0 + 3) * mv..(i0 + 4) * mv];
-            let b0 = &b[i0 * mv..(i0 + 1) * mv];
-            let b1 = &b[(i0 + 1) * mv..(i0 + 2) * mv];
-            let b2 = &b[(i0 + 2) * mv..(i0 + 3) * mv];
-            let b3 = &b[(i0 + 3) * mv..(i0 + 4) * mv];
-            let mut j = i0;
-            while j + 3 < n_samples {
-                let ca0 = &a[j * mv..(j + 1) * mv];
-                let ca1 = &a[(j + 1) * mv..(j + 2) * mv];
-                let ca2 = &a[(j + 2) * mv..(j + 3) * mv];
-                let ca3 = &a[(j + 3) * mv..(j + 4) * mv];
-                let cb0 = &b[j * mv..(j + 1) * mv];
-                let cb1 = &b[(j + 1) * mv..(j + 2) * mv];
-                let cb2 = &b[(j + 2) * mv..(j + 3) * mv];
-                let cb3 = &b[(j + 3) * mv..(j + 4) * mv];
-                let ab = crate::gram_tile_4x4(a0, a1, a2, a3, cb0, cb1, cb2, cb3);
-                let ba = crate::gram_tile_4x4(b0, b1, b2, b3, ca0, ca1, ca2, ca3);
-                for r in 0..4 {
-                    let i = i0 + r;
-                    for c in 0..4 {
-                        let jj = j + c;
-                        if jj > i {
-                            let idx = (row_off[i] - row_off[i0]) + (jj - i - 1);
-                            dst_all[idx] = ab[r][c] + ba[r][c];
+            let mut j_blk = i0;
+            while j_blk < n_samples {
+                let j_end = (j_blk + BJ).min(n_samples);
+                let mut k0 = 0usize;
+                while k0 < mv {
+                    let k1 = (k0 + BK).min(mv);
+                    let a0 = &a[i0 * mv + k0..i0 * mv + k1];
+                    let a1 = &a[(i0 + 1) * mv + k0..(i0 + 1) * mv + k1];
+                    let a2 = &a[(i0 + 2) * mv + k0..(i0 + 2) * mv + k1];
+                    let a3 = &a[(i0 + 3) * mv + k0..(i0 + 3) * mv + k1];
+                    let b0 = &b[i0 * mv + k0..i0 * mv + k1];
+                    let b1 = &b[(i0 + 1) * mv + k0..(i0 + 1) * mv + k1];
+                    let b2 = &b[(i0 + 2) * mv + k0..(i0 + 2) * mv + k1];
+                    let b3 = &b[(i0 + 3) * mv + k0..(i0 + 3) * mv + k1];
+                    let mut j = j_blk;
+                    while j + 3 < j_end {
+                        let ca0 = &a[j * mv + k0..j * mv + k1];
+                        let ca1 = &a[(j + 1) * mv + k0..(j + 1) * mv + k1];
+                        let ca2 = &a[(j + 2) * mv + k0..(j + 2) * mv + k1];
+                        let ca3 = &a[(j + 3) * mv + k0..(j + 3) * mv + k1];
+                        let cb0 = &b[j * mv + k0..j * mv + k1];
+                        let cb1 = &b[(j + 1) * mv + k0..(j + 1) * mv + k1];
+                        let cb2 = &b[(j + 2) * mv + k0..(j + 2) * mv + k1];
+                        let cb3 = &b[(j + 3) * mv + k0..(j + 3) * mv + k1];
+                        let ab = crate::gram_tile_4x4_dispatch(
+                            a0, a1, a2, a3, cb0, cb1, cb2, cb3, use_avx2,
+                        );
+                        let ba = crate::gram_tile_4x4_dispatch(
+                            b0, b1, b2, b3, ca0, ca1, ca2, ca3, use_avx2,
+                        );
+                        for r in 0..4 {
+                            let i = i0 + r;
+                            for c in 0..4 {
+                                let jj = j + c;
+                                if jj > i {
+                                    let idx = (row_off[i] - row_off[i0]) + (jj - i - 1);
+                                    dst_all[idx] += ab[r][c] + ba[r][c];
+                                }
+                            }
                         }
+                        j += 4;
                     }
-                }
-                j += 4;
-            }
-            while j < n_samples {
-                let caj = &a[j * mv..(j + 1) * mv];
-                let cbj = &b[j * mv..(j + 1) * mv];
-                for r in 0..4 {
-                    let i = i0 + r;
-                    if j > i {
-                        let ai = &a[i * mv..(i + 1) * mv];
-                        let bi = &b[i * mv..(i + 1) * mv];
-                        let idx = (row_off[i] - row_off[i0]) + (j - i - 1);
-                        dst_all[idx] = crate::dot_f64(ai, cbj) + crate::dot_f64(bi, caj);
+                    while j < j_end {
+                        let caj = &a[j * mv + k0..j * mv + k1];
+                        let cbj = &b[j * mv + k0..j * mv + k1];
+                        for r in 0..4 {
+                            let i = i0 + r;
+                            if j > i {
+                                let ai = &a[i * mv + k0..i * mv + k1];
+                                let bi = &b[i * mv + k0..i * mv + k1];
+                                let idx = (row_off[i] - row_off[i0]) + (j - i - 1);
+                                dst_all[idx] += crate::dot_f64(ai, cbj) + crate::dot_f64(bi, caj);
+                            }
+                        }
+                        j += 1;
                     }
+                    k0 = k1;
                 }
-                j += 1;
+                j_blk = j_end;
             }
         } else {
             for r in 0..block_len {

@@ -4,7 +4,7 @@ Build a Rust library that can answer a population genetics question in one bound
 
 ## Progress
 
-Phases 1–3 and 5–7 are complete and verified on both Apple M4 (`arm64`) and Linux `x86_64` (Intel Xeon Gold 6254, AVX-512). See [benchmark results and limitations](BENCHMARKS.md) and [reproduction commands](README.md). Phase 4 remains open pending a public redistributable real-data fixture (Dryad API download returned HTTP 401 without a bearer token), and the private NVIDIA GPU check (`kr-colab/pg_gpu`) awaits a CUDA host. Phase 8 (cache-blocked `symmetric_gram`, SIMD microkernels, `DosageBitboards` for complete rows in `ld.rs`) is next.
+Phases 1–3 and 5–8 (CPU pass) are complete and verified on both Apple M4 (`arm64`) and Linux `x86_64` (Intel Xeon Gold 6254, AVX-512F). See [benchmark results and limitations](BENCHMARKS.md) and [reproduction commands](README.md). Phase 4 remains open pending a public redistributable real-data fixture (Dryad API download returned HTTP 401 without a bearer token), and the private NVIDIA GPU check (`kr-colab/pg_gpu`) awaits a CUDA host. Phase 9 (public release, CI, crates.io/PyPI, at-scale benchmarks, manuscript) is next.
 
 - [x] Phase 1. Verify selected raw calls, storage bytes and tile counts on bio2zarr output.
 - [x] Phase 2. Match the serial and in-memory statistics across both chunk layouts and the Python reference.
@@ -130,10 +130,11 @@ Establish the Python and decode-only baselines in milestone 1. If the reader alo
 - [x] **Linux `x86_64` full test suite** (`default` and `--no-default-features`) passed on Xeon Gold 6254.
 - [ ] Private NVIDIA GPU comparison (`kr-colab/pg_gpu`) pending an L4/A100 host (no GPU on local M4 or `hyperion` login node).
 
-### 8. Extreme optimisation rounds (target: uncatchable across CPU & optional GPU)
-- Immediate CPU wins: route **complete** diploid rows through `DosageBitboards` in `src/ld.rs` (already 1.55× faster than `f64` dot products on 5% missing), flat preallocated buffer + `4×2` tile blocking in `king_kinship`, `memchr`/word-level `\t` scanning in `src/vcf.rs`, and `py.detach` on PLINK/VCF Python bindings.
-- Deeper CPU wins: runtime-dispatched **NEON / AVX2 / AVX-512** microkernels for `symmetric_gram`, `pairwise_distance`, `DosageBitboards`, and `bit_split_once`; OpenEvolve-guided search (using `openevolve-run` on a machine with disk headroom) on the top remaining bottlenecks; **parallel `get_partial_many` prefetching** across Zarr v3 shards.
-- Optional **GPU backend** (`wgpu` / Metal on Apple Silicon, CUDA on Linux) for genuinely compute-bound `O(M²)`/`O(N²)` kernels (dense LD, local PCA, GRM at biobank scale), keeping CPU + streaming I/O dependency-free.
+### 8. Extreme optimisation rounds (CPU pass complete; deeper/GPU open)
+- [x] Immediate CPU wins: complete diploid rows routed through `DosageBitboards` in `src/ld.rs` (`0.251 → 0.161 ms`, **22.83×** vs `scikit-allel`), complete-cohort `king_kinship` with precomputed `N_Aa` + runtime `POPCNT` (**2.80×** vs `PLINK v2.00a3` 4t), deferred `both` mask + runtime `POPCNT` in `ibis::find_ibd` (**2.01×** vs `williamslab/ibis` C++ v1.21.0 `-ibd2` 4t, **1.46×** 1t), and `py.detach` GIL release on PLINK/VCF Python bindings (`src/python.rs`).
+- [x] `symmetric_gram` outer `BK = 256` L3-packed panel + runtime-dispatched **AVX2+FMA** (`4×2`) and **AVX-512F** (`4×4` single-pass) block loops (`grm` 4t **3.03× faster** / **3.10×** vs `PLINK v2.00a3`, 1t **4.25× faster**).
+- [ ] Remaining CPU/I/O wins: fuse dosage decoding directly into `BK`-wide packed panels in `grm` (avoid full `160 MB` `W` allocation), `memchr`/word-level `\t` scanning in `src/vcf.rs`, runtime `POPCNT` in `DosageBitboards::pair_r`, `parallel` `get_partial_many` prefetching across Zarr v3 shards, and OpenEvolve-guided search.
+- [ ] Optional **GPU backend** (`wgpu` / Metal on Apple Silicon, CUDA on Linux) for genuinely compute-bound `O(M²)`/`O(N²)` kernels (dense LD, local PCA, GRM at biobank scale), keeping CPU + streaming I/O dependency-free.
 
 ### 9. Public v0.1 / v1.0 release, at-scale testing & manuscript
 - Initialise Git repo + GitHub Actions CI (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `windows-x86_64`).

@@ -772,30 +772,34 @@ fn py_read_plink_dosages<'py>(
     Bound<'py, PyArray1<u64>>,
     Bound<'py, PyArray2<i8>>,
 )> {
-    let ds = PlinkDataset::open(path).map_err(py_err)?;
-    let srefs: Option<Vec<&str>> = samples
-        .as_ref()
-        .map(|v| v.iter().map(String::as_str).collect());
-    let region = Region {
-        start,
-        end,
-        width: end - start + 1,
-    };
-    let opts = PlinkOptions {
-        order: if count_a1 {
-            PlinkOrder::CountA1
-        } else {
-            PlinkOrder::CountA2
-        },
-        callable: Callable::All,
-    };
-    let q = RegionQuery {
-        contig,
-        region,
-        samples: srefs.as_deref(),
-        filter: Filter::All,
-    };
-    let blk = ds.load_dosages(&q, opts).map_err(py_err)?;
+    let blk = py
+        .detach(|| {
+            let ds = PlinkDataset::open(path)?;
+            let srefs: Option<Vec<&str>> = samples
+                .as_ref()
+                .map(|v| v.iter().map(String::as_str).collect());
+            let region = Region {
+                start,
+                end,
+                width: end - start + 1,
+            };
+            let opts = PlinkOptions {
+                order: if count_a1 {
+                    PlinkOrder::CountA1
+                } else {
+                    PlinkOrder::CountA2
+                },
+                callable: Callable::All,
+            };
+            let q = RegionQuery {
+                contig,
+                region,
+                samples: srefs.as_deref(),
+                filter: Filter::All,
+            };
+            ds.load_dosages(&q, opts)
+        })
+        .map_err(py_err)?;
     dosages_to_pytuple(py, blk)
 }
 
@@ -810,30 +814,34 @@ fn py_plink_qc_scan<'py>(
     samples: Option<Vec<String>>,
     count_a1: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let ds = PlinkDataset::open(path).map_err(py_err)?;
-    let srefs: Option<Vec<&str>> = samples
-        .as_ref()
-        .map(|v| v.iter().map(String::as_str).collect());
-    let region = Region {
-        start,
-        end,
-        width: end - start + 1,
-    };
-    let opts = PlinkOptions {
-        order: if count_a1 {
-            PlinkOrder::CountA1
-        } else {
-            PlinkOrder::CountA2
-        },
-        callable: Callable::All,
-    };
-    let q = RegionQuery {
-        contig,
-        region,
-        samples: srefs.as_deref(),
-        filter: Filter::All,
-    };
-    let qc = ds.qc_scan(&q, opts).map_err(py_err)?;
+    let qc = py
+        .detach(|| {
+            let ds = PlinkDataset::open(path)?;
+            let srefs: Option<Vec<&str>> = samples
+                .as_ref()
+                .map(|v| v.iter().map(String::as_str).collect());
+            let region = Region {
+                start,
+                end,
+                width: end - start + 1,
+            };
+            let opts = PlinkOptions {
+                order: if count_a1 {
+                    PlinkOrder::CountA1
+                } else {
+                    PlinkOrder::CountA2
+                },
+                callable: Callable::All,
+            };
+            let q = RegionQuery {
+                contig,
+                region,
+                samples: srefs.as_deref(),
+                filter: Filter::All,
+            };
+            ds.qc_scan(&q, opts)
+        })
+        .map_err(py_err)?;
     qc_to_pydict(py, qc)
 }
 
@@ -851,20 +859,24 @@ fn py_plink_scan_windows<'py>(
     pop_b: Vec<String>,
     count_a1: bool,
 ) -> PyResult<Bound<'py, PyList>> {
-    let ds = PlinkDataset::open(path).map_err(py_err)?;
-    let a: Vec<&str> = pop_a.iter().map(String::as_str).collect();
-    let b: Vec<&str> = pop_b.iter().map(String::as_str).collect();
-    let region = Region { start, end, width };
-    let opts = PlinkOptions {
-        order: if count_a1 {
-            PlinkOrder::CountA1
-        } else {
-            PlinkOrder::CountA2
-        },
-        callable: Callable::All,
-    };
-    let mut windows = Vec::new();
-    ds.scan_windows(contig, region, [&a, &b], opts, |w| windows.push(w))
+    let windows = py
+        .detach(|| {
+            let ds = PlinkDataset::open(path)?;
+            let a: Vec<&str> = pop_a.iter().map(String::as_str).collect();
+            let b: Vec<&str> = pop_b.iter().map(String::as_str).collect();
+            let region = Region { start, end, width };
+            let opts = PlinkOptions {
+                order: if count_a1 {
+                    PlinkOrder::CountA1
+                } else {
+                    PlinkOrder::CountA2
+                },
+                callable: Callable::All,
+            };
+            let mut windows = Vec::new();
+            ds.scan_windows(contig, region, [&a, &b], opts, |w| windows.push(w))?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(windows)
+        })
         .map_err(py_err)?;
     windows_to_pylist(py, windows)
 }
@@ -888,25 +900,29 @@ fn py_read_vcf_dosages<'py>(
     Bound<'py, PyArray1<u64>>,
     Bound<'py, PyArray2<i8>>,
 )> {
-    let ds = VcfDataset::open(path).map_err(py_err)?;
-    let srefs: Option<Vec<&str>> = samples
-        .as_ref()
-        .map(|v| v.iter().map(String::as_str).collect());
-    let q = RegionQuery {
-        contig,
-        region: Region {
-            start,
-            end,
-            width: end - start + 1,
-        },
-        samples: srefs.as_deref(),
-        filter: if pass_only { Filter::Pass } else { Filter::All },
-    };
-    let opts = VcfOptions {
-        callable: Callable::All,
-        skip_non_snps,
-    };
-    let blk = ds.load_dosages(&q, opts).map_err(py_err)?;
+    let blk = py
+        .detach(|| {
+            let ds = VcfDataset::open(path)?;
+            let srefs: Option<Vec<&str>> = samples
+                .as_ref()
+                .map(|v| v.iter().map(String::as_str).collect());
+            let q = RegionQuery {
+                contig,
+                region: Region {
+                    start,
+                    end,
+                    width: end - start + 1,
+                },
+                samples: srefs.as_deref(),
+                filter: if pass_only { Filter::Pass } else { Filter::All },
+            };
+            let opts = VcfOptions {
+                callable: Callable::All,
+                skip_non_snps,
+            };
+            ds.load_dosages(&q, opts)
+        })
+        .map_err(py_err)?;
     dosages_to_pytuple(py, blk)
 }
 
@@ -923,25 +939,29 @@ fn py_vcf_qc_scan<'py>(
     pass_only: bool,
     skip_non_snps: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let ds = VcfDataset::open(path).map_err(py_err)?;
-    let srefs: Option<Vec<&str>> = samples
-        .as_ref()
-        .map(|v| v.iter().map(String::as_str).collect());
-    let q = RegionQuery {
-        contig,
-        region: Region {
-            start,
-            end,
-            width: end - start + 1,
-        },
-        samples: srefs.as_deref(),
-        filter: if pass_only { Filter::Pass } else { Filter::All },
-    };
-    let opts = VcfOptions {
-        callable: Callable::All,
-        skip_non_snps,
-    };
-    let qc = ds.qc_scan(&q, opts).map_err(py_err)?;
+    let qc = py
+        .detach(|| {
+            let ds = VcfDataset::open(path)?;
+            let srefs: Option<Vec<&str>> = samples
+                .as_ref()
+                .map(|v| v.iter().map(String::as_str).collect());
+            let q = RegionQuery {
+                contig,
+                region: Region {
+                    start,
+                    end,
+                    width: end - start + 1,
+                },
+                samples: srefs.as_deref(),
+                filter: if pass_only { Filter::Pass } else { Filter::All },
+            };
+            let opts = VcfOptions {
+                callable: Callable::All,
+                skip_non_snps,
+            };
+            ds.qc_scan(&q, opts)
+        })
+        .map_err(py_err)?;
     qc_to_pydict(py, qc)
 }
 
@@ -960,21 +980,25 @@ fn py_vcf_scan_windows<'py>(
     pass_only: bool,
     skip_non_snps: bool,
 ) -> PyResult<Bound<'py, PyList>> {
-    let ds = VcfDataset::open(path).map_err(py_err)?;
-    let a: Vec<&str> = pop_a.iter().map(String::as_str).collect();
-    let b: Vec<&str> = pop_b.iter().map(String::as_str).collect();
-    let q = Query {
-        contig,
-        region: Region { start, end, width },
-        populations: [&a, &b],
-        filter: if pass_only { Filter::Pass } else { Filter::All },
-    };
-    let opts = VcfOptions {
-        callable: Callable::All,
-        skip_non_snps,
-    };
-    let mut windows = Vec::new();
-    ds.scan_windows(&q, opts, |w| windows.push(w))
+    let windows = py
+        .detach(|| {
+            let ds = VcfDataset::open(path)?;
+            let a: Vec<&str> = pop_a.iter().map(String::as_str).collect();
+            let b: Vec<&str> = pop_b.iter().map(String::as_str).collect();
+            let q = Query {
+                contig,
+                region: Region { start, end, width },
+                populations: [&a, &b],
+                filter: if pass_only { Filter::Pass } else { Filter::All },
+            };
+            let opts = VcfOptions {
+                callable: Callable::All,
+                skip_non_snps,
+            };
+            let mut windows = Vec::new();
+            ds.scan_windows(&q, opts, |w| windows.push(w))?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(windows)
+        })
         .map_err(py_err)?;
     windows_to_pylist(py, windows)
 }
