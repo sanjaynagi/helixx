@@ -758,6 +758,7 @@ impl BcfDataset {
         emit: impl FnMut(Window),
     ) -> Result<usize> {
         let mut windows = Windows::with_mask(q.region, options.callable, emit)?;
+        let pb = crate::progress::Task::spinner(format!("bcf scan ({})", q.contig), "variants");
         let mut push_err = None;
         let emitted = self.multi_pop_counts(
             q.contig,
@@ -766,6 +767,7 @@ impl BcfDataset {
             q.filter,
             options,
             |pos, counts| {
+                pb.inc(1);
                 if push_err.is_none()
                     && let Err(e) = windows.push(pos, [counts[0], counts[1]])
                 {

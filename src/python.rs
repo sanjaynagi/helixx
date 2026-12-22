@@ -11,6 +11,7 @@ use crate::{
     pca::{self, Scaler},
     pgen::PgenDataset,
     plink::{PlinkDataset, PlinkOptions, PlinkOrder},
+    progress::{self, CaptureGuard, CaptureHandle, Config as ProgressConfig, Mode as ProgressMode},
     prs, rare,
     roh::{self, RohOptions},
     selection::{self, XpehhOptions},
@@ -88,6 +89,386 @@ fn to_py_arr2<'py, T: numpy::Element>(
     PyArray1::from_vec(py, data)
         .reshape([rows, cols])
         .map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+// === Progress & Notebook Bridge ===
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NotebookKind {
+    None,
+    Marimo,
+    Jupyter,
+}
+
+fn detect_notebook(py: Python<'_>) -> NotebookKind {
+    let Ok(sys) = py.import("sys") else {
+        return NotebookKind::None;
+    };
+    let Ok(modules) = sys.getattr("modules") else {
+        return NotebookKind::None;
+    };
+    if let Ok(mo) = modules.get_item("marimo")
+        && let Ok(f) = mo.getattr("running_in_notebook")
+        && let Ok(res) = f.call0()
+        && res.is_truthy().unwrap_or(false)
+    {
+        return NotebookKind::Marimo;
+    }
+    if modules.contains("ipykernel").unwrap_or(false) {
+        let is_tty = sys
+            .getattr("stderr")
+            .and_then(|e| e.call_method0("isatty"))
+            .and_then(|b| b.is_truthy())
+            .unwrap_or(false);
+        if !is_tty {
+            return NotebookKind::Jupyter;
+        }
+    }
+    NotebookKind::None
+}
+
+fn fmt_count_commas(n: u64) -> String {
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+fn fmt_secs(secs: f64) -> String {
+    if secs < 60.0 {
+        format!("{secs:.1}s")
+    } else {
+        let m = (secs / 60.0).floor() as u64;
+        let s = secs - (m as f64) * 60.0;
+        format!("{m}m{s:04.1}s")
+    }
+}
+
+fn render_jupyter_line(snap: &progress::Snapshot, frame: usize, finished: bool) -> String {
+    const BRAILLE: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    let glyph = if finished {
+        "✓"
+    } else {
+        BRAILLE[frame % BRAILLE.len()]
+    };
+    let label = format!("{:<26}", snap.label);
+    if let Some(total) = snap.total {
+        let total = total.max(1);
+        let pos = if finished { total } else { snap.pos.min(total) };
+        let width = 24usize;
+        let exact = (pos as f64 / total as f64) * (width as f64);
+        let full = (exact.floor() as usize).min(width);
+        let has_head = !finished && full < width && (exact - full as f64) >= 0.35;
+        let empty = width.saturating_sub(full + usize::from(has_head));
+        let mut bar = String::with_capacity(width * 3);
+        for _ in 0..full {
+            bar.push('━');
+        }
+        if has_head {
+            bar.push('╸');
+        }
+        for _ in 0..empty {
+            bar.push('─');
+        }
+        let eta = if !finished && pos > 0 && pos < total && snap.elapsed_secs > 0.05 {
+            let rem = snap.elapsed_secs * ((total - pos) as f64 / pos as f64);
+            format!("  eta {}", fmt_secs(rem))
+        } else {
+            String::new()
+        };
+        if total <= 10_000 {
+            format!(
+                "{glyph} {label} {bar} {:>5}/{:<5} {} · {}{eta}",
+                pos,
+                total,
+                snap.unit,
+                fmt_secs(snap.elapsed_secs)
+            )
+        } else {
+            let pct = ((pos as f64 / total as f64) * 100.0).round() as u64;
+            format!(
+                "{glyph} {label} {bar} {:>3}%  {} {} · {}{eta}",
+                pct,
+                fmt_count_commas(pos),
+                snap.unit,
+                fmt_secs(snap.elapsed_secs)
+            )
+        }
+    } else if snap.pos > 0 {
+        format!(
+            "{glyph} {label} {} {} · {}",
+            fmt_count_commas(snap.pos),
+            snap.unit,
+            fmt_secs(snap.elapsed_secs)
+        )
+    } else {
+        format!("{glyph} {label} {}", fmt_secs(snap.elapsed_secs))
+    }
+}
+
+/// Run a Rust computation with GIL release and automatic Terminal (`indicatif`),
+/// Marimo (`mo.status`), or Jupyter progress bars/spinners.
+fn run_with_progress<'py, T, F>(py: Python<'py>, f: F) -> PyResult<T>
+where
+    T: Send,
+    F: FnOnce() -> crate::Result<T> + Send,
+{
+    let cfg = progress::get_config();
+    if cfg.mode == ProgressMode::Never {
+        return py.detach(f).map_err(py_err);
+    }
+    let nb = detect_notebook(py);
+    if nb == NotebookKind::None {
+        return py.detach(f).map_err(py_err);
+    }
+
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    let handle = CaptureHandle::new();
+    let _guard = CaptureGuard::install(Arc::clone(&handle));
+    let done_pair = Arc::new((Mutex::new(false), Condvar::new()));
+    let done_worker = Arc::clone(&done_pair);
+
+    let result: crate::Result<T> = std::thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            let out = f();
+            let (lock, cv) = &*done_worker;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+            out
+        });
+
+        let delay_secs = (cfg.delay_ms as f64) * 1e-3;
+        let mut frame = 0usize;
+        let mut marimo_bar: Option<(Py<PyAny>, u64, u64, String, &'static str)> = None;
+        let mut marimo_spinner: Option<(Py<PyAny>, Py<PyAny>, String)> = None;
+        let mut jupyter_shown = false;
+
+        loop {
+            let is_done = py.detach(|| {
+                let (lock, cv) = &*done_pair;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if *guard {
+                    return true;
+                }
+                let (g, _) = cv
+                    .wait_timeout(guard, Duration::from_millis(80))
+                    .unwrap_or_else(|e| e.into_inner());
+                *g
+            });
+
+            if let Some(snap) = handle.snapshot()
+                && !is_done
+                && snap.elapsed_secs >= delay_secs
+            {
+                match nb {
+                    NotebookKind::Marimo => {
+                        if let Some(total) = snap.total {
+                            if marimo_bar.is_none()
+                                && let Ok(mo) = py.import("marimo")
+                                && let Ok(status) = mo.getattr("status")
+                                && let Ok(kwargs) = PyDict::new(py).into_pyobject(py)
+                            {
+                                let _ = kwargs.set_item("title", &snap.label);
+                                let _ = kwargs.set_item("total", total);
+                                let _ = kwargs.set_item("show_rate", true);
+                                let _ = kwargs.set_item("show_eta", true);
+                                let _ = kwargs.set_item("remove_on_exit", !cfg.keep);
+                                if let Ok(ctx) =
+                                    status.call_method("progress_bar", (), Some(&kwargs))
+                                    && let Ok(bar) = ctx.call_method0("__enter__")
+                                {
+                                    let pos = snap.pos.min(total);
+                                    if pos > 0 {
+                                        let kw = PyDict::new(py);
+                                        let _ = kw.set_item("increment", pos);
+                                        let _ = bar.call_method("update", (), Some(&kw));
+                                    }
+                                    marimo_bar = Some((
+                                        ctx.unbind(),
+                                        pos,
+                                        total,
+                                        snap.label.clone(),
+                                        snap.unit,
+                                    ));
+                                }
+                            } else if let Some((ctx, last_pos, total_v, _, _)) = marimo_bar.as_mut()
+                            {
+                                let cur = snap.pos.min(*total_v);
+                                if cur > *last_pos {
+                                    let delta = cur - *last_pos;
+                                    *last_pos = cur;
+                                    let kw = PyDict::new(py);
+                                    let _ = kw.set_item("increment", delta);
+                                    let _ = ctx
+                                        .bind(py)
+                                        .getattr("progress")
+                                        .and_then(|p| p.call_method("update", (), Some(&kw)));
+                                }
+                            }
+                        } else if marimo_spinner.is_none()
+                            && marimo_bar.is_none()
+                            && let Ok(mo) = py.import("marimo")
+                            && let Ok(status) = mo.getattr("status")
+                        {
+                            let kw = PyDict::new(py);
+                            let _ = kw.set_item("title", &snap.label);
+                            let _ = kw.set_item("subtitle", fmt_secs(snap.elapsed_secs));
+                            let _ = kw.set_item("remove_on_exit", true);
+                            if let Ok(ctx) = status.call_method("spinner", (), Some(&kw))
+                                && let Ok(sp) = ctx.call_method0("__enter__")
+                            {
+                                marimo_spinner =
+                                    Some((ctx.unbind(), sp.unbind(), snap.label.clone()));
+                            }
+                        } else if let Some((_, sp, _)) = &marimo_spinner {
+                            let sub = if snap.pos > 0 {
+                                format!(
+                                    "{} {} · {}",
+                                    fmt_count_commas(snap.pos),
+                                    snap.unit,
+                                    fmt_secs(snap.elapsed_secs)
+                                )
+                            } else {
+                                fmt_secs(snap.elapsed_secs)
+                            };
+                            let kw = PyDict::new(py);
+                            let _ = kw.set_item("subtitle", sub);
+                            let _ = sp.bind(py).call_method("update", (), Some(&kw));
+                        }
+                    }
+                    NotebookKind::Jupyter => {
+                        if let Ok(sys) = py.import("sys")
+                            && let Ok(stderr) = sys.getattr("stderr")
+                        {
+                            let line = render_jupyter_line(&snap, frame, false);
+                            let _ = stderr.call_method1("write", (format!("\r{line}"),));
+                            let _ = stderr.call_method0("flush");
+                            jupyter_shown = true;
+                        }
+                    }
+                    NotebookKind::None => {}
+                }
+                frame = frame.wrapping_add(1);
+            }
+
+            if is_done {
+                // Finalize any visible notebook widget cleanly on the calling Python thread.
+                if let Some((ctx, last_pos, total_v, label, unit)) = marimo_bar.take() {
+                    let elapsed = handle.snapshot().map(|s| s.elapsed_secs).unwrap_or(0.0);
+                    let bound = ctx.bind(py);
+                    let rem = total_v.saturating_sub(last_pos);
+                    if rem > 0 {
+                        let kw = PyDict::new(py);
+                        let _ = kw.set_item("increment", rem);
+                        let _ = bound
+                            .getattr("progress")
+                            .and_then(|p| p.call_method("update", (), Some(&kw)));
+                    }
+                    if cfg.keep {
+                        let _ = bound.setattr("completion_title", format!("✓ {label}"));
+                        let _ = bound.setattr(
+                            "completion_subtitle",
+                            format!(
+                                "{} {unit} · {}",
+                                fmt_count_commas(total_v),
+                                fmt_secs(elapsed)
+                            ),
+                        );
+                    }
+                    let _ = bound.call_method1("__exit__", (py.None(), py.None(), py.None()));
+                }
+                if let Some((ctx, _, _)) = marimo_spinner.take() {
+                    let _ = ctx
+                        .bind(py)
+                        .call_method1("__exit__", (py.None(), py.None(), py.None()));
+                }
+                if jupyter_shown
+                    && let Ok(sys) = py.import("sys")
+                    && let Ok(stderr) = sys.getattr("stderr")
+                {
+                    if cfg.keep
+                        && let Some(snap) = handle.snapshot()
+                    {
+                        let line = render_jupyter_line(&snap, frame, true);
+                        let _ = stderr.call_method1("write", (format!("\r{line}\n"),));
+                    } else {
+                        let _ = stderr.call_method1("write", ("\r\x1b[K",));
+                    }
+                    let _ = stderr.call_method0("flush");
+                }
+                break;
+            }
+        }
+
+        match worker.join() {
+            Ok(res) => res,
+            Err(_) => Err("helixx worker thread panicked".into()),
+        }
+    });
+
+    result.map_err(py_err)
+}
+
+#[pyfunction]
+#[pyo3(name = "set_progress", signature = (enabled=None, mode=None, delay_ms=None, keep=None))]
+fn py_set_progress(
+    enabled: Option<bool>,
+    mode: Option<&str>,
+    delay_ms: Option<u64>,
+    keep: Option<bool>,
+) -> PyResult<()> {
+    let mut cfg = progress::get_config();
+    if let Some(e) = enabled {
+        cfg.mode = if e {
+            ProgressMode::Auto
+        } else {
+            ProgressMode::Never
+        };
+    }
+    if let Some(m) = mode {
+        cfg.mode = match m {
+            "auto" => ProgressMode::Auto,
+            "always" => ProgressMode::Always,
+            "never" => ProgressMode::Never,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "invalid progress mode '{other}'; expected 'auto', 'always', or 'never'"
+                )));
+            }
+        };
+    }
+    if let Some(d) = delay_ms {
+        cfg.delay_ms = d;
+    }
+    if let Some(k) = keep {
+        cfg.keep = k;
+    }
+    progress::set_config(ProgressConfig { ..cfg });
+    Ok(())
+}
+
+#[pyfunction]
+#[pyo3(name = "get_progress")]
+fn py_get_progress<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+    let cfg = progress::get_config();
+    let d = PyDict::new(py);
+    let mode_s = match cfg.mode {
+        ProgressMode::Auto => "auto",
+        ProgressMode::Always => "always",
+        ProgressMode::Never => "never",
+    };
+    d.set_item("mode", mode_s)?;
+    d.set_item("delay_ms", cfg.delay_ms)?;
+    d.set_item("keep", cfg.keep)?;
+    Ok(d)
 }
 
 // === SFS, Watterson, Tajima, Jackknife ===
@@ -237,7 +618,8 @@ fn py_rogers_huff_r<'py>(
     gn: PyReadonlyArray2<'py, i8>,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let s = gn.shape();
-    let out = ld::rogers_huff_r(gn.as_slice()?, s[0], s[1]).map_err(py_err)?;
+    let slice = gn.as_slice()?;
+    let out = run_with_progress(py, || ld::rogers_huff_r(slice, s[0], s[1]))?;
     Ok(out.into_pyarray(py))
 }
 
@@ -251,8 +633,10 @@ fn py_locate_unlinked<'py>(
     threshold: f64,
 ) -> PyResult<Bound<'py, PyArray1<bool>>> {
     let s = gn.shape();
-    let out =
-        ld::locate_unlinked(gn.as_slice()?, s[0], s[1], size, step, threshold).map_err(py_err)?;
+    let slice = gn.as_slice()?;
+    let out = run_with_progress(py, || {
+        ld::locate_unlinked(slice, s[0], s[1], size, step, threshold)
+    })?;
     Ok(out.into_pyarray(py))
 }
 
@@ -267,7 +651,10 @@ fn py_moving_garud_h<'py>(
     step: usize,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
     let s = h.shape();
-    let res = selection::moving_garud_h(h.as_slice()?, s[0], s[1], size, step).map_err(py_err)?;
+    let slice = h.as_slice()?;
+    let res = run_with_progress(py, || {
+        selection::moving_garud_h(slice, s[0], s[1], size, step)
+    })?;
     let rows = res.len();
     let flat: Vec<f64> = res
         .into_iter()
@@ -285,7 +672,10 @@ fn py_moving_garud_g<'py>(
     step: usize,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
     let s = gn.shape();
-    let res = selection::moving_garud_g(gn.as_slice()?, s[0], s[1], size, step).map_err(py_err)?;
+    let slice = gn.as_slice()?;
+    let res = run_with_progress(py, || {
+        selection::moving_garud_g(slice, s[0], s[1], size, step)
+    })?;
     let rows = res.len();
     let flat: Vec<f64> = res
         .into_iter()
@@ -357,15 +747,12 @@ fn py_xpehh<'py>(
         max_gap,
         callable: Callable::All,
     };
-    let out = selection::xpehh(
-        h1.as_slice()?,
-        h2.as_slice()?,
-        s1[1],
-        s2[1],
-        pos.as_slice()?,
-        opts,
-    )
-    .map_err(py_err)?;
+    let h1_s = h1.as_slice()?;
+    let h2_s = h2.as_slice()?;
+    let pos_s = pos.as_slice()?;
+    let out = run_with_progress(py, || {
+        selection::xpehh(h1_s, h2_s, s1[1], s2[1], pos_s, opts)
+    })?;
     Ok(out.into_pyarray(py))
 }
 
@@ -391,8 +778,9 @@ fn py_ihs<'py>(
         max_gap,
         callable: Callable::All,
     };
-    let out = selection::ihs(h.as_slice()?, s[0], s[1], pos.as_slice()?, min_maf, opts)
-        .map_err(py_err)?;
+    let h_s = h.as_slice()?;
+    let pos_s = pos.as_slice()?;
+    let out = run_with_progress(py, || selection::ihs(h_s, s[0], s[1], pos_s, min_maf, opts))?;
     Ok(out.into_pyarray(py))
 }
 
@@ -403,7 +791,8 @@ fn py_nsl<'py>(
     h: PyReadonlyArray2<'py, i8>,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let s = h.shape();
-    let out = selection::nsl(h.as_slice()?, s[0], s[1]).map_err(py_err)?;
+    let h_s = h.as_slice()?;
+    let out = run_with_progress(py, || selection::nsl(h_s, s[0], s[1]))?;
     Ok(out.into_pyarray(py))
 }
 
@@ -419,8 +808,9 @@ fn py_xpnsl<'py>(
     if s1[0] != s2[0] {
         return Err(PyValueError::new_err("h1 and h2 row counts must match"));
     }
-    let out =
-        selection::xpnsl(h1.as_slice()?, h2.as_slice()?, s1[0], s1[1], s2[1]).map_err(py_err)?;
+    let h1_s = h1.as_slice()?;
+    let h2_s = h2.as_slice()?;
+    let out = run_with_progress(py, || selection::xpnsl(h1_s, h2_s, s1[0], s1[1], s2[1]))?;
     Ok(out.into_pyarray(py))
 }
 
@@ -440,14 +830,10 @@ fn py_pca<'py>(
     Bound<'py, PyArray2<f64>>,
 )> {
     let s = gn.shape();
-    let res = pca::pca(
-        gn.as_slice()?,
-        s[0],
-        s[1],
-        n_components,
-        Scaler::Patterson { ploidy },
-    )
-    .map_err(py_err)?;
+    let gn_s = gn.as_slice()?;
+    let res = run_with_progress(py, || {
+        pca::pca(gn_s, s[0], s[1], n_components, Scaler::Patterson { ploidy })
+    })?;
     Ok((
         to_py_arr2(py, res.coords, res.n_samples, res.n_components)?,
         res.explained_variance_ratio.into_pyarray(py),
@@ -472,7 +858,8 @@ fn py_pairwise_distance<'py>(
         _ => return Err(PyValueError::new_err(format!("unknown metric {metric}"))),
     };
     let s = x.shape();
-    let out = distance::pairwise_distance(x.as_slice()?, s[0], s[1], m).map_err(py_err)?;
+    let x_s = x.as_slice()?;
+    let out = run_with_progress(py, || distance::pairwise_distance(x_s, s[0], s[1], m))?;
     Ok(out.into_pyarray(py))
 }
 
@@ -493,7 +880,8 @@ fn py_grm<'py>(
         }
     };
     let s = gn.shape();
-    let out = distance::grm(gn.as_slice()?, s[0], s[1], m).map_err(py_err)?;
+    let gn_s = gn.as_slice()?;
+    let out = run_with_progress(py, || distance::grm(gn_s, s[0], s[1], m))?;
     to_py_arr2(py, out, s[1], s[1])
 }
 
@@ -504,7 +892,8 @@ fn py_king_kinship<'py>(
     gn: PyReadonlyArray2<'py, i8>,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let s = gn.shape();
-    let out = distance::king_kinship(gn.as_slice()?, s[0], s[1]).map_err(py_err)?;
+    let gn_s = gn.as_slice()?;
+    let out = run_with_progress(py, || distance::king_kinship(gn_s, s[0], s[1]))?;
     Ok(out.into_pyarray(py))
 }
 
@@ -526,21 +915,24 @@ fn py_find_ibd<'py>(
     if s[0] != pos.len() {
         return Err(PyValueError::new_err("gn row count must match pos length"));
     }
-    let segs = ibis::find_ibd(
-        gn.as_slice()?,
-        pos.as_slice()?,
-        s[1],
-        IbisOptions {
-            min_len_bp,
-            min_snps,
-            error_rate_ibd1,
-            error_rate_ibd2,
-            max_block_errors,
-            call_ibd2,
-            ..Default::default()
-        },
-    )
-    .map_err(py_err)?;
+    let gn_s = gn.as_slice()?;
+    let pos_s = pos.as_slice()?;
+    let segs = run_with_progress(py, || {
+        ibis::find_ibd(
+            gn_s,
+            pos_s,
+            s[1],
+            IbisOptions {
+                min_len_bp,
+                min_snps,
+                error_rate_ibd1,
+                error_rate_ibd2,
+                max_block_errors,
+                call_ibd2,
+                ..Default::default()
+            },
+        )
+    })?;
     let list = PyList::empty(py);
     for seg in segs {
         let d = PyDict::new(py);
@@ -687,29 +1079,27 @@ fn py_scan_windows<'py>(
     pass_only: bool,
     workers: usize,
 ) -> PyResult<Bound<'py, PyList>> {
-    let windows = py
-        .detach(|| {
-            let ds = Dataset::open(path)?;
-            let a: Vec<&str> = pop_a.iter().map(String::as_str).collect();
-            let b: Vec<&str> = pop_b.iter().map(String::as_str).collect();
-            let q = Query {
-                contig,
-                region: Region { start, end, width },
-                populations: [&a, &b],
-                filter: if pass_only { Filter::Pass } else { Filter::All },
-            };
-            let mut windows = Vec::new();
-            ds.scan(
-                &q,
-                Options {
-                    workers,
-                    ..Default::default()
-                },
-                |w| windows.push(w),
-            )?;
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(windows)
-        })
-        .map_err(py_err)?;
+    let windows = run_with_progress(py, || {
+        let ds = Dataset::open(path)?;
+        let a: Vec<&str> = pop_a.iter().map(String::as_str).collect();
+        let b: Vec<&str> = pop_b.iter().map(String::as_str).collect();
+        let q = Query {
+            contig,
+            region: Region { start, end, width },
+            populations: [&a, &b],
+            filter: if pass_only { Filter::Pass } else { Filter::All },
+        };
+        let mut windows = Vec::new();
+        ds.scan(
+            &q,
+            Options {
+                workers,
+                ..Default::default()
+            },
+            |w| windows.push(w),
+        )?;
+        Ok(windows)
+    })?;
     windows_to_pylist(py, windows)
 }
 
@@ -1146,18 +1536,21 @@ fn py_roh_mhmm<'py>(
     contig_size: Option<u64>,
 ) -> PyResult<(Bound<'py, PyList>, f64)> {
     let nonroh = phet_nonroh.unwrap_or_else(|| vec![0.0025, 0.01]);
-    let res = roh::roh_mhmm(
-        dosages.as_slice()?,
-        pos.as_slice()?,
-        RohOptions {
-            phet_roh,
-            phet_nonroh: &nonroh,
-            transition,
-            min_roh,
-            contig_size,
-        },
-    )
-    .map_err(py_err)?;
+    let d_s = dosages.as_slice()?;
+    let p_s = pos.as_slice()?;
+    let res = run_with_progress(py, || {
+        roh::roh_mhmm(
+            d_s,
+            p_s,
+            RohOptions {
+                phet_roh,
+                phet_nonroh: &nonroh,
+                transition,
+                min_roh,
+                contig_size,
+            },
+        )
+    })?;
     let list = PyList::empty(py);
     for seg in res.segments {
         let d = PyDict::new(py);
@@ -1190,15 +1583,11 @@ fn py_pc_relate<'py>(
             "pcs row count must match dosages sample count",
         ));
     }
-    let res = pc_relate::pc_relate(
-        dosages.as_slice()?,
-        ds[0],
-        ds[1],
-        pcs.as_slice()?,
-        ps[1],
-        maf_thresh,
-    )
-    .map_err(py_err)?;
+    let d_s = dosages.as_slice()?;
+    let pc_s = pcs.as_slice()?;
+    let res = run_with_progress(py, || {
+        pc_relate::pc_relate(d_s, ds[0], ds[1], pc_s, ps[1], maf_thresh)
+    })?;
     Ok((
         res.phi.into_pyarray(py),
         res.k0.into_pyarray(py),
@@ -1884,11 +2273,8 @@ fn py_phased_ld_matrix<'py>(
     Bound<'py, PyArray1<u64>>,
 )> {
     let s = haplotypes.shape();
-    // Copy owned buffer before releasing the GIL to prevent Python-side aliasing/data races.
-    let data = haplotypes.as_slice()?.to_vec();
-    let rows = py
-        .detach(move || ld::phased_ld_matrix(&data, s[0], s[1]))
-        .map_err(py_err)?;
+    let data = haplotypes.as_slice()?;
+    let rows = run_with_progress(py, || ld::phased_ld_matrix(data, s[0], s[1]))?;
     let n = rows.len();
     let mut d = Vec::with_capacity(n);
     let mut dp = Vec::with_capacity(n);
@@ -1931,11 +2317,11 @@ fn py_phased_bounded_ld<'py>(
     Bound<'py, PyArray1<u64>>,
 )> {
     let s = haplotypes.shape();
-    let data = haplotypes.as_slice()?.to_vec();
-    let pos = positions.as_slice()?.to_vec();
-    let pairs = py
-        .detach(move || ld::phased_bounded_ld(&data, &pos, s[1], max_distance, min_r2))
-        .map_err(py_err)?;
+    let data = haplotypes.as_slice()?;
+    let pos = positions.as_slice()?;
+    let pairs = run_with_progress(py, || {
+        ld::phased_bounded_ld(data, pos, s[1], max_distance, min_r2)
+    })?;
     let n = pairs.len();
     let mut ii = Vec::with_capacity(n);
     let mut jj = Vec::with_capacity(n);
@@ -1984,11 +2370,11 @@ fn py_phased_ld_decay<'py>(
     Bound<'py, PyArray1<f64>>,
 )> {
     let s = haplotypes.shape();
-    let data = haplotypes.as_slice()?.to_vec();
-    let pos = positions.as_slice()?.to_vec();
-    let bins = py
-        .detach(move || ld::phased_ld_decay(&data, &pos, s[1], max_distance, bin_size))
-        .map_err(py_err)?;
+    let data = haplotypes.as_slice()?;
+    let pos = positions.as_slice()?;
+    let bins = run_with_progress(py, || {
+        ld::phased_ld_decay(data, pos, s[1], max_distance, bin_size)
+    })?;
     let n = bins.len();
     let mut starts = Vec::with_capacity(n);
     let mut ends = Vec::with_capacity(n);
@@ -2076,8 +2462,8 @@ fn py_gwas_linear<'py>(
             "y row count must match dosages sample count",
         ));
     }
-    let g_data = dosages.as_slice()?.to_vec();
-    let y_data = y.as_slice()?.to_vec();
+    let g_data = dosages.as_slice()?;
+    let y_data = y.as_slice()?;
     let c_pair = match &covars {
         Some(c) => {
             if c.shape()[0] != gs[1] {
@@ -2085,23 +2471,21 @@ fn py_gwas_linear<'py>(
                     "covars row count must match dosages sample count",
                 ));
             }
-            Some((c.as_slice()?.to_vec(), c.shape()[1]))
+            Some((c.as_slice()?, c.shape()[1]))
         }
         None => None,
     };
-    let res = py
-        .detach(move || {
-            gwas::gwas_linear(
-                &g_data,
-                gs[0],
-                gs[1],
-                &y_data,
-                ys[1],
-                c_pair.as_ref().map(|(s, _)| s.as_slice()),
-                c_pair.as_ref().map(|(_, k)| *k).unwrap_or(0),
-            )
-        })
-        .map_err(py_err)?;
+    let res = run_with_progress(py, || {
+        gwas::gwas_linear(
+            g_data,
+            gs[0],
+            gs[1],
+            y_data,
+            ys[1],
+            c_pair.map(|(s, _)| s),
+            c_pair.map(|(_, k)| k).unwrap_or(0),
+        )
+    })?;
     let d = PyDict::new(py);
     d.set_item("df_complete", res.df_complete)?;
     d.set_item(
@@ -2137,8 +2521,8 @@ fn py_gwas_logistic<'py>(
             "y length must match dosages sample count",
         ));
     }
-    let g_data = dosages.as_slice()?.to_vec();
-    let y_data = y.as_slice()?.to_vec();
+    let g_data = dosages.as_slice()?;
+    let y_data = y.as_slice()?;
     let c_pair = match &covars {
         Some(c) => {
             if c.shape()[0] != gs[1] {
@@ -2146,23 +2530,21 @@ fn py_gwas_logistic<'py>(
                     "covars row count must match dosages sample count",
                 ));
             }
-            Some((c.as_slice()?.to_vec(), c.shape()[1]))
+            Some((c.as_slice()?, c.shape()[1]))
         }
         None => None,
     };
-    let res = py
-        .detach(move || {
-            gwas::gwas_logistic(
-                &g_data,
-                gs[0],
-                gs[1],
-                &y_data,
-                c_pair.as_ref().map(|(s, _)| s.as_slice()),
-                c_pair.as_ref().map(|(_, k)| *k).unwrap_or(0),
-                always_firth,
-            )
-        })
-        .map_err(py_err)?;
+    let res = run_with_progress(py, || {
+        gwas::gwas_logistic(
+            g_data,
+            gs[0],
+            gs[1],
+            y_data,
+            c_pair.map(|(s, _)| s),
+            c_pair.map(|(_, k)| k).unwrap_or(0),
+            always_firth,
+        )
+    })?;
     let d = PyDict::new(py);
     d.set_item("beta", res.beta.into_pyarray(py))?;
     d.set_item("se", res.se.into_pyarray(py))?;
@@ -2259,7 +2641,7 @@ fn py_admixture_em<'py>(
     accelerate: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let s = dosages.shape();
-    let data = dosages.as_slice()?.to_vec();
+    let data = dosages.as_slice()?;
     let opts = admixture::AdmixtureOptions {
         k,
         max_iter,
@@ -2267,9 +2649,7 @@ fn py_admixture_em<'py>(
         seed,
         accelerate,
     };
-    let res = py
-        .detach(move || admixture::admixture_em(&data, s[0], s[1], opts))
-        .map_err(py_err)?;
+    let res = run_with_progress(py, || admixture::admixture_em(data, s[0], s[1], opts))?;
     let d = PyDict::new(py);
     d.set_item("q", to_py_arr2(py, res.q, res.n_samples, res.k)?)?;
     d.set_item("f", to_py_arr2(py, res.f, res.n_variants, res.k)?)?;
@@ -2320,9 +2700,9 @@ fn py_ancibd_hap<'py>(
         min_cm,
         min_snps,
     };
-    let segs = py
-        .detach(move || ancibd::ancibd_hap(&hp, &pos, &cm, af_vec.as_deref(), n_samples, opts))
-        .map_err(py_err)?;
+    let segs = run_with_progress(py, || {
+        ancibd::ancibd_hap(&hp, &pos, &cm, af_vec.as_deref(), n_samples, opts)
+    })?;
     let out = PyList::empty(py);
     for seg in segs {
         let d = PyDict::new(py);
@@ -2384,9 +2764,9 @@ fn py_ancibd_gp<'py>(
         min_cm,
         min_snps,
     };
-    let segs = py
-        .detach(move || ancibd::ancibd_gp(&gp_vec, &pos, &cm, af_vec.as_deref(), n_samples, opts))
-        .map_err(py_err)?;
+    let segs = run_with_progress(py, || {
+        ancibd::ancibd_gp(&gp_vec, &pos, &cm, af_vec.as_deref(), n_samples, opts)
+    })?;
     let out = PyList::empty(py);
     for seg in segs {
         let d = PyDict::new(py);
@@ -2459,10 +2839,8 @@ fn py_pmr_pseudohaploid<'py>(
     calls: PyReadonlyArray2<'py, i8>,
 ) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<u64>>)> {
     let s = calls.shape();
-    let data = calls.as_slice()?.to_vec();
-    let (pmr, cnt) = py
-        .detach(move || adna::pmr_pseudohaploid(&data, s[0], s[1]))
-        .map_err(py_err)?;
+    let data = calls.as_slice()?;
+    let (pmr, cnt) = run_with_progress(py, || adna::pmr_pseudohaploid(data, s[0], s[1]))?;
     Ok((pmr.into_pyarray(py), cnt.into_pyarray(py)))
 }
 
@@ -2952,6 +3330,8 @@ fn helixx(m: &Bound<'_, PyModule>) -> PyResult<()> {
         py_prs_ct_tune,
         py_prs_ridge_estimate,
         py_read_pgen_dosages,
+        py_set_progress,
+        py_get_progress,
     );
     Ok(())
 }

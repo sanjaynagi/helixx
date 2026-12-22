@@ -153,6 +153,7 @@ pub fn moving_garud_h(
     }
     let t = transpose(haplotypes, n_variants, n_haplotypes);
     let n_win = (n_variants - size) / step + 1;
+    let pb = crate::progress::Task::bar(n_win as u64, "moving_garud_h", "windows");
     #[cfg(feature = "parallel")]
     if n_win >= 16 {
         use rayon::prelude::*;
@@ -176,6 +177,7 @@ pub fn moving_garud_h(
                         counts,
                         freqs,
                     );
+                    pb.inc(1);
                     Garud {
                         h1,
                         h12,
@@ -201,6 +203,7 @@ pub fn moving_garud_h(
             &mut counts,
             &mut freqs,
         );
+        pb.inc(1);
         out.push(Garud {
             h1,
             h12,
@@ -258,6 +261,7 @@ pub fn moving_garud_g(
     }
     let t = transpose(dosages, n_variants, n_samples);
     let n_win = (n_variants - size) / step + 1;
+    let pb = crate::progress::Task::bar(n_win as u64, "moving_garud_g", "windows");
     #[cfg(feature = "parallel")]
     if n_win >= 16 {
         use rayon::prelude::*;
@@ -281,6 +285,7 @@ pub fn moving_garud_g(
                         counts,
                         freqs,
                     );
+                    pb.inc(1);
                     GarudG {
                         g1,
                         g12,
@@ -306,6 +311,7 @@ pub fn moving_garud_g(
             &mut counts,
             &mut freqs,
         );
+        pb.inc(1);
         out.push(GarudG {
             g1,
             g12,
@@ -768,6 +774,7 @@ pub fn xpehh(
         return Err("missing calls are not supported by xpehh".into());
     }
     let gaps = compute_ihh_gaps(positions, options)?;
+    let _pb = crate::progress::Task::spinner("xpehh", "sites");
 
     let p1 = pack_binary(h1, n_variants, n_h1);
     let p2 = pack_binary(h2, n_variants, n_h2);
@@ -1298,6 +1305,7 @@ pub fn ihs(
     let (packed, words) = pack_binary(haplotypes, n_variants, n_haplotypes)
         .ok_or("ihs supports binary (0/1) haplotypes without missing calls")?;
     let gaps = compute_ihh_gaps(positions, options)?;
+    let _pb = crate::progress::Task::spinner("ihs", "sites");
 
     #[cfg(feature = "parallel")]
     let ((f0, f1), (b0, b1)) = rayon::join(
@@ -1365,6 +1373,7 @@ pub fn nsl(haplotypes: &[i8], n_variants: usize, n_haplotypes: usize) -> Result<
     validate_matrix(haplotypes, n_variants, n_haplotypes)?;
     let (packed, words) = pack_binary(haplotypes, n_variants, n_haplotypes)
         .ok_or("nsl supports binary (0/1) haplotypes without missing calls")?;
+    let _pb = crate::progress::Task::spinner("nsl", "sites");
 
     #[cfg(feature = "parallel")]
     let ((f0, f1), (b0, b1)) = rayon::join(
@@ -1396,6 +1405,7 @@ pub fn xpnsl(
         .ok_or("xpnsl supports binary (0/1) haplotypes without missing calls")?;
     let (p2, w2) = pack_binary(h2, n_variants, n_h2)
         .ok_or("xpnsl supports binary (0/1) haplotypes without missing calls")?;
+    let _pb = crate::progress::Task::spinner("xpnsl", "sites");
 
     #[cfg(feature = "parallel")]
     let ((f1, b1), (f2, b2)) = rayon::join(

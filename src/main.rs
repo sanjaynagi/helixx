@@ -12,6 +12,7 @@ use helixx::{
     pca::{self, Scaler},
     pgen::PgenDataset,
     plink::{PlinkDataset, PlinkOptions},
+    progress::{self, Config as ProgressConfig, Mode as ProgressMode, Task},
     roh::{self, RohOptions},
     statgen,
     tskit::{StatMode, TreeSequence},
@@ -58,6 +59,8 @@ COMMON OPTIONS:
   --filter pass|all            Variant filter policy (default: all)
   --format tsv|json            Output format (default: tsv)
   --threads <n>                Worker threads (default: 1)
+  --progress auto|always|never Progress bars/spinners on stderr (default: auto)
+  --quiet, -q                  Disable progress output (alias for --progress never)
   --help, -h                   Show this help message
 
 COMMAND OPTIONS:
@@ -96,6 +99,7 @@ impl Args {
                     if matches!(
                         k,
                         "help"
+                            | "quiet"
                             | "merge"
                             | "no-ibd2"
                             | "phased"
@@ -118,7 +122,14 @@ impl Args {
                     }
                 } else if matches!(
                     name,
-                    "help" | "merge" | "no-ibd2" | "phased" | "logistic" | "firth" | "impute-mean"
+                    "help"
+                        | "quiet"
+                        | "merge"
+                        | "no-ibd2"
+                        | "phased"
+                        | "logistic"
+                        | "firth"
+                        | "impute-mean"
                 ) {
                     out.bools.push(name.to_owned());
                 } else {
@@ -130,6 +141,8 @@ impl Args {
                 }
             } else if tok == "-h" {
                 out.bools.push("help".to_owned());
+            } else if tok == "-q" {
+                out.bools.push("quiet".to_owned());
             } else {
                 out.positional.push(tok.to_owned());
             }
@@ -286,6 +299,7 @@ fn load_dosages_any(input: &str, args: &Args) -> Result<DosageBlock> {
         .map(Callable::Intervals)
         .unwrap_or(Callable::All);
     callable.validate()?;
+    let _pb = Task::spinner(format!("load ({contig})"), "variants");
 
     match detect_format(input) {
         InputFormat::Plink => PlinkDataset::open(input)?.load_dosages(
@@ -1495,6 +1509,22 @@ fn run() -> Result<()> {
     if threads == 0 {
         return Err("--threads must be >= 1".into());
     }
+    let mut pcfg = progress::get_config();
+    if args.has("quiet") {
+        pcfg.mode = ProgressMode::Never;
+    } else if let Some(p) = args.get("progress") {
+        pcfg.mode = match p {
+            "auto" => ProgressMode::Auto,
+            "always" => ProgressMode::Always,
+            "never" => ProgressMode::Never,
+            other => {
+                return Err(
+                    format!("invalid --progress {other}; expected auto, always, or never").into(),
+                );
+            }
+        };
+    }
+    progress::set_config(ProgressConfig { ..pcfg });
     let _ = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .build_global();

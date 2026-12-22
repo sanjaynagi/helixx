@@ -246,6 +246,7 @@ pub fn pc_relate(
     }
 
     // Build design matrix rows: [1.0, pc_0, ..., pc_{K-1}] of width m = n_pcs + 1.
+    let _pb = crate::progress::Task::spinner("pc_relate", "pairs");
     let m = n_pcs + 1;
     let mut design = vec![1.0f64; n_samples * m];
     for s in 0..n_samples {

@@ -14,12 +14,14 @@ parallel = ["dep:rayon"]
 gzip = ["dep:flate2"]
 vcz = ["parallel", "dep:zarrs", "dep:blosc-src", "dep:serde_json"]
 cloud = ["vcz", "dep:ureq"]
-cli = ["parallel", "vcz", "gzip", "cloud"]
-python = ["vcz", "gzip", "cloud", "dep:pyo3", "dep:numpy"]
+cli = ["parallel", "vcz", "gzip", "cloud", "progress"]
+python = ["vcz", "gzip", "cloud", "progress", "dep:pyo3", "dep:numpy"]
+progress = ["dep:indicatif"]
 
 [dependencies]
 blosc-src = {version = "0.3.9", features = ["snappy","lz4","zlib","zstd"], optional = true}
 flate2 = {version = "1.1", optional = true, default-features = false, features = ["zlib-rs"]}
+indicatif = {version = "0.17", optional = true}
 numpy = {version = "0.30", optional = true}
 pyo3 = {version = "0.30", features = ["extension-module", "abi3-py310"], optional = true}
 serde_json = {version = "1", optional = true}

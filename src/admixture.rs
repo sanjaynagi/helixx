@@ -1561,6 +1561,11 @@ pub fn admixture_em(
     let mut converged = false;
     let mut iters = 0usize;
     let mut final_ll = f64::NEG_INFINITY;
+    let pb = crate::progress::Task::bar(
+        options.max_iter as u64,
+        format!("admixture_em (K={k})"),
+        "iters",
+    );
 
     if options.accelerate && k > 1 {
         let mut q1 = vec![0.0f64; nk_s];
@@ -1636,6 +1641,7 @@ pub fn admixture_em(
                 std::mem::swap(&mut f, &mut f2);
                 final_ll = ll2;
             }
+            pb.inc(1);
             if (final_ll - ll0).abs() < options.tol {
                 converged = true;
                 break;
@@ -1656,6 +1662,7 @@ pub fn admixture_em(
             std::mem::swap(&mut f, &mut fn_);
             let ll_cur = eval_ll(dosages, n_variants, n_samples, k, &q, &f, &mut sc);
             final_ll = ll_cur;
+            pb.inc(1);
             if (ll_cur - ll_prev).abs() < options.tol {
                 converged = true;
                 break;

@@ -127,6 +127,7 @@ pub fn pmr_pseudohaploid(
     }
 
     // Pack sample-major `(n_samples, n_blocks)` bitboards in 64-SNP blocks.
+    let pb = crate::progress::Task::bar(pairs as u64, "pmr_pseudohaploid", "pairs");
     let nb = n_variants.div_ceil(64);
     let mut alt = vec![0u64; n_samples * nb];
     let mut valid = vec![0u64; n_samples * nb];
@@ -175,6 +176,7 @@ pub fn pmr_pseudohaploid(
             });
             c_row.push(called);
         }
+        pb.inc((n_samples - 1 - i) as u64);
         (p_row, c_row)
     };
 

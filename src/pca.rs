@@ -1669,6 +1669,7 @@ pub fn pca(
     if max_k > 512 {
         return randomized_pca(gn, n_variants, n_samples, n_components, 3, 42, scaler);
     }
+    let _pb = crate::progress::Task::spinner(format!("pca ({n_components} PCs)"), "samples");
     let (x, mean, std) = scale_matrix(gn, n_variants, n_samples, scaler)?;
 
     let (coords, components, singular_values, total_var) = if n_samples <= n_variants {
@@ -1796,6 +1797,7 @@ pub fn randomized_pca(
     if n_components == 0 || n_components > max_k {
         return Err("n_components must be in 1..=min(n_variants, n_samples)".into());
     }
+    let _pb = crate::progress::Task::spinner(format!("pca ({n_components} PCs)"), "samples");
     let (x, mean, std) = scale_matrix(gn, n_variants, n_samples, scaler)?;
     let l = (n_components + 10).min(max_k);
 

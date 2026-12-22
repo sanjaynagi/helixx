@@ -177,6 +177,7 @@ pub fn roh_mhmm(dosages: &[i8], positions: &[u64], options: RohOptions<'_>) -> R
         });
     }
 
+    let _pb = crate::progress::Task::spinner("roh_mhmm", "sites");
     let s = 1 + options.phet_nonroh.len();
     let mut het_p = Vec::with_capacity(s);
     het_p.push(options.phet_roh);

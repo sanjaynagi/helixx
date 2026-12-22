@@ -777,6 +777,7 @@ pub fn gwas_linear(
     };
 
     const CHUNK_V: usize = 64;
+    let pb = crate::progress::Task::bar(n_variants as u64, "gwas_linear", "variants");
     #[cfg(feature = "parallel")]
     if n_variants >= CHUNK_V {
         use rayon::prelude::*;
@@ -788,7 +789,10 @@ pub fn gwas_linear(
             .zip(af.par_chunks_mut(CHUNK_V))
             .enumerate()
             .try_for_each(|(ci, (((((bs, ses), ts), ps), ncs), afs))| {
-                eval_chunk(ci * CHUNK_V, bs, ses, ts, ps, ncs, afs)
+                let n = ncs.len() as u64;
+                eval_chunk(ci * CHUNK_V, bs, ses, ts, ps, ncs, afs)?;
+                pb.inc(n);
+                Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
             })?;
     } else {
         eval_chunk(
@@ -800,6 +804,7 @@ pub fn gwas_linear(
             &mut n_called,
             &mut af,
         )?;
+        pb.inc(n_variants as u64);
     }
     #[cfg(not(feature = "parallel"))]
     {
@@ -813,6 +818,7 @@ pub fn gwas_linear(
             &mut n_called,
             &mut af,
         )?;
+        pb.inc(n_variants as u64);
     }
 
     Ok(GwasLinearResult {
@@ -1214,6 +1220,7 @@ pub fn gwas_logistic(
         Ok((b, se, z, p, called, af, used_firth))
     };
 
+    let pb = crate::progress::Task::bar(n_variants as u64, "gwas_logistic", "variants");
     #[cfg(feature = "parallel")]
     let per_var: Vec<_> = if n_variants >= 32 {
         use rayon::prelude::*;
@@ -1221,20 +1228,32 @@ pub fn gwas_logistic(
             .into_par_iter()
             .map_init(
                 || VariantLogisticScratch::new(n_samples, m_max),
-                |sc, v| eval_variant(v, sc),
+                |sc, v| {
+                    let r = eval_variant(v, sc);
+                    pb.inc(1);
+                    r
+                },
             )
             .collect::<Result<Vec<_>>>()?
     } else {
         let mut sc = VariantLogisticScratch::new(n_samples, m_max);
         (0..n_variants)
-            .map(|v| eval_variant(v, &mut sc))
+            .map(|v| {
+                let r = eval_variant(v, &mut sc);
+                pb.inc(1);
+                r
+            })
             .collect::<Result<Vec<_>>>()?
     };
     #[cfg(not(feature = "parallel"))]
     let per_var: Vec<_> = {
         let mut sc = VariantLogisticScratch::new(n_samples, m_max);
         (0..n_variants)
-            .map(|v| eval_variant(v, &mut sc))
+            .map(|v| {
+                let r = eval_variant(v, &mut sc);
+                pb.inc(1);
+                r
+            })
             .collect::<Result<Vec<_>>>()?
     };
 

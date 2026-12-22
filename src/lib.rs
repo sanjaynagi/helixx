@@ -15,6 +15,7 @@ pub mod pc_relate;
 pub mod pca;
 pub mod pgen;
 pub mod plink;
+pub mod progress;
 pub mod prs;
 #[cfg(feature = "python")]
 mod python;

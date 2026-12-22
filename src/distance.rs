@@ -164,6 +164,7 @@ pub fn pairwise_distance(
     if pairs == 0 {
         return Ok(Vec::new());
     }
+    let pb = crate::progress::Task::bar(pairs as u64, "pairwise_distance", "pairs");
     let t = transpose_samples(x, n_variants, n_samples);
 
     #[cfg(feature = "parallel")]
@@ -173,12 +174,14 @@ pub fn pairwise_distance(
             .into_par_iter()
             .map(|i| {
                 let a = &t[i * n_variants..(i + 1) * n_variants];
-                ((i + 1)..n_samples)
+                let row: Vec<f64> = ((i + 1)..n_samples)
                     .map(|j| {
                         let b = &t[j * n_variants..(j + 1) * n_variants];
                         dist_pair(a, b, metric)
                     })
-                    .collect()
+                    .collect();
+                pb.inc((n_samples - 1 - i) as u64);
+                row
             })
             .collect();
         return Ok(rows.into_iter().flatten().collect());
@@ -191,6 +194,7 @@ pub fn pairwise_distance(
             let b = &t[j * n_variants..(j + 1) * n_variants];
             out.push(dist_pair(a, b, metric));
         }
+        pb.inc(n_samples.saturating_sub(i + 1) as u64);
     }
     Ok(out)
 }
@@ -379,6 +383,7 @@ pub fn grm(
     if dosages.len() != expected || n_samples == 0 || n_variants == 0 {
         return Err("invalid dosage matrix shape for GRM".into());
     }
+    let _pb = crate::progress::Task::spinner("grm", "sites");
     type GrmRowScan = (usize, f64, f64, f64, bool);
     let scan_row = |v: usize| -> Result<Option<GrmRowScan>> {
         let row = &dosages[v * n_samples..(v + 1) * n_samples];
@@ -624,6 +629,7 @@ pub fn king_kinship(dosages: &[i8], n_variants: usize, n_samples: usize) -> Resu
     if pairs == 0 {
         return Ok(Vec::new());
     }
+    let pb = crate::progress::Task::bar(pairs as u64, "king_kinship", "pairs");
     let n_blocks = n_variants.div_ceil(64);
     let last_mask = if n_variants.is_multiple_of(64) {
         u64::MAX
@@ -726,7 +732,11 @@ pub fn king_kinship(dosages: &[i8], n_variants: usize, n_samples: usize) -> Resu
         use rayon::prelude::*;
         let rows: Vec<Vec<f64>> = (0..n_samples.saturating_sub(1))
             .into_par_iter()
-            .map(|i| ((i + 1)..n_samples).map(|j| compute_pair(i, j)).collect())
+            .map(|i| {
+                let row: Vec<f64> = ((i + 1)..n_samples).map(|j| compute_pair(i, j)).collect();
+                pb.inc((n_samples - 1 - i) as u64);
+                row
+            })
             .collect();
         return Ok(rows.into_iter().flatten().collect());
     }
@@ -736,6 +746,7 @@ pub fn king_kinship(dosages: &[i8], n_variants: usize, n_samples: usize) -> Resu
         for j in (i + 1)..n_samples {
             out.push(compute_pair(i, j));
         }
+        pb.inc(n_samples.saturating_sub(i + 1) as u64);
     }
     Ok(out)
 }

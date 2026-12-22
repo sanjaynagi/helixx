@@ -703,6 +703,9 @@ pub fn ancibd_hap(
     let prior = stationary_prior(&options);
     let packed = pack_hap_sample_major(hap_probs, &af_vec, n_samples, options.error_rate);
 
+    let total_pairs = n_samples.saturating_mul(n_samples.saturating_sub(1)) / 2;
+    let pb = crate::progress::Task::bar(total_pairs as u64, "ancibd_hap", "pairs");
+
     let run_i = |i: usize| -> Vec<AncIbdSegment> {
         let mut alpha = vec![[0.0f64; 5]; nv];
         let mut emit = vec![[0.0f64; 4]; nv];
@@ -725,6 +728,7 @@ pub fn ancibd_hap(
                 call_segments(i, j, &post, positions, map_cm, &options, &mut local);
             }
         }
+        pb.inc((n_samples - 1 - i) as u64);
         local
     };
 
@@ -769,6 +773,9 @@ pub fn ancibd_gp(
     let prior = stationary_prior(&options);
     let packed = pack_gp_sample_major(gp, &af_vec, n_samples, options.error_rate);
 
+    let total_pairs = n_samples.saturating_mul(n_samples.saturating_sub(1)) / 2;
+    let pb = crate::progress::Task::bar(total_pairs as u64, "ancibd_gp", "pairs");
+
     let run_i = |i: usize| -> Vec<AncIbdSegment> {
         let mut alpha = vec![[0.0f64; 5]; nv];
         let mut emit = vec![0.0f64; nv];
@@ -791,6 +798,7 @@ pub fn ancibd_gp(
                 call_segments(i, j, &post, positions, map_cm, &options, &mut local);
             }
         }
+        pb.inc((n_samples - 1 - i) as u64);
         local
     };
 

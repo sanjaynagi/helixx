@@ -695,9 +695,15 @@ impl Dataset {
         let mut prev = 0;
         let mut retained = 0;
         metrics.setup_time = started.elapsed();
+        let pb = crate::progress::Task::bar(
+            chunks.max(1) as u64,
+            format!("vcz scan ({}, {}t)", q.contig, workers),
+            "chunks",
+        );
         let mut reduce = |block: &Block| -> Result<()> {
             let t = Instant::now();
             metrics.candidate_chunks += 1;
+            pb.inc(1);
             let m = &block.metrics;
             metrics.bytes_read += m.bytes_read;
             metrics.genotype_chunks += m.genotype_chunks;

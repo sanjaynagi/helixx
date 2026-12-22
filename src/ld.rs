@@ -811,6 +811,7 @@ pub fn locate_unlinked(
     if n_samples == 0 {
         return Ok(vec![true; n_variants]);
     }
+    let pb = crate::progress::Task::bar(n_variants as u64, "locate_unlinked", "variants");
     // Bitboard fast path for diploid dosages: avoids O(V*N) f64 matrix allocation and
     // skips pairs `(i, j)` already checked in the previous overlapping window (`j < prev_stop`).
     if let Some(bb) = DosageBitboards::try_pack(dosages, n_variants, n_samples) {
@@ -850,6 +851,7 @@ pub fn locate_unlinked(
                     }
                 }
             }
+            pb.set_position(stop as u64);
             if stop == n_variants {
                 break;
             }
@@ -1206,11 +1208,13 @@ pub fn phased_ld_matrix(
             pairs
         ]);
     }
+    let pb = crate::progress::Task::bar(pairs as u64, "phased_ld_matrix", "pairs");
     let row_fn = |i: usize| -> Vec<PhasedLd> {
         let mut row = Vec::with_capacity(n_variants - i - 1);
         for j in (i + 1)..n_variants {
             row.push(bb.pair(i, j));
         }
+        pb.inc((n_variants - 1 - i) as u64);
         row
     };
     #[cfg(feature = "parallel")]
@@ -1240,6 +1244,7 @@ pub fn phased_bounded_ld(
         return Err("positions must be sorted ascending".into());
     }
     let bb = HaplotypeBitboards::pack(haplotypes, n_variants, n_haplotypes)?;
+    let pb = crate::progress::Task::bar(n_variants as u64, "phased_bounded_ld", "variants");
     let row_fn = |i: usize| -> Vec<PhasedLdPair> {
         let pi = positions[i];
         let mut local = Vec::new();
@@ -1258,6 +1263,7 @@ pub fn phased_bounded_ld(
                 });
             }
         }
+        pb.inc(1);
         local
     };
     #[cfg(feature = "parallel")]
@@ -1290,6 +1296,7 @@ pub fn phased_ld_decay(
         return Err("positions must be sorted ascending".into());
     }
     let bb = HaplotypeBitboards::pack(haplotypes, n_variants, n_haplotypes)?;
+    let pb = crate::progress::Task::bar(n_variants as u64, "phased_ld_decay", "variants");
     let n_bins = (max_distance / bin_size) as usize + 1;
     let fold_range = |start_i: usize, end_i: usize| -> (Vec<u64>, Vec<f64>, Vec<f64>) {
         let mut counts = vec![0u64; n_bins];
@@ -1313,6 +1320,7 @@ pub fn phased_ld_decay(
                 }
             }
         }
+        pb.inc((end_i - start_i) as u64);
         (counts, sum_r2, sum_dp)
     };
     #[cfg(feature = "parallel")]

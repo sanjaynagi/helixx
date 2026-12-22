@@ -397,6 +397,9 @@ pub fn find_ibd(
     #[cfg(target_arch = "x86_64")]
     let use_popcnt = is_x86_feature_detected!("popcnt");
 
+    let total_pairs = n_samples.saturating_mul(n_samples.saturating_sub(1)) / 2;
+    let pb = crate::progress::Task::bar(total_pairs as u64, "find_ibd", "pairs");
+
     let scan_i = |i: usize| -> Vec<IbdSegment> {
         let mut local = Vec::new();
         for j in (i + 1)..n_samples {
@@ -432,6 +435,7 @@ pub fn find_ibd(
                 );
             }
         }
+        pb.inc((n_samples - 1 - i) as u64);
         local
     };
 
