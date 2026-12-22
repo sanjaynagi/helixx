@@ -4,6 +4,7 @@ pub mod bcf;
 mod bitboard;
 pub mod distance;
 pub mod genotype;
+pub mod gwas;
 pub mod ibis;
 pub mod intervals;
 pub mod io;
@@ -16,6 +17,7 @@ mod python;
 pub mod roh;
 pub mod selection;
 pub mod sfs;
+pub mod statgen;
 pub mod tskit;
 pub mod vcf;
 #[cfg(feature = "vcz")]

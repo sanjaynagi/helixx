@@ -305,6 +305,29 @@ Measured via Python binding (`helixx.phased_ld_matrix`, computing `D`, `D'`, `r`
 | --- | ---: | ---: | ---: | ---: |
 | `phased_ld_matrix` (`500 × 400` haps) | **1.237** | 46.778 | **37.8×** | `1.78e-7` |
 
+## Head-to-head vs `sgkit 0.10.0` & Phase 10a statistical genetics (Apple M4)
+
+Measured via [scripts/bench_sgkit.py](scripts/bench_sgkit.py) (`synchronous` Dask scheduler for `1t`/in-mem, `threads` for `4t`; median ms after warm-up).
+
+| Workload | `helixx` ms | `sgkit 0.10.0` ms | Speedup | Notes |
+| --- | ---: | ---: | ---: | --- |
+| VCZ `100k × 1k` `div+dxy+Fst` (1t) | **92.995** | 765.920 | **8.2×** | 100M genos from disk |
+| VCZ `100k × 1k` `div+dxy+Fst` (4t) | **27.431** | 261.579 | **9.5×** | 100M genos from disk |
+| `Tajimas_D` (win 100/10) | **0.017** | 20.294 | **1,220.7×** | in-mem (incl. Dask overhead) |
+| `pbs` (win 50/10, 3 pops) | **0.046** | 5.506 | **119.9×** | in-mem (incl. Dask overhead) |
+| `ld_matrix` (`200 × 200`) | **0.155** | 8.645 | **55.9×** | all pairs |
+| `observed_heterozygosity` | **0.138** | 3.911 | **28.2×** | in-mem |
+| `ld_prune` (`200 × 200`, thr=0.2) | **0.482** | 9.546 | **19.8×** | window=200 |
+| `Garud_H` (win 100/20, 400 haps) | **0.642** | 10.571 | **16.5×** | in-mem |
+| `gwas_linear` (`5k × 500`, 2 traits, 3 covs, 4t) | **1.70** | 22.76 | **13.4×** | `|Δβ|=5.0e-16`, `|Δp|=3.5e-11` |
+| `gwas_linear` (`20k × 1k`, 2 traits, 5 covs, 4t) | **12.20** | 92.16 | **7.6×** | 20M genos, multi-trait FWL |
+| `pc_relate` (`2k × 200`, 2 PCs) | **5.128** | 29.449 | **5.7×** | `|Δphi|=4.3e-14` |
+| `pca` (10 PCs, `tsqr`) | **7.856** | 33.674 | **4.3×** | `2k × 200` |
+| `genomic_relationship` (VanRaden) | **1.227** | 2.864 | **2.3×** | `2k × 200`, `|Δg|=8.9e-15` |
+| `hardy_weinberg` vs `F_IS` (approx) | **1.221** | 1.859 | **1.5×** | `2k × 200` |
+
+`gwas_linear` also matched exact NumPy `lstsq` + SciPy `stats.t.sf` to `|Δβ| = 2.5e-16`, `|ΔSE| = 1.4e-17`, `|Δp| = 4.4e-13`; `gwas_logistic` matched NumPy IRLS to `|Δβ| = 0.0e+00`, with automatic Firth penalised likelihood fallback on complete separation.
+
 ## Environment and limits
 
 Apple M4, macOS 26.5.2, Rust 1.100.1 (aarch64, Cargo release defaults), Python 3.12, scikit-allel 1.3.13, bio2zarr 0.2.1. Cross-compilation for `x86_64-apple-darwin` passed (`cargo check --locked --release --target x86_64-apple-darwin --all-targets`), but x86-64 runtime execution has not been verified on this host (no Rosetta/x86-64 hardware or Docker). See [reproduction commands](README.md), [Cargo.lock](Cargo.lock) and [Python versions](scripts/requirements.txt). Both comparisons use warm local storage. Worker settings do not guarantee equal CPU utilisation. Cold caches, broad hardware coverage, very wide cohorts, and a public redistributable real-data store remain Phase 4 release checks.

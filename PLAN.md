@@ -152,7 +152,10 @@ Establish the Python and decode-only baselines in milestone 1. If the reader alo
 
 ### 10. Modular statistical genetics (`statgen`) expansion
 Keep core streaming I/O and `--no-default-features` lightweight while growing into a unified population + statistical genetics platform (opt-in feature or sibling workspace crate):
-- **Biobank I/O & continuous dosages**: PLINK 2 `.pgen`/`.pvar`/`.psam`, BGEN v1.2/v1.3, continuous dosage/genotype probability (`DS`/`GP`) support, and filtered store/Arrow/Parquet export.
-- **QC & pedigree tooling**: Ti/Tv ratio, sex check, Mendelian errors, and maximal unrelated set pruning from KING/PC-Relate (`--king-cutoff`).
-- **Structure & inference**: reference PCA projection (`transform`), fast `ADMIXTURE`-style NMF/EM ancestry, and streaming `f4`/D-statistic block-jackknife tables.
-- **Association & fine-mapping**: linear/logistic/Firth GWAS (`--glm`-style), Haseman–Elston heritability & LMM association (reusing `grm` + `pca`), sparse windowed LD matrices / LD scores, clumping & PRS, and gene-level rare-variant burden/SKAT tests (using `src/intervals.rs`).
+- **Phase 10a (Complete)**:
+  - [x] **Linear & logistic/Firth GWAS** (`src/gwas.rs`): exact multi-trait FWL linear regression (`gwas_linear`, **7.6–13.4×** faster than `sgkit.gwas_linear_regression`, `|Δβ| = 5.0e-16`), IRLS binary logistic regression (`gwas_logistic`) with automatic Firth penalised likelihood fallback, self-contained exact `t`/`z` p-values, and `lambda_gc`.
+  - [x] **Maximal unrelated pruning** (`statgen::maximal_independent_set` / `unrelated_from_pairs`, `--king-cutoff` / `sgkit.maximal_independent_set`).
+  - [x] **Polygenic risk scoring** (`statgen::prs_score`, `--score`, optional mean imputation) and **greedy LD clumping** (`statgen::ld_clump`, `--clump` over dosage or phased LD pairs).
+  - [x] Wired into `helixx` CLI (`gwas`, `unrelated`, `score`, `clump`) and PyO3 Python bindings (`py.detach`).
+- **Phase 10b — Biobank I/O & rare-variant tests**: PLINK 2 `.pgen`/`.pvar`/`.psam`, BGEN v1.2/v1.3, continuous dosage/genotype probability (`DS`/`GP`) support, filtered store/Arrow/Parquet export, sparse windowed LD matrices / LD scores, and gene-level rare-variant burden/SKAT/ACAT tests (using `src/intervals.rs`).
+- **Phase 10c — Heritability, mixed models & pedigree QC**: Haseman–Elston (`HE`) regression (reusing `grm`), whole-genome ridge regression (`REGENIE` Step 1+2 / `sgkit.regenie`), Ti/Tv + sex check + Mendelian error checking, fast `ADMIXTURE`-style NMF/EM ancestry, and streaming `f4`/D-statistic block-jackknife tables.

@@ -3,7 +3,7 @@ use crate::{
     Callable, Counts, Region, Window, admixture,
     bcf::{BcfDataset, BcfOptions},
     distance::{self, GrmMethod, Metric},
-    genotype,
+    genotype, gwas,
     ibis::{self, IbdKind, IbisOptions},
     intervals,
     io::{DosageBlock, Filter, QcSummary, Query, RegionQuery},
@@ -12,7 +12,7 @@ use crate::{
     plink::{PlinkDataset, PlinkOptions, PlinkOrder},
     roh::{self, RohOptions},
     selection::{self, XpehhOptions},
-    sfs,
+    sfs, statgen,
     tskit::{StatMode, TreeSequence},
     vcf::{VcfDataset, VcfOptions},
     vcz::{Dataset, Options},
@@ -2018,6 +2018,167 @@ fn py_read_gff<'py>(
     Ok(out)
 }
 
+#[pyfunction]
+#[pyo3(name = "gwas_linear", signature = (dosages, y, covars=None))]
+fn py_gwas_linear<'py>(
+    py: Python<'py>,
+    dosages: PyReadonlyArray2<'py, i8>,
+    y: PyReadonlyArray2<'py, f64>,
+    covars: Option<PyReadonlyArray2<'py, f64>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let gs = dosages.shape();
+    let ys = y.shape();
+    let g_data = dosages.as_slice()?;
+    let y_data = y.as_slice()?;
+    let c_pair = match &covars {
+        Some(c) => Some((c.as_slice()?, c.shape()[1])),
+        None => None,
+    };
+    let res = py
+        .detach(|| {
+            gwas::gwas_linear(
+                g_data,
+                gs[0],
+                gs[1],
+                y_data,
+                ys[1],
+                c_pair.map(|(s, _)| s),
+                c_pair.map(|(_, k)| k).unwrap_or(0),
+            )
+        })
+        .map_err(py_err)?;
+    let d = PyDict::new(py);
+    d.set_item("df_complete", res.df_complete)?;
+    d.set_item(
+        "beta",
+        to_py_arr2(py, res.beta, res.n_variants, res.n_traits)?,
+    )?;
+    d.set_item("se", to_py_arr2(py, res.se, res.n_variants, res.n_traits)?)?;
+    d.set_item(
+        "t_stat",
+        to_py_arr2(py, res.t_stat, res.n_variants, res.n_traits)?,
+    )?;
+    d.set_item(
+        "p_value",
+        to_py_arr2(py, res.p_value, res.n_variants, res.n_traits)?,
+    )?;
+    d.set_item("n_called", res.n_called.into_pyarray(py))?;
+    d.set_item("af", res.af.into_pyarray(py))?;
+    Ok(d)
+}
+
+#[pyfunction]
+#[pyo3(name = "gwas_logistic", signature = (dosages, y, covars=None, always_firth=false))]
+fn py_gwas_logistic<'py>(
+    py: Python<'py>,
+    dosages: PyReadonlyArray2<'py, i8>,
+    y: PyReadonlyArray1<'py, f64>,
+    covars: Option<PyReadonlyArray2<'py, f64>>,
+    always_firth: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let gs = dosages.shape();
+    let g_data = dosages.as_slice()?;
+    let y_data = y.as_slice()?;
+    let c_pair = match &covars {
+        Some(c) => Some((c.as_slice()?, c.shape()[1])),
+        None => None,
+    };
+    let res = py
+        .detach(|| {
+            gwas::gwas_logistic(
+                g_data,
+                gs[0],
+                gs[1],
+                y_data,
+                c_pair.map(|(s, _)| s),
+                c_pair.map(|(_, k)| k).unwrap_or(0),
+                always_firth,
+            )
+        })
+        .map_err(py_err)?;
+    let d = PyDict::new(py);
+    d.set_item("beta", res.beta.into_pyarray(py))?;
+    d.set_item("se", res.se.into_pyarray(py))?;
+    d.set_item("z_stat", res.z_stat.into_pyarray(py))?;
+    d.set_item("p_value", res.p_value.into_pyarray(py))?;
+    d.set_item("n_called", res.n_called.into_pyarray(py))?;
+    d.set_item("af", res.af.into_pyarray(py))?;
+    d.set_item("firth_used", res.firth_used.into_pyarray(py))?;
+    Ok(d)
+}
+
+#[pyfunction]
+#[pyo3(name = "maximal_independent_set")]
+fn py_maximal_independent_set<'py>(
+    py: Python<'py>,
+    n_samples: usize,
+    condensed_rel: PyReadonlyArray1<'py, f64>,
+    threshold: f64,
+) -> PyResult<Bound<'py, PyArray1<usize>>> {
+    let rel = condensed_rel.as_slice()?;
+    let keep = py
+        .detach(|| statgen::maximal_independent_set(n_samples, rel, threshold))
+        .map_err(py_err)?;
+    Ok(keep.into_pyarray(py))
+}
+
+#[pyfunction]
+#[pyo3(name = "prs_score", signature = (dosages, weights, impute_mean=true))]
+fn py_prs_score<'py>(
+    py: Python<'py>,
+    dosages: PyReadonlyArray2<'py, i8>,
+    weights: PyReadonlyArray1<'py, f64>,
+    impute_mean: bool,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let s = dosages.shape();
+    let d = dosages.as_slice()?;
+    let w = weights.as_slice()?;
+    let scores = py
+        .detach(|| statgen::prs_score(d, s[0], s[1], w, impute_mean))
+        .map_err(py_err)?;
+    Ok(scores.into_pyarray(py))
+}
+
+#[pyfunction]
+#[pyo3(name = "ld_clump", signature = (p_values, i_idx, j_idx, r2_vals, p1=5e-8, p2=1e-2, r2=0.1))]
+#[allow(clippy::too_many_arguments)]
+fn py_ld_clump<'py>(
+    py: Python<'py>,
+    p_values: PyReadonlyArray1<'py, f64>,
+    i_idx: PyReadonlyArray1<'py, usize>,
+    j_idx: PyReadonlyArray1<'py, usize>,
+    r2_vals: PyReadonlyArray1<'py, f64>,
+    p1: f64,
+    p2: f64,
+    r2: f64,
+) -> PyResult<Bound<'py, PyList>> {
+    let p = p_values.as_slice()?;
+    let ii = i_idx.as_slice()?;
+    let jj = j_idx.as_slice()?;
+    let rr = r2_vals.as_slice()?;
+    if ii.len() != jj.len() || ii.len() != rr.len() {
+        return Err(PyValueError::new_err("edge arrays must have equal length"));
+    }
+    let edges: Vec<(usize, usize, f64)> = ii
+        .iter()
+        .zip(jj)
+        .zip(rr)
+        .map(|((&i, &j), &v)| (i, j, v))
+        .collect();
+    let clumps = py
+        .detach(|| statgen::ld_clump(p, &edges, p1, p2, r2))
+        .map_err(py_err)?;
+    let out = PyList::empty(py);
+    for c in clumps {
+        let d = PyDict::new(py);
+        d.set_item("index", c.index)?;
+        d.set_item("p_value", c.p_value)?;
+        d.set_item("members", c.members)?;
+        out.append(d)?;
+    }
+    Ok(out)
+}
+
 #[pymodule]
 fn helixx(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTreeSequence>()?;
@@ -2091,6 +2252,11 @@ fn helixx(m: &Bound<'_, PyModule>) -> PyResult<()> {
         py_phased_ld_decay,
         py_read_bed,
         py_read_gff,
+        py_gwas_linear,
+        py_gwas_logistic,
+        py_maximal_independent_set,
+        py_prs_score,
+        py_ld_clump,
     );
     Ok(())
 }

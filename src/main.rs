@@ -3,6 +3,7 @@ use helixx::{
     Callable, Region, Result, Window,
     bcf::{BcfDataset, BcfOptions},
     distance::{self, GrmMethod},
+    gwas,
     ibis::{self, IbdKind, IbisOptions},
     intervals,
     io::{DosageBlock, Filter, Query, RegionQuery},
@@ -10,6 +11,7 @@ use helixx::{
     pca::{self, Scaler},
     plink::{PlinkDataset, PlinkOptions},
     roh::{self, RohOptions},
+    statgen,
     tskit::{StatMode, TreeSequence},
     vcf::{VcfDataset, VcfOptions},
     vcz::{self, Dataset as VczDataset},
@@ -34,6 +36,10 @@ COMMANDS:
   roh       <input>            Runs of homozygosity (roh_mhmm) for a sample
   tskit     <input.trees>      Direct tskit branch/site statistics
   intervals <file.bed|gff|gtf> Parse, filter, and merge genomic intervals
+  gwas      <input>            Linear (FWL) or logistic/Firth GWAS
+  unrelated <input>            Maximal unrelated sample set (KING cutoff)
+  score     <input>            Polygenic risk score (sum w_j * g_ij)
+  clump     <input>            Greedy p-value-guided LD clumping
 
 COMMON OPTIONS:
   --contig <name>              Contig/chromosome name (default: 1)
@@ -62,6 +68,10 @@ COMMAND OPTIONS:
   tskit:     --stat info|diversity|afs (default: info) --mode branch|site
              --pops <0,1;2,3> (semicolon-separated sample index sets)
   intervals: --merge
+  gwas:      --pheno <file> [--covar <file>] [--logistic] [--firth]
+  unrelated: --cutoff <f> (default: 0.0884)
+  score:     --weights <file> [--impute-mean]
+  clump:     --pvals <file> [--max-dist 250000] [--p1 5e-8] [--p2 1e-2] [--r2 0.1] [--phased]
 ";
 
 #[derive(Default)]
@@ -80,7 +90,10 @@ impl Args {
             if let Some(name) = tok.strip_prefix("--") {
                 if let Some((k, v)) = name.split_once('=') {
                     out.flags.insert(k.to_owned(), v.to_owned());
-                } else if matches!(name, "help" | "merge" | "no-ibd2" | "phased") {
+                } else if matches!(
+                    name,
+                    "help" | "merge" | "no-ibd2" | "phased" | "logistic" | "firth" | "impute-mean"
+                ) {
                     out.bools.push(name.to_owned());
                 } else {
                     let val = raw
@@ -1077,6 +1090,274 @@ fn run_intervals(input: &str, args: &Args) -> Result<()> {
     Ok(())
 }
 
+fn read_f64_table(path: &str) -> Result<(Vec<f64>, usize, usize)> {
+    let text = std::fs::read_to_string(path)?;
+    let mut vals = Vec::new();
+    let mut n_rows = 0usize;
+    let mut n_cols = 0usize;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let row: Vec<f64> = line
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                s.parse::<f64>()
+                    .map_err(|_| format!("invalid float `{s}` in {path}").into())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if n_rows == 0 {
+            n_cols = row.len();
+        } else if row.len() != n_cols {
+            return Err(format!("ragged table in {path} at row {}", n_rows + 1).into());
+        }
+        vals.extend(row);
+        n_rows += 1;
+    }
+    Ok((vals, n_rows, n_cols))
+}
+
+fn run_gwas(input: &str, args: &Args) -> Result<()> {
+    let block = load_dosages_any(input, args)?;
+    let pheno_path = args.get("pheno").ok_or("gwas requires --pheno <file>")?;
+    let (y, yr, yc) = read_f64_table(pheno_path)?;
+    if yr != block.n_samples {
+        return Err(format!(
+            "phenotype rows ({yr}) do not match n_samples ({})",
+            block.n_samples
+        )
+        .into());
+    }
+    let cov = if let Some(cp) = args.get("covar") {
+        let (c, cr, cc) = read_f64_table(cp)?;
+        if cr != block.n_samples {
+            return Err(format!(
+                "covariate rows ({cr}) do not match n_samples ({})",
+                block.n_samples
+            )
+            .into());
+        }
+        Some((c, cc))
+    } else {
+        None
+    };
+    let is_json = args.format()? == "json";
+    if args.has("logistic") {
+        if yc != 1 {
+            return Err("logistic GWAS expects a single binary phenotype column".into());
+        }
+        let res = gwas::gwas_logistic(
+            &block.dosages,
+            block.n_variants,
+            block.n_samples,
+            &y,
+            cov.as_ref().map(|(c, _)| c.as_slice()),
+            cov.as_ref().map(|(_, k)| *k).unwrap_or(0),
+            args.has("firth"),
+        )?;
+        if is_json {
+            let rows: Vec<Value> = (0..res.n_variants)
+                .map(|v| {
+                    json!({
+                        "pos": block.positions[v],
+                        "af": res.af[v],
+                        "n": res.n_called[v],
+                        "beta": res.beta[v],
+                        "se": res.se[v],
+                        "z": res.z_stat[v],
+                        "p": res.p_value[v],
+                        "firth": res.firth_used[v],
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&rows)?);
+        } else {
+            println!("pos\taf\tn\tbeta\tse\tz\tp\tfirth");
+            for v in 0..res.n_variants {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    block.positions[v],
+                    fmt_f64(res.af[v]),
+                    res.n_called[v],
+                    fmt_f64(res.beta[v]),
+                    fmt_f64(res.se[v]),
+                    fmt_f64(res.z_stat[v]),
+                    res.p_value[v],
+                    res.firth_used[v]
+                );
+            }
+        }
+    } else {
+        let res = gwas::gwas_linear(
+            &block.dosages,
+            block.n_variants,
+            block.n_samples,
+            &y,
+            yc,
+            cov.as_ref().map(|(c, _)| c.as_slice()),
+            cov.as_ref().map(|(_, k)| *k).unwrap_or(0),
+        )?;
+        if is_json {
+            let rows: Vec<Value> = (0..res.n_variants)
+                .map(|v| {
+                    json!({
+                        "pos": block.positions[v],
+                        "af": res.af[v],
+                        "n": res.n_called[v],
+                        "beta": &res.beta[v * yc..(v + 1) * yc],
+                        "se": &res.se[v * yc..(v + 1) * yc],
+                        "t": &res.t_stat[v * yc..(v + 1) * yc],
+                        "p": &res.p_value[v * yc..(v + 1) * yc],
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&rows)?);
+        } else {
+            println!("pos\ttrait\taf\tn\tbeta\tse\tt\tp");
+            for v in 0..res.n_variants {
+                for t in 0..yc {
+                    let idx = v * yc + t;
+                    println!(
+                        "{}\t{t}\t{}\t{}\t{}\t{}\t{}\t{}",
+                        block.positions[v],
+                        fmt_f64(res.af[v]),
+                        res.n_called[v],
+                        fmt_f64(res.beta[idx]),
+                        fmt_f64(res.se[idx]),
+                        fmt_f64(res.t_stat[idx]),
+                        res.p_value[idx]
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_unrelated(input: &str, args: &Args) -> Result<()> {
+    let block = load_dosages_any(input, args)?;
+    let cutoff = args.get_f64("cutoff", 0.0884)?;
+    let kin = distance::king_kinship(&block.dosages, block.n_variants, block.n_samples)?;
+    let keep = statgen::maximal_independent_set(block.n_samples, &kin, cutoff)?;
+    if args.format()? == "json" {
+        let ids: Vec<&str> = keep.iter().map(|&i| block.sample_ids[i].as_str()).collect();
+        println!("{}", serde_json::to_string_pretty(&ids)?);
+    } else {
+        println!("sample");
+        for i in keep {
+            println!("{}", block.sample_ids[i]);
+        }
+    }
+    Ok(())
+}
+
+fn run_score(input: &str, args: &Args) -> Result<()> {
+    let block = load_dosages_any(input, args)?;
+    let w_path = args
+        .get("weights")
+        .ok_or("score requires --weights <file>")?;
+    let (w, wr, wc) = read_f64_table(w_path)?;
+    if wc != 1 || wr != block.n_variants {
+        return Err(format!(
+            "weights must have {} rows x 1 column (got {wr}x{wc})",
+            block.n_variants
+        )
+        .into());
+    }
+    let scores = statgen::prs_score(
+        &block.dosages,
+        block.n_variants,
+        block.n_samples,
+        &w,
+        args.has("impute-mean"),
+    )?;
+    if args.format()? == "json" {
+        let rows: Vec<Value> = block
+            .sample_ids
+            .iter()
+            .zip(&scores)
+            .map(|(s, &sc)| json!({"sample": s, "score": sc}))
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+    } else {
+        println!("sample\tscore");
+        for (s, sc) in block.sample_ids.iter().zip(scores) {
+            println!("{s}\t{}", fmt_f64(sc));
+        }
+    }
+    Ok(())
+}
+
+fn run_clump(input: &str, args: &Args) -> Result<()> {
+    let block = load_dosages_any(input, args)?;
+    let p_path = args.get("pvals").ok_or("clump requires --pvals <file>")?;
+    let (pvals, pr, pc) = read_f64_table(p_path)?;
+    if pc != 1 || pr != block.n_variants {
+        return Err(format!(
+            "pvals must have {} rows x 1 column (got {pr}x{pc})",
+            block.n_variants
+        )
+        .into());
+    }
+    let max_dist = args.get_u64("max-dist", 250_000)?;
+    let p1 = args.get_f64("p1", 5e-8)?;
+    let p2 = args.get_f64("p2", 1e-2)?;
+    let r2 = args.get_f64("r2", 0.1)?;
+    let clumps = if args.has("phased") {
+        let pairs = ld::phased_bounded_ld(
+            &block.dosages,
+            &block.positions,
+            block.n_samples,
+            max_dist,
+            r2,
+        )?;
+        statgen::ld_clump_from_phased_pairs(&pvals, &pairs, p1, p2, r2)?
+    } else {
+        let pairs = ld::bounded_ld(
+            &block.dosages,
+            &block.positions,
+            block.n_samples,
+            max_dist,
+            r2,
+        )?;
+        statgen::ld_clump_from_dosage_pairs(&pvals, &pairs, p1, p2, r2)?
+    };
+    if args.format()? == "json" {
+        let rows: Vec<Value> = clumps
+            .iter()
+            .map(|c| {
+                json!({
+                    "index": c.index,
+                    "pos": block.positions[c.index],
+                    "p": c.p_value,
+                    "members": c.members,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+    } else {
+        println!("index\tpos\tp\tn_members\tmembers");
+        for c in clumps {
+            let mem: Vec<String> = c.members.iter().map(ToString::to_string).collect();
+            println!(
+                "{}\t{}\t{}\t{}\t{}",
+                c.index,
+                block.positions[c.index],
+                c.p_value,
+                c.members.len(),
+                if mem.is_empty() {
+                    ".".to_owned()
+                } else {
+                    mem.join(",")
+                }
+            );
+        }
+    }
+    Ok(())
+}
+
 fn run() -> Result<()> {
     let argv: Vec<String> = env::args().skip(1).collect();
     if argv.is_empty() || argv[0] == "--help" || argv[0] == "-h" {
@@ -1110,6 +1391,10 @@ fn run() -> Result<()> {
         "roh" => run_roh(input, &args),
         "tskit" => run_tskit(input, &args),
         "intervals" => run_intervals(input, &args),
+        "gwas" => run_gwas(input, &args),
+        "unrelated" => run_unrelated(input, &args),
+        "score" => run_score(input, &args),
+        "clump" => run_clump(input, &args),
         other => Err(format!("unknown command `{other}`; run `helixx --help`").into()),
     }
 }
