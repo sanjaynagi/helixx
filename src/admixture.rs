@@ -363,3 +363,361 @@ pub fn f4_ratio(
     }
     Ok(if den == 0.0 { f64::NAN } else { num / den })
 }
+
+const ADMIX_EPS: f64 = 1e-5;
+
+/// Configuration for ADMIXTURE-style model-based ancestry estimation
+/// (Alexander, Novembre & Lange 2009).
+#[derive(Debug, Clone, Copy)]
+pub struct AdmixtureOptions {
+    /// Number of ancestral populations (`K >= 1`).
+    pub k: usize,
+    /// Maximum EM (or SQUAREM) iterations.
+    pub max_iter: usize,
+    /// Log-likelihood convergence tolerance (`|ΔL| < tol`).
+    pub tol: f64,
+    /// Deterministic PRNG seed for `(Q, F)` initialisation.
+    pub seed: u64,
+    /// Enable SQUAREM-1 acceleration with monotone log-likelihood safeguard.
+    pub accelerate: bool,
+}
+
+impl Default for AdmixtureOptions {
+    fn default() -> Self {
+        Self {
+            k: 2,
+            max_iter: 200,
+            tol: 1e-4,
+            seed: 42,
+            accelerate: true,
+        }
+    }
+}
+
+/// Fitted ADMIXTURE ancestry proportions (`Q`) and ancestral allele frequencies (`F`).
+#[derive(Debug, Clone)]
+pub struct AdmixtureResult {
+    pub k: usize,
+    pub n_samples: usize,
+    pub n_variants: usize,
+    /// Row-major `(n_samples, k)` ancestry proportions (each row sums to 1).
+    pub q: Vec<f64>,
+    /// Row-major `(n_variants, k)` ancestral alternate-allele frequencies in `[1e-5, 1-1e-5]`.
+    pub f: Vec<f64>,
+    /// Final binomial log-likelihood (excluding constant `ln(2 choose g)`).
+    pub log_likelihood: f64,
+    pub iterations: usize,
+    pub converged: bool,
+}
+
+#[inline]
+fn next_u64(state: &mut u64) -> u64 {
+    *state = state
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    *state
+}
+
+#[inline]
+fn next_uniform(state: &mut u64) -> f64 {
+    ((next_u64(state) >> 11) as f64) / ((1u64 << 53) as f64)
+}
+
+#[inline]
+fn clamp_f(x: f64) -> f64 {
+    x.clamp(ADMIX_EPS, 1.0 - ADMIX_EPS)
+}
+
+fn project_simplex_rows(q: &mut [f64], k: usize) {
+    for row in q.chunks_exact_mut(k) {
+        let mut s = 0.0f64;
+        for x in row.iter_mut() {
+            *x = x.max(ADMIX_EPS);
+            s += *x;
+        }
+        let inv = 1.0 / s;
+        for x in row.iter_mut() {
+            *x *= inv;
+        }
+    }
+}
+
+/// Compute one exact ADMIXTURE EM step and the log-likelihood at the *input* `(q, f)`.
+fn em_step(
+    dosages: &[i8],
+    n_variants: usize,
+    n_samples: usize,
+    k: usize,
+    q: &[f64],
+    f: &[f64],
+) -> (Vec<f64>, Vec<f64>, f64) {
+    let process_range = |v_start: usize, v_end: usize| -> (Vec<f64>, Vec<f64>, f64) {
+        let mut f_part = vec![0.0f64; (v_end - v_start) * k];
+        let mut q_acc = vec![0.0f64; n_samples * k];
+        let mut ll = 0.0f64;
+        let mut num_f = vec![0.0f64; k];
+        let mut den_f = vec![0.0f64; k];
+
+        for v in v_start..v_end {
+            let row = &dosages[v * n_samples..(v + 1) * n_samples];
+            let f_row = &f[v * k..(v + 1) * k];
+            num_f.fill(0.0);
+            den_f.fill(0.0);
+
+            for (i, &g_raw) in row.iter().enumerate() {
+                if g_raw < 0 {
+                    continue;
+                }
+                let g = g_raw as f64;
+                let g_ref = 2.0 - g;
+                let q_row = &q[i * k..(i + 1) * k];
+                let mut p_ij = 0.0f64;
+                for c in 0..k {
+                    p_ij += q_row[c] * f_row[c];
+                }
+                let p = clamp_f(p_ij);
+                let r = 1.0 - p;
+                if g > 0.0 {
+                    ll += g * p.ln();
+                }
+                if g_ref > 0.0 {
+                    ll += g_ref * r.ln();
+                }
+                let inv_p = g / p;
+                let inv_r = g_ref / r;
+                let qa_row = &mut q_acc[i * k..(i + 1) * k];
+                for c in 0..k {
+                    let fk = f_row[c];
+                    let qk = q_row[c];
+                    let alt_w = qk * fk * inv_p;
+                    let ref_w = qk * (1.0 - fk) * inv_r;
+                    num_f[c] += alt_w;
+                    den_f[c] += alt_w + ref_w;
+                    qa_row[c] += alt_w + ref_w;
+                }
+            }
+            let out_f = &mut f_part[(v - v_start) * k..(v - v_start + 1) * k];
+            for c in 0..k {
+                out_f[c] = if den_f[c] > 0.0 {
+                    clamp_f(num_f[c] / den_f[c])
+                } else {
+                    f_row[c]
+                };
+            }
+        }
+        (q_acc, f_part, ll)
+    };
+
+    #[cfg(feature = "parallel")]
+    let (mut q_new, f_new, ll) = if n_variants >= 64 {
+        use rayon::prelude::*;
+        let chunk = 64usize;
+        let parts: Vec<_> = (0..n_variants.div_ceil(chunk))
+            .into_par_iter()
+            .map(|c| {
+                let s = c * chunk;
+                let e = (s + chunk).min(n_variants);
+                process_range(s, e)
+            })
+            .collect();
+        let mut q_tot = vec![0.0f64; n_samples * k];
+        let mut f_tot = Vec::with_capacity(n_variants * k);
+        let mut ll_tot = 0.0f64;
+        for (qp, fp, lp) in parts {
+            for (dst, src) in q_tot.iter_mut().zip(qp) {
+                *dst += src;
+            }
+            f_tot.extend(fp);
+            ll_tot += lp;
+        }
+        (q_tot, f_tot, ll_tot)
+    } else {
+        process_range(0, n_variants)
+    };
+    #[cfg(not(feature = "parallel"))]
+    let (mut q_new, f_new, ll) = process_range(0, n_variants);
+
+    // Normalise Q rows (keep previous row for completely uncalled samples).
+    for (i, row) in q_new.chunks_exact_mut(k).enumerate() {
+        let s: f64 = row.iter().sum();
+        if s > 0.0 {
+            let inv = 1.0 / s;
+            for x in row.iter_mut() {
+                *x *= inv;
+            }
+        } else {
+            row.copy_from_slice(&q[i * k..(i + 1) * k]);
+        }
+    }
+    (q_new, f_new, ll)
+}
+
+fn eval_ll(
+    dosages: &[i8],
+    n_variants: usize,
+    n_samples: usize,
+    k: usize,
+    q: &[f64],
+    f: &[f64],
+) -> f64 {
+    let sum_range = |v_start: usize, v_end: usize| -> f64 {
+        let mut ll = 0.0f64;
+        for v in v_start..v_end {
+            let row = &dosages[v * n_samples..(v + 1) * n_samples];
+            let f_row = &f[v * k..(v + 1) * k];
+            for (i, &g_raw) in row.iter().enumerate() {
+                if g_raw < 0 {
+                    continue;
+                }
+                let q_row = &q[i * k..(i + 1) * k];
+                let mut p_ij = 0.0f64;
+                for c in 0..k {
+                    p_ij += q_row[c] * f_row[c];
+                }
+                let p = clamp_f(p_ij);
+                let g = g_raw as f64;
+                if g > 0.0 {
+                    ll += g * p.ln();
+                }
+                if g_raw < 2 {
+                    ll += (2.0 - g) * (1.0 - p).ln();
+                }
+            }
+        }
+        ll
+    };
+    #[cfg(feature = "parallel")]
+    if n_variants >= 64 {
+        use rayon::prelude::*;
+        let chunk = 64usize;
+        return (0..n_variants.div_ceil(chunk))
+            .into_par_iter()
+            .map(|c| {
+                let s = c * chunk;
+                let e = (s + chunk).min(n_variants);
+                sum_range(s, e)
+            })
+            .sum();
+    }
+    sum_range(0, n_variants)
+}
+
+/// Fit ADMIXTURE model-based ancestry proportions `Q` (`n_samples x K`) and ancestral
+/// allele frequencies `F` (`n_variants x K`) via EM with optional SQUAREM-1 acceleration
+/// and a monotone log-likelihood safeguard.
+pub fn admixture_em(
+    dosages: &[i8],
+    n_variants: usize,
+    n_samples: usize,
+    options: AdmixtureOptions,
+) -> Result<AdmixtureResult> {
+    let expected = n_variants
+        .checked_mul(n_samples)
+        .ok_or("dosage matrix shape overflow")?;
+    if dosages.len() != expected {
+        return Err("invalid dosage matrix shape".into());
+    }
+    if dosages.iter().any(|&g| g > 2) {
+        return Err("admixture_em expects diploid dosages in 0, 1, 2, or <0".into());
+    }
+    let k = options.k;
+    if k == 0 || n_samples == 0 || n_variants == 0 {
+        return Err("admixture_em requires k >= 1, n_samples >= 1, and n_variants >= 1".into());
+    }
+
+    let mut seed = options.seed ^ 0x9e37_79b9_7f4a_7c15;
+    let mut q = vec![0.0f64; n_samples * k];
+    for x in &mut q {
+        *x = 0.05 + next_uniform(&mut seed);
+    }
+    project_simplex_rows(&mut q, k);
+
+    let mut f = vec![0.0f64; n_variants * k];
+    for x in &mut f {
+        *x = clamp_f(next_uniform(&mut seed));
+    }
+
+    let mut prev_ll = f64::NEG_INFINITY;
+    let mut converged = false;
+    let mut iters = 0usize;
+
+    for iter in 0..options.max_iter {
+        iters = iter + 1;
+        let (q1, f1, ll0) = em_step(dosages, n_variants, n_samples, k, &q, &f);
+        if options.accelerate && k > 1 {
+            let (q2, f2, ll1) = em_step(dosages, n_variants, n_samples, k, &q1, &f1);
+            // SQUAREM-1 step: alpha = -max(1, ||r|| / ||v||), clamped to avoid extreme overshoots.
+            let mut r_sq = 0.0f64;
+            let mut v_sq = 0.0f64;
+            for i in 0..q.len() {
+                let r = q1[i] - q[i];
+                let v = (q2[i] - q1[i]) - r;
+                r_sq += r * r;
+                v_sq += v * v;
+            }
+            for i in 0..f.len() {
+                let r = f1[i] - f[i];
+                let v = (f2[i] - f1[i]) - r;
+                r_sq += r * r;
+                v_sq += v * v;
+            }
+            let mut accepted = false;
+            if v_sq > 1e-24 && r_sq > 0.0 {
+                let alpha = -(r_sq.sqrt() / v_sq.sqrt()).clamp(1.0, 50.0);
+                let mut qp = Vec::with_capacity(q.len());
+                for i in 0..q.len() {
+                    let r = q1[i] - q[i];
+                    let v = (q2[i] - q1[i]) - r;
+                    qp.push(q[i] - 2.0 * alpha * r + alpha * alpha * v);
+                }
+                project_simplex_rows(&mut qp, k);
+                let mut fp = Vec::with_capacity(f.len());
+                for i in 0..f.len() {
+                    let r = f1[i] - f[i];
+                    let v = (f2[i] - f1[i]) - r;
+                    fp.push(clamp_f(f[i] - 2.0 * alpha * r + alpha * alpha * v));
+                }
+                let (q3, f3, ll_p) = em_step(dosages, n_variants, n_samples, k, &qp, &fp);
+                if ll_p.is_finite() && ll_p >= ll1 {
+                    let ll3 = eval_ll(dosages, n_variants, n_samples, k, &q3, &f3);
+                    if ll3.is_finite() && ll3 >= ll1 {
+                        q = q3;
+                        f = f3;
+                        prev_ll = ll3;
+                        accepted = true;
+                    }
+                }
+            }
+            if !accepted {
+                let ll2 = eval_ll(dosages, n_variants, n_samples, k, &q2, &f2);
+                q = q2;
+                f = f2;
+                prev_ll = ll2;
+            }
+            if (prev_ll - ll0).abs() < options.tol {
+                converged = true;
+                break;
+            }
+        } else {
+            let ll1 = eval_ll(dosages, n_variants, n_samples, k, &q1, &f1);
+            q = q1;
+            f = f1;
+            prev_ll = ll1;
+            if (ll1 - ll0).abs() < options.tol {
+                converged = true;
+                break;
+            }
+        }
+    }
+
+    Ok(AdmixtureResult {
+        k,
+        n_samples,
+        n_variants,
+        q,
+        f,
+        log_likelihood: prev_ll,
+        iterations: iters,
+        converged,
+    })
+}

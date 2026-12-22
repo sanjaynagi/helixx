@@ -2179,6 +2179,39 @@ fn py_ld_clump<'py>(
     Ok(out)
 }
 
+#[pyfunction]
+#[pyo3(name = "admixture_em", signature = (dosages, k, max_iter=200, tol=1e-4, seed=42, accelerate=true))]
+#[allow(clippy::too_many_arguments)]
+fn py_admixture_em<'py>(
+    py: Python<'py>,
+    dosages: PyReadonlyArray2<'py, i8>,
+    k: usize,
+    max_iter: usize,
+    tol: f64,
+    seed: u64,
+    accelerate: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let s = dosages.shape();
+    let data = dosages.as_slice()?;
+    let opts = admixture::AdmixtureOptions {
+        k,
+        max_iter,
+        tol,
+        seed,
+        accelerate,
+    };
+    let res = py
+        .detach(|| admixture::admixture_em(data, s[0], s[1], opts))
+        .map_err(py_err)?;
+    let d = PyDict::new(py);
+    d.set_item("q", to_py_arr2(py, res.q, res.n_samples, res.k)?)?;
+    d.set_item("f", to_py_arr2(py, res.f, res.n_variants, res.k)?)?;
+    d.set_item("log_likelihood", res.log_likelihood)?;
+    d.set_item("iterations", res.iterations)?;
+    d.set_item("converged", res.converged)?;
+    Ok(d)
+}
+
 #[pymodule]
 fn helixx(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTreeSequence>()?;
@@ -2257,6 +2290,7 @@ fn helixx(m: &Bound<'_, PyModule>) -> PyResult<()> {
         py_maximal_independent_set,
         py_prs_score,
         py_ld_clump,
+        py_admixture_em,
     );
     Ok(())
 }

@@ -328,6 +328,8 @@ Measured via [scripts/bench_sgkit.py](scripts/bench_sgkit.py) (`synchronous` Das
 
 `gwas_linear` also matched exact NumPy `lstsq` + SciPy `stats.t.sf` to `|Δβ| = 2.5e-16`, `|ΔSE| = 1.4e-17`, `|Δp| = 4.4e-13`; `gwas_logistic` matched NumPy IRLS to `|Δβ| = 0.0e+00`, with automatic Firth penalised likelihood fallback on complete separation.
 
+On synthetic `K=3` admixed diploid cohorts (`2,000` variants × `300` samples, `tol=1e-2`), `admixture_em` with SQUAREM-1 converged in **94 iterations (463.89 ms, `ll = -603,137.43`, `MAE = 0.0598`)**, whereas plain EM failed to converge within **200 iterations (`413.03 ms`, `ll = -603,183.47`)**.
+
 ## Environment and limits
 
 Apple M4, macOS 26.5.2, Rust 1.100.1 (aarch64, Cargo release defaults), Python 3.12, scikit-allel 1.3.13, bio2zarr 0.2.1. Cross-compilation for `x86_64-apple-darwin` passed (`cargo check --locked --release --target x86_64-apple-darwin --all-targets`), but x86-64 runtime execution has not been verified on this host (no Rosetta/x86-64 hardware or Docker). See [reproduction commands](README.md), [Cargo.lock](Cargo.lock) and [Python versions](scripts/requirements.txt). Both comparisons use warm local storage. Worker settings do not guarantee equal CPU utilisation. Cold caches, broad hardware coverage, very wide cohorts, and a public redistributable real-data store remain Phase 4 release checks.

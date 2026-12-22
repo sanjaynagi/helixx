@@ -1,6 +1,7 @@
 //! `helixx` — command-line interface for high-performance population and statistical genetics.
 use helixx::{
     Callable, Region, Result, Window,
+    admixture::{self, AdmixtureOptions},
     bcf::{BcfDataset, BcfOptions},
     distance::{self, GrmMethod},
     gwas,
@@ -40,6 +41,7 @@ COMMANDS:
   unrelated <input>            Maximal unrelated sample set (KING cutoff)
   score     <input>            Polygenic risk score (sum w_j * g_ij)
   clump     <input>            Greedy p-value-guided LD clumping
+  admixture <input>            Model-based ancestry estimation (ADMIXTURE EM)
 
 COMMON OPTIONS:
   --contig <name>              Contig/chromosome name (default: 1)
@@ -72,6 +74,7 @@ COMMAND OPTIONS:
   unrelated: --cutoff <f> (default: 0.0884)
   score:     --weights <file> [--impute-mean]
   clump:     --pvals <file> [--max-dist 250000] [--p1 5e-8] [--p2 1e-2] [--r2 0.1] [--phased]
+  admixture: --k <n> (default: 2) [--max-iter 200] [--tol 1e-4] [--seed 42]
 ";
 
 #[derive(Default)]
@@ -1358,6 +1361,39 @@ fn run_clump(input: &str, args: &Args) -> Result<()> {
     Ok(())
 }
 
+fn run_admixture(input: &str, args: &Args) -> Result<()> {
+    let block = load_dosages_any(input, args)?;
+    let opts = AdmixtureOptions {
+        k: args.get_usize("k", 2)?,
+        max_iter: args.get_usize("max-iter", 200)?,
+        tol: args.get_f64("tol", 1e-4)?,
+        seed: args.get_u64("seed", 42)?,
+        accelerate: true,
+    };
+    let res = admixture::admixture_em(&block.dosages, block.n_variants, block.n_samples, opts)?;
+    if args.format()? == "json" {
+        let val = json!({
+            "k": res.k,
+            "n_samples": res.n_samples,
+            "n_variants": res.n_variants,
+            "log_likelihood": res.log_likelihood,
+            "iterations": res.iterations,
+            "converged": res.converged,
+            "sample_ids": block.sample_ids,
+            "q": res.q,
+        });
+        println!("{}", serde_json::to_string_pretty(&val)?);
+    } else {
+        let header: Vec<String> = (1..=res.k).map(|c| format!("Q{c}")).collect();
+        println!("sample\t{}", header.join("\t"));
+        for (i, sid) in block.sample_ids.iter().enumerate() {
+            let vals: Vec<String> = (0..res.k).map(|c| fmt_f64(res.q[i * res.k + c])).collect();
+            println!("{sid}\t{}", vals.join("\t"));
+        }
+    }
+    Ok(())
+}
+
 fn run() -> Result<()> {
     let argv: Vec<String> = env::args().skip(1).collect();
     if argv.is_empty() || argv[0] == "--help" || argv[0] == "-h" {
@@ -1395,6 +1431,7 @@ fn run() -> Result<()> {
         "unrelated" => run_unrelated(input, &args),
         "score" => run_score(input, &args),
         "clump" => run_clump(input, &args),
+        "admixture" => run_admixture(input, &args),
         other => Err(format!("unknown command `{other}`; run `helixx --help`").into()),
     }
 }
