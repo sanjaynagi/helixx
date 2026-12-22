@@ -508,28 +508,80 @@ fn em_step(
         (q_acc, f_part, ll)
     };
 
+    // `f_new` is written directly to disjoint row slices per variant chunk, while each
+    // Rayon worker reuses a single `q_acc` buffer via `fold`/`reduce`.
     #[cfg(feature = "parallel")]
     let (mut q_new, f_new, ll) = if n_variants >= 64 {
         use rayon::prelude::*;
-        let chunk = 64usize;
-        let parts: Vec<_> = (0..n_variants.div_ceil(chunk))
-            .into_par_iter()
-            .map(|c| {
-                let s = c * chunk;
-                let e = (s + chunk).min(n_variants);
-                process_range(s, e)
-            })
-            .collect();
-        let mut q_tot = vec![0.0f64; n_samples * k];
-        let mut f_tot = Vec::with_capacity(n_variants * k);
-        let mut ll_tot = 0.0f64;
-        for (qp, fp, lp) in parts {
-            for (dst, src) in q_tot.iter_mut().zip(qp) {
-                *dst += src;
-            }
-            f_tot.extend(fp);
-            ll_tot += lp;
-        }
+        let mut f_tot = vec![0.0f64; n_variants * k];
+        let (q_tot, ll_tot) = f_tot
+            .par_chunks_mut(64 * k)
+            .enumerate()
+            .fold(
+                || (vec![0.0f64; n_samples * k], 0.0f64),
+                |(mut q_acc, mut ll_acc), (c, f_chunk)| {
+                    let v_start = c * 64;
+                    let v_end = v_start + f_chunk.len() / k;
+                    let mut num_f = vec![0.0f64; k];
+                    let mut den_f = vec![0.0f64; k];
+                    for v in v_start..v_end {
+                        let row = &dosages[v * n_samples..(v + 1) * n_samples];
+                        let f_row = &f[v * k..(v + 1) * k];
+                        num_f.fill(0.0);
+                        den_f.fill(0.0);
+                        for (i, &g_raw) in row.iter().enumerate() {
+                            if g_raw < 0 {
+                                continue;
+                            }
+                            let g = g_raw as f64;
+                            let g_ref = 2.0 - g;
+                            let q_row = &q[i * k..(i + 1) * k];
+                            let mut p_ij = 0.0f64;
+                            for col in 0..k {
+                                p_ij += q_row[col] * f_row[col];
+                            }
+                            let p = clamp_f(p_ij);
+                            let r = 1.0 - p;
+                            if g > 0.0 {
+                                ll_acc += g * p.ln();
+                            }
+                            if g_ref > 0.0 {
+                                ll_acc += g_ref * r.ln();
+                            }
+                            let inv_p = g / p;
+                            let inv_r = g_ref / r;
+                            let qa_row = &mut q_acc[i * k..(i + 1) * k];
+                            for col in 0..k {
+                                let fk = f_row[col];
+                                let qk = q_row[col];
+                                let alt_w = qk * fk * inv_p;
+                                let ref_w = qk * (1.0 - fk) * inv_r;
+                                num_f[col] += alt_w;
+                                den_f[col] += alt_w + ref_w;
+                                qa_row[col] += alt_w + ref_w;
+                            }
+                        }
+                        let out_f = &mut f_chunk[(v - v_start) * k..(v - v_start + 1) * k];
+                        for col in 0..k {
+                            out_f[col] = if den_f[col] > 0.0 {
+                                clamp_f(num_f[col] / den_f[col])
+                            } else {
+                                f_row[col]
+                            };
+                        }
+                    }
+                    (q_acc, ll_acc)
+                },
+            )
+            .reduce(
+                || (vec![0.0f64; n_samples * k], 0.0f64),
+                |(mut qa, la), (qb, lb)| {
+                    for (dst, src) in qa.iter_mut().zip(qb) {
+                        *dst += src;
+                    }
+                    (qa, la + lb)
+                },
+            );
         (q_tot, f_tot, ll_tot)
     } else {
         process_range(0, n_variants)
@@ -637,16 +689,31 @@ pub fn admixture_em(
         *x = clamp_f(next_uniform(&mut seed));
     }
 
-    let mut prev_ll = f64::NEG_INFINITY;
+    if options.max_iter == 0 {
+        let ll0 = eval_ll(dosages, n_variants, n_samples, k, &q, &f);
+        return Ok(AdmixtureResult {
+            k,
+            n_samples,
+            n_variants,
+            q,
+            f,
+            log_likelihood: ll0,
+            iterations: 0,
+            converged: false,
+        });
+    }
+
     let mut converged = false;
     let mut iters = 0usize;
+    let mut final_ll = f64::NEG_INFINITY;
 
-    for iter in 0..options.max_iter {
-        iters = iter + 1;
-        let (q1, f1, ll0) = em_step(dosages, n_variants, n_samples, k, &q, &f);
-        if options.accelerate && k > 1 {
+    if options.accelerate && k > 1 {
+        for iter in 0..options.max_iter {
+            iters = iter + 1;
+            let (q1, f1, ll0) = em_step(dosages, n_variants, n_samples, k, &q, &f);
             let (q2, f2, ll1) = em_step(dosages, n_variants, n_samples, k, &q1, &f1);
-            // SQUAREM-1 step: alpha = -max(1, ||r|| / ||v||), clamped to avoid extreme overshoots.
+            let ll2 = eval_ll(dosages, n_variants, n_samples, k, &q2, &f2);
+            // SQUAREM-1 step: alpha = -clamp(||r|| / ||v||, 1, 50).
             let mut r_sq = 0.0f64;
             let mut v_sq = 0.0f64;
             for i in 0..q.len() {
@@ -677,36 +744,50 @@ pub fn admixture_em(
                     let v = (f2[i] - f1[i]) - r;
                     fp.push(clamp_f(f[i] - 2.0 * alpha * r + alpha * alpha * v));
                 }
-                let (q3, f3, ll_p) = em_step(dosages, n_variants, n_samples, k, &qp, &fp);
-                if ll_p.is_finite() && ll_p >= ll1 {
-                    let ll3 = eval_ll(dosages, n_variants, n_samples, k, &q3, &f3);
-                    if ll3.is_finite() && ll3 >= ll1 {
-                        q = q3;
-                        f = f3;
-                        prev_ll = ll3;
-                        accepted = true;
-                    }
+                // Stabilisation EM step from extrapolated point (no pre-rejection on `ll_p` vs `ll1`).
+                let (q3, f3, _) = em_step(dosages, n_variants, n_samples, k, &qp, &fp);
+                let ll3 = eval_ll(dosages, n_variants, n_samples, k, &q3, &f3);
+                if ll3.is_finite() && ll3 >= ll2 {
+                    q = q3;
+                    f = f3;
+                    final_ll = ll3;
+                    accepted = true;
                 }
             }
             if !accepted {
-                let ll2 = eval_ll(dosages, n_variants, n_samples, k, &q2, &f2);
                 q = q2;
                 f = f2;
-                prev_ll = ll2;
+                final_ll = ll2;
             }
-            if (prev_ll - ll0).abs() < options.tol {
+            let _ = ll1;
+            if (final_ll - ll0).abs() < options.tol {
                 converged = true;
                 break;
             }
-        } else {
-            let ll1 = eval_ll(dosages, n_variants, n_samples, k, &q1, &f1);
-            q = q1;
-            f = f1;
-            prev_ll = ll1;
-            if (ll1 - ll0).abs() < options.tol {
+        }
+    } else {
+        // Plain EM: 1 `em_step` per iteration (reuses returned `ll` of input `(q, f)`).
+        let (mut q_next, mut f_next, mut ll_prev) =
+            em_step(dosages, n_variants, n_samples, k, &q, &f);
+        q = q_next;
+        f = f_next;
+        final_ll = ll_prev;
+        for iter in 0..options.max_iter {
+            iters = iter + 1;
+            let (qn, fn_, ll_cur) = em_step(dosages, n_variants, n_samples, k, &q, &f);
+            final_ll = ll_cur;
+            if iter > 0 && (ll_cur - ll_prev).abs() < options.tol {
                 converged = true;
                 break;
             }
+            q_next = qn;
+            f_next = fn_;
+            ll_prev = ll_cur;
+            q = q_next;
+            f = f_next;
+        }
+        if !converged {
+            final_ll = eval_ll(dosages, n_variants, n_samples, k, &q, &f);
         }
     }
 
@@ -716,7 +797,7 @@ pub fn admixture_em(
         n_variants,
         q,
         f,
-        log_likelihood: prev_ll,
+        log_likelihood: final_ll,
         iterations: iters,
         converged,
     })

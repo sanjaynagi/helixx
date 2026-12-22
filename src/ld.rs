@@ -245,6 +245,9 @@ pub fn rogers_huff_r(dosages: &[i8], n_variants: usize, n_samples: usize) -> Res
     if pairs == 0 {
         return Ok(Vec::new());
     }
+    if n_samples == 0 {
+        return Ok(vec![f64::NAN; pairs]);
+    }
     // Phase 8: route BOTH complete and missing diploid matrices through 64-sample
     // `DosageBitboards` (`popcnt`) when `n_variants >= 16` — avoids allocating/scanning an
     // `f64` normalized matrix and runs ~1.7× faster on complete rows as well!
@@ -315,6 +318,12 @@ pub fn rogers_huff_r_between(
 ) -> Result<Vec<f64>> {
     validate_dosages(a, n_a, n_samples)?;
     validate_dosages(b, n_b, n_samples)?;
+    if n_a == 0 || n_b == 0 {
+        return Ok(Vec::new());
+    }
+    if n_samples == 0 {
+        return Ok(vec![f64::NAN; n_a * n_b]);
+    }
     let (ca, na, va) = normalize_complete_rows(a, n_a, n_samples);
     let (cb, nb, vb) = normalize_complete_rows(b, n_b, n_samples);
     let mut out = vec![0.0f64; n_a * n_b];
@@ -372,6 +381,9 @@ pub fn bounded_ld(
     if positions.windows(2).any(|w| w[1] < w[0]) {
         return Err("positions must be sorted ascending".into());
     }
+    if n_variants < 2 || n_samples == 0 {
+        return Ok(Vec::new());
+    }
     let complete: Vec<bool> = dosages
         .chunks_exact(n_samples)
         .map(|row| row.iter().all(|&x| x >= 0))
@@ -409,6 +421,12 @@ pub fn locate_unlinked(
     validate_dosages(dosages, n_variants, n_samples)?;
     if size == 0 || step == 0 {
         return Err("window size and step must be positive".into());
+    }
+    if n_variants == 0 {
+        return Ok(Vec::new());
+    }
+    if n_samples == 0 {
+        return Ok(vec![true; n_variants]);
     }
     let (complete, normalized, valid_norm) =
         normalize_complete_rows(dosages, n_variants, n_samples);
@@ -741,6 +759,18 @@ pub fn phased_ld_matrix(
     let pairs = n_variants.saturating_mul(n_variants.saturating_sub(1)) / 2;
     if pairs == 0 {
         return Ok(Vec::new());
+    }
+    if n_haplotypes == 0 {
+        return Ok(vec![
+            PhasedLd {
+                d: f64::NAN,
+                d_prime: f64::NAN,
+                r: f64::NAN,
+                r2: f64::NAN,
+                n: 0,
+            };
+            pairs
+        ]);
     }
     let row_fn = |i: usize| -> Vec<PhasedLd> {
         let mut row = Vec::with_capacity(n_variants - i - 1);

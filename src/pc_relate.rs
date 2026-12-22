@@ -42,7 +42,7 @@ fn solve_spd_buf(
                 sum -= l[i * m + k] * l[j * m + k];
             }
             if i == j {
-                if sum <= 1e-12 {
+                if !sum.is_finite() || sum <= 1e-12 {
                     return false;
                 }
                 l[i * m + j] = sum.sqrt();
@@ -124,12 +124,18 @@ fn sym_cross_upper(a: &[f64], b: &[f64], n_samples: usize, mv: usize, out: &mut 
                         let cb1 = &b[(j + 1) * mv + k0..(j + 1) * mv + k1];
                         let cb2 = &b[(j + 2) * mv + k0..(j + 2) * mv + k1];
                         let cb3 = &b[(j + 3) * mv + k0..(j + 3) * mv + k1];
-                        let ab = crate::gram_tile_4x4_dispatch(
-                            a0, a1, a2, a3, cb0, cb1, cb2, cb3, use_avx2,
-                        );
-                        let ba = crate::gram_tile_4x4_dispatch(
-                            b0, b1, b2, b3, ca0, ca1, ca2, ca3, use_avx2,
-                        );
+                        // SAFETY: `use_avx2` comes from `is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")`
+                        // and all slices are length `k1 - k0`.
+                        let ab = unsafe {
+                            crate::gram_tile_4x4_dispatch(
+                                a0, a1, a2, a3, cb0, cb1, cb2, cb3, use_avx2,
+                            )
+                        };
+                        let ba = unsafe {
+                            crate::gram_tile_4x4_dispatch(
+                                b0, b1, b2, b3, ca0, ca1, ca2, ca3, use_avx2,
+                            )
+                        };
                         for r in 0..4 {
                             let i = i0 + r;
                             for c in 0..4 {

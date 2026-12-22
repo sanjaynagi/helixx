@@ -206,7 +206,7 @@ fn detect_format(input: &str) -> InputFormat {
         InputFormat::Trees
     } else if lower.ends_with(".bed") || lower.ends_with(".bim") || lower.ends_with(".fam") {
         InputFormat::Plink
-    } else if lower.ends_with(".bcf") {
+    } else if lower.ends_with(".bcf") || lower.ends_with(".bcf.gz") {
         InputFormat::Bcf
     } else if lower.ends_with(".vcf") || lower.ends_with(".vcf.gz") || lower.ends_with(".vcf.bgz") {
         InputFormat::Vcf
@@ -663,12 +663,35 @@ fn run_pca(input: &str, args: &Args) -> Result<()> {
             );
         }
     };
-    let gn: Vec<f64> = block
-        .dosages
-        .iter()
-        .map(|&g| if g < 0 { f64::NAN } else { g as f64 })
-        .collect();
-    let res = pca::pca(&gn, block.n_variants, block.n_samples, n_components, scaler)?;
+    // Mean-impute missing calls and drop monomorphic sites so PCA runs cleanly on real cohorts.
+    let mut keep_vars = 0usize;
+    let mut gn = Vec::with_capacity(block.n_variants * block.n_samples);
+    for row in block.dosages.chunks_exact(block.n_samples) {
+        let mut called = 0u64;
+        let mut sum = 0i64;
+        let mut min_g = i8::MAX;
+        let mut max_g = i8::MIN;
+        for &g in row {
+            if g >= 0 {
+                called += 1;
+                sum += i64::from(g);
+                min_g = min_g.min(g);
+                max_g = max_g.max(g);
+            }
+        }
+        if called == 0 || min_g == max_g {
+            continue;
+        }
+        let mean = sum as f64 / called as f64;
+        for &g in row {
+            gn.push(if g < 0 { mean } else { g as f64 });
+        }
+        keep_vars += 1;
+    }
+    if keep_vars == 0 {
+        return Err("no polymorphic variants available for PCA".into());
+    }
+    let res = pca::pca(&gn, keep_vars, block.n_samples, n_components, scaler)?;
     if args.format()? == "json" {
         let val = json!({
             "sample_ids": block.sample_ids,
@@ -691,12 +714,21 @@ fn run_pca(input: &str, args: &Args) -> Result<()> {
 }
 
 fn run_ld(input: &str, args: &Args) -> Result<()> {
+    let phased = args.has("phased");
+    if phased && detect_format(input) != InputFormat::Trees {
+        return Err(
+            "--phased is currently supported only on .trees inputs; omit --phased for dosage LD"
+                .into(),
+        );
+    }
     let block = load_dosages_any(input, args)?;
     let max_dist = args.get_u64("max-dist", 100_000)?;
     let bin_size = args.get_u64("bin-size", 1_000)?;
+    if bin_size == 0 {
+        return Err("--bin-size must be positive".into());
+    }
     let min_r2 = args.get_f64("min-r2", 0.2)?;
     let mode = args.get("mode").unwrap_or("decay");
-    let phased = args.has("phased");
     let is_json = args.format()? == "json";
 
     if phased {
@@ -780,12 +812,13 @@ fn run_ld(input: &str, args: &Args) -> Result<()> {
         return Ok(());
     }
 
+    let effective_min_r2 = if mode == "decay" { 0.0 } else { min_r2 };
     let pairs = ld::bounded_ld(
         &block.dosages,
         &block.positions,
         block.n_samples,
         max_dist,
-        min_r2,
+        effective_min_r2,
     )?;
     if mode == "decay" {
         let n_bins = (max_dist / bin_size) as usize + 1;
@@ -956,6 +989,9 @@ fn run_tskit(input: &str, args: &Args) -> Result<()> {
                 Some(spec) => parse_pop_sets(spec)?,
                 None => vec![(0..ts.num_samples()).collect()],
             };
+            if owned.is_empty() || owned[0].is_empty() {
+                return Err("--pops must specify at least one sample index".into());
+            }
             let vals = ts.allele_frequency_spectrum(&owned[0], mode, true, true)?;
             if is_json {
                 println!("{}", serde_json::to_string_pretty(&vals)?);
@@ -1294,6 +1330,13 @@ fn run_score(input: &str, args: &Args) -> Result<()> {
 }
 
 fn run_clump(input: &str, args: &Args) -> Result<()> {
+    let phased = args.has("phased");
+    if phased && detect_format(input) != InputFormat::Trees {
+        return Err(
+            "--phased is currently supported only on .trees inputs; omit --phased for dosage clumping"
+                .into(),
+        );
+    }
     let block = load_dosages_any(input, args)?;
     let p_path = args.get("pvals").ok_or("clump requires --pvals <file>")?;
     let (pvals, pr, pc) = read_f64_table(p_path)?;
@@ -1308,7 +1351,7 @@ fn run_clump(input: &str, args: &Args) -> Result<()> {
     let p1 = args.get_f64("p1", 5e-8)?;
     let p2 = args.get_f64("p2", 1e-2)?;
     let r2 = args.get_f64("r2", 0.1)?;
-    let clumps = if args.has("phased") {
+    let clumps = if phased {
         let pairs = ld::phased_bounded_ld(
             &block.dosages,
             &block.positions,
@@ -1407,11 +1450,12 @@ fn run() -> Result<()> {
         return Ok(());
     }
     let threads = args.get_usize("threads", 1)?;
-    if threads > 1 {
-        let _ = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build_global();
+    if threads == 0 {
+        return Err("--threads must be >= 1".into());
     }
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build_global();
     let input = args
         .positional
         .first()

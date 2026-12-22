@@ -413,9 +413,13 @@ unsafe fn gram_block_4_avx512(
 }
 
 /// Dispatch `4x4` microkernel to AVX2+FMA on x86-64 when available, else portable dual-lane `f64x2`.
+///
+/// # Safety
+/// If `use_avx2` is `true` on `x86_64`, the caller must have verified
+/// `is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gram_tile_4x4_dispatch(
+pub(crate) unsafe fn gram_tile_4x4_dispatch(
     r0: &[f64],
     r1: &[f64],
     r2: &[f64],
@@ -426,9 +430,20 @@ pub(crate) fn gram_tile_4x4_dispatch(
     c3: &[f64],
     use_avx2: bool,
 ) -> [[f64; 4]; 4] {
+    let len = r0.len();
+    assert!(
+        r1.len() == len
+            && r2.len() == len
+            && r3.len() == len
+            && c0.len() == len
+            && c1.len() == len
+            && c2.len() == len
+            && c3.len() == len,
+        "gram_tile_4x4_dispatch requires equal-length slices"
+    );
     #[cfg(target_arch = "x86_64")]
     if use_avx2 {
-        // SAFETY: caller verified `is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")`.
+        // SAFETY: caller guarantees `avx2` + `fma`, and lengths are asserted equal above.
         return unsafe { gram_tile_4x4_avx2(r0, r1, r2, r3, c0, c1, c2, c3) };
     }
     let _ = use_avx2;

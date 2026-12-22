@@ -185,6 +185,7 @@ fn scan_pair_mode(
     };
 
     let start_idx_pair_base = out.len();
+    let mut cands: Vec<SegCandidate> = Vec::new();
     for b in 0..nb {
         let valid_mask = if b + 1 == nb {
             last_valid_mask
@@ -226,7 +227,8 @@ fn scan_pair_mode(
                             0
                         };
                         seg_called = (both & tail_mask).count_ones() as usize;
-                        seg_errors = 0;
+                        // Preserve any additional errors in `tail_mask` when `max_block_errors >= 2`.
+                        seg_errors = (err_mask & tail_mask).count_ones() as usize;
                     } else {
                         seg_start = block_start;
                         seg_called = both.count_ones() as usize;
@@ -249,20 +251,14 @@ fn scan_pair_mode(
                 seg_called += (both & prefix_mask).count_ones() as usize;
                 seg_end = block_start + first_err - 1;
             }
-            emit_if_valid(
-                out,
-                SegCandidate {
-                    sample_a: i,
-                    sample_b: j,
-                    start_idx: seg_start,
-                    end_idx: seg_end,
-                    n_called: seg_called,
-                    n_errors: seg_errors,
-                },
-                positions,
-                map_cm,
-                params,
-            );
+            cands.push(SegCandidate {
+                sample_a: i,
+                sample_b: j,
+                start_idx: seg_start,
+                end_idx: seg_end,
+                n_called: seg_called,
+                n_errors: seg_errors,
+            });
             active = false;
             let last_err = 63 - err_mask.leading_zeros() as usize;
             let after_last = block_start + last_err + 1;
@@ -281,27 +277,21 @@ fn scan_pair_mode(
         }
     }
     if active {
-        emit_if_valid(
-            out,
-            SegCandidate {
-                sample_a: i,
-                sample_b: j,
-                start_idx: seg_start,
-                end_idx: seg_end,
-                n_called: seg_called,
-                n_errors: seg_errors,
-            },
-            positions,
-            map_cm,
-            params,
-        );
+        cands.push(SegCandidate {
+            sample_a: i,
+            sample_b: j,
+            start_idx: seg_start,
+            end_idx: seg_end,
+            n_called: seg_called,
+            n_errors: seg_errors,
+        });
     }
-    // Merge adjacent segments separated only by an isolated error burst if the
-    // combined error rate remains within `params.max_error_rate` (IBIS merging).
-    let mut k = start_idx_pair_base;
-    while k + 1 < out.len() {
-        let a = out[k];
-        let b = out[k + 1];
+    // Merge adjacent raw candidates separated only by an isolated error burst *before*
+    // applying minimum length/SNP thresholds (IBIS merging).
+    let mut k = 0usize;
+    while k + 1 < cands.len() {
+        let a = cands[k];
+        let b = cands[k + 1];
         let gap_snps = b.start_idx.saturating_sub(a.end_idx + 1);
         if gap_snps <= 128 {
             let mut gap_called = 0usize;
@@ -331,26 +321,24 @@ fn scan_pair_mode(
             let total_called = a.n_called + gap_called + b.n_called;
             let total_err = a.n_errors + gap_err + b.n_errors;
             if (total_err as f64) <= (total_called as f64) * params.max_error_rate {
-                out[k] = IbdSegment {
+                cands[k] = SegCandidate {
                     sample_a: a.sample_a,
                     sample_b: a.sample_b,
-                    kind: a.kind,
                     start_idx: a.start_idx,
                     end_idx: b.end_idx,
-                    start_pos: a.start_pos,
-                    end_pos: b.end_pos,
-                    start_cm: a.start_cm,
-                    end_cm: b.end_cm,
-                    n_snps: b.end_idx - a.start_idx + 1,
                     n_called: total_called,
                     n_errors: total_err,
                 };
-                out.remove(k + 1);
+                cands.remove(k + 1);
                 continue;
             }
         }
         k += 1;
     }
+    for cand in cands {
+        emit_if_valid(out, cand, positions, map_cm, params);
+    }
+    let _ = start_idx_pair_base;
 }
 
 /// Detect phase-free IBD1 (and optionally IBD2) segments across all sample pairs.
@@ -367,10 +355,17 @@ pub fn find_ibd(
     if positions.windows(2).any(|w| w[1] < w[0]) {
         return Err("positions must be sorted ascending".into());
     }
-    if let Some(m) = options.map_cm
-        && m.len() != n_variants
+    if !options.error_rate_ibd1.is_finite()
+        || !options.error_rate_ibd2.is_finite()
+        || options.error_rate_ibd1 < 0.0
+        || options.error_rate_ibd2 < 0.0
     {
-        return Err("map_cm length must match positions".into());
+        return Err("IBIS error rates must be finite and non-negative".into());
+    }
+    if let Some(m) = options.map_cm
+        && (m.len() != n_variants || m.iter().any(|x| !x.is_finite()))
+    {
+        return Err("map_cm must match positions length and be finite".into());
     }
     let cohort = DiploidBitboards::pack(dosages, n_variants, n_samples, "IBIS")?;
     if n_samples < 2 || n_variants == 0 {

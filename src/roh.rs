@@ -388,12 +388,13 @@ pub fn roh_mhmm(dosages: &[i8], positions: &[u64], options: RohOptions<'_>) -> R
                 roh_start = Some(st);
             }
             (false, false) => {
-                // Check if a long internal hom gap itself is more likely to switch into ROH and back.
-                // (Only possible if gap >= 2 and 2*switch + (gap-1)*log_hom[0] > (gap-1)*log_hom[cur_s].)
-                if gap >= 3 {
-                    let gain_per_bp = log_hom[0] - log_hom[prev_s];
-                    let entry_cost = 2.0 * (stay - switch);
-                    if gain_per_bp > 0.0 && ((gap - 2) as f64) * gain_per_bp > entry_cost {
+                // Check if an internal hom gap (`gap - 1` bases: `prev_p + 1 ..= cur_p - 1`)
+                // is more likely to switch into ROH and back.
+                if gap >= 2 {
+                    let best_nonroh = log_hom[prev_s].max(log_hom[cur_s]);
+                    let gain_per_bp = log_hom[0] - best_nonroh;
+                    let entry_cost = if prev_s == cur_s { 2.0 } else { 1.0 } * (stay - switch);
+                    if gain_per_bp > 0.0 && ((gap - 1) as f64) * gain_per_bp > entry_cost {
                         let st = prev_p + 1;
                         let stop = cur_p - 1;
                         let len = stop - st + 1;

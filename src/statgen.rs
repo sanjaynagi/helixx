@@ -70,6 +70,9 @@ pub fn maximal_independent_set(
     condensed_rel: &[f64],
     threshold: f64,
 ) -> Result<Vec<usize>> {
+    if !threshold.is_finite() {
+        return Err("relatedness threshold must be finite".into());
+    }
     let expected = n_samples.saturating_mul(n_samples.saturating_sub(1)) / 2;
     if condensed_rel.len() != expected {
         return Err("condensed relatedness length does not match n_samples".into());
@@ -156,6 +159,9 @@ pub fn ld_clump(
     p2_thresh: f64,
     r2_thresh: f64,
 ) -> Result<Vec<Clump>> {
+    if !p1_thresh.is_finite() || !p2_thresh.is_finite() || !r2_thresh.is_finite() {
+        return Err("clumping thresholds must be finite".into());
+    }
     let m = p_values.len();
     let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); m];
     for &(i, j, r2) in edges {

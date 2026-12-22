@@ -269,7 +269,7 @@ Implemented in `src/lib.rs`, `src/ld.rs`, `src/distance.rs`, `src/ibis.rs`, `src
 
 ### Linux `x86_64` portable binary results (Xeon Gold 6254, default release flags, zero `RUSTFLAGS`)
 
-Same `20,000` SNPs × `1,000` samples `cohort.bed` (1 planted twin pair, median of 5 runs):
+Same `20,000` SNPs × `1,000` samples `cohort.bed` (1 planted twin pair, median of 5 runs). Note that `helixx` times are **in-memory** (excluding file load and process startup), whereas `PLINK v2.00a3` and `williamslab/ibis` are full CLI runs; `PLINK2`'s 4-thread `grm` (`1,085.85 ms` vs `235.71 ms` 1-thread) reflects BLAS/NUMA oversubscription on the 72-core Xeon host:
 
 | Workload | Threads | Phase 7 ms | Phase 8 ms | Internal gain | External reference ms | Tool | Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: |
@@ -307,7 +307,7 @@ Measured via Python binding (`helixx.phased_ld_matrix`, computing `D`, `D'`, `r`
 
 ## Head-to-head vs `sgkit 0.10.0` & Phase 10a statistical genetics (Apple M4)
 
-Measured via [scripts/bench_sgkit.py](scripts/bench_sgkit.py) (`synchronous` Dask scheduler for `1t`/in-mem, `threads` for `4t`; median ms after warm-up).
+Measured via [scripts/bench_sgkit.py](scripts/bench_sgkit.py) (note: in-memory `sgkit` rows ran under Dask `synchronous` scheduler while `helixx` used default Rayon parallelism; small-array ratios include Dask/xarray graph overhead; the `VCZ 100k × 1k` rows match `1t vs 1t` and `4t vs 4t`, with `sgkit` opening `consolidated=False` and skipping `PASS` filtering).
 
 | Workload | `helixx` ms | `sgkit 0.10.0` ms | Speedup | Notes |
 | --- | ---: | ---: | ---: | --- |
@@ -328,8 +328,8 @@ Measured via [scripts/bench_sgkit.py](scripts/bench_sgkit.py) (`synchronous` Das
 
 `gwas_linear` also matched exact NumPy `lstsq` + SciPy `stats.t.sf` to `|Δβ| = 2.5e-16`, `|ΔSE| = 1.4e-17`, `|Δp| = 4.4e-13`; `gwas_logistic` matched NumPy IRLS to `|Δβ| = 0.0e+00`, with automatic Firth penalised likelihood fallback on complete separation.
 
-On synthetic `K=3` admixed diploid cohorts (`2,000` variants × `300` samples, `tol=1e-2`), `admixture_em` with SQUAREM-1 converged in **94 iterations (463.89 ms, `ll = -603,137.43`, `MAE = 0.0598`)**, whereas plain EM failed to converge within **200 iterations (`413.03 ms`, `ll = -603,183.47`)**.
+On synthetic `K=3` admixed diploid cohorts (`2,000` variants × `300` samples, `tol=1e-2`), `admixture_em` with SQUAREM-1 converged in **106 iterations (`606.1 ms`, `ll = -603,138.18`, `ll3 >= ll2` monotone safeguard)**, whereas plain EM (one `em_step`/iter) reached **200 iterations (`277.9 ms`, `ll = -603,183.20`)** without converging.
 
 ## Environment and limits
 
-Apple M4, macOS 26.5.2, Rust 1.100.1 (aarch64, Cargo release defaults), Python 3.12, scikit-allel 1.3.13, bio2zarr 0.2.1. Cross-compilation for `x86_64-apple-darwin` passed (`cargo check --locked --release --target x86_64-apple-darwin --all-targets`), but x86-64 runtime execution has not been verified on this host (no Rosetta/x86-64 hardware or Docker). See [reproduction commands](README.md), [Cargo.lock](Cargo.lock) and [Python versions](scripts/requirements.txt). Both comparisons use warm local storage. Worker settings do not guarantee equal CPU utilisation. Cold caches, broad hardware coverage, very wide cohorts, and a public redistributable real-data store remain Phase 4 release checks.
+Apple M4, macOS 26.5.2, Rust 1.100.1 (aarch64, Cargo release defaults), Python 3.12, scikit-allel 1.3.13, bio2zarr 0.2.1. Cross-compilation for `x86_64-apple-darwin` passed (`cargo check --locked --release --target x86_64-apple-darwin --all-targets`). Runtime `x86_64` verification and external benchmarks were executed on Ubuntu 22.04, 72-core Intel Xeon Gold 6254 (AVX-512F). See [reproduction commands](README.md), [Cargo.lock](Cargo.lock) and [Python versions](scripts/requirements.txt). Both comparisons use warm local storage. Worker settings do not guarantee equal CPU utilisation. Cold caches, broad hardware coverage, very wide cohorts, and a public redistributable real-data store remain Phase 4 release checks.

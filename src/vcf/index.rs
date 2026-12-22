@@ -104,7 +104,7 @@ impl RegionIndex {
     }
 
     fn read_tabix(r: &mut impl Read) -> Result<Self> {
-        let n_ref = read_i32(r)? as usize;
+        let n_ref = usize::try_from(read_i32(r)?).map_err(|_| "negative tabix n_ref")?;
         let _format = read_i32(r)?;
         let _col_seq = read_i32(r)?;
         let _col_beg = read_i32(r)?;
@@ -128,11 +128,12 @@ impl RegionIndex {
         let mut bins = Vec::with_capacity(n_ref);
         let mut linear = Vec::with_capacity(n_ref);
         for _ in 0..n_ref {
-            let n_bin = read_i32(r)? as usize;
+            let n_bin = usize::try_from(read_i32(r)?).map_err(|_| "negative tabix n_bin")?;
             let mut bmap = HashMap::with_capacity(n_bin);
             for _ in 0..n_bin {
                 let bin = read_u32(r)?;
-                let n_chunk = read_i32(r)? as usize;
+                let n_chunk =
+                    usize::try_from(read_i32(r)?).map_err(|_| "negative tabix n_chunk")?;
                 let mut chunks = Vec::with_capacity(n_chunk);
                 for _ in 0..n_chunk {
                     let beg = read_u64(r)?;
@@ -141,7 +142,7 @@ impl RegionIndex {
                 }
                 bmap.insert(bin, chunks);
             }
-            let n_intv = read_i32(r)? as usize;
+            let n_intv = usize::try_from(read_i32(r)?).map_err(|_| "negative tabix n_intv")?;
             let mut lin = Vec::with_capacity(n_intv);
             for _ in 0..n_intv {
                 lin.push(read_u64(r)?);
@@ -178,15 +179,15 @@ impl RegionIndex {
                 }
             }
         }
-        let n_ref = read_i32(r)? as usize;
+        let n_ref = usize::try_from(read_i32(r)?).map_err(|_| "negative CSI n_ref")?;
         let mut bins = Vec::with_capacity(n_ref);
         for _ in 0..n_ref {
-            let n_bin = read_i32(r)? as usize;
+            let n_bin = usize::try_from(read_i32(r)?).map_err(|_| "negative CSI n_bin")?;
             let mut bmap = HashMap::with_capacity(n_bin);
             for _ in 0..n_bin {
                 let bin = read_u32(r)?;
                 let _loffset = read_u64(r)?;
-                let n_chunk = read_i32(r)? as usize;
+                let n_chunk = usize::try_from(read_i32(r)?).map_err(|_| "negative CSI n_chunk")?;
                 let mut chunks = Vec::with_capacity(n_chunk);
                 for _ in 0..n_chunk {
                     let beg = read_u64(r)?;

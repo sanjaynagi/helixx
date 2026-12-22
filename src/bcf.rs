@@ -109,7 +109,8 @@ fn read_typed_len(buf: &[u8], cur: &mut usize) -> Result<(u8, usize)> {
         *cur += 1;
         n = match len_td & 0x0f {
             1 => {
-                let v = *buf.get(*cur).ok_or("truncated BCF int8 length")? as i8 as usize;
+                let raw = *buf.get(*cur).ok_or("truncated BCF int8 length")? as i8;
+                let v = usize::try_from(raw).map_err(|_| "negative BCF int8 vector length")?;
                 *cur += 1;
                 v
             }
@@ -118,14 +119,16 @@ fn read_typed_len(buf: &[u8], cur: &mut usize) -> Result<(u8, usize)> {
                     .get(*cur..*cur + 2)
                     .ok_or("truncated BCF int16 length")?;
                 *cur += 2;
-                i16::from_le_bytes(b.try_into().unwrap()) as usize
+                let raw = i16::from_le_bytes(b.try_into().unwrap());
+                usize::try_from(raw).map_err(|_| "negative BCF int16 vector length")?
             }
             3 => {
                 let b = buf
                     .get(*cur..*cur + 4)
                     .ok_or("truncated BCF int32 length")?;
                 *cur += 4;
-                i32::from_le_bytes(b.try_into().unwrap()) as usize
+                let raw = i32::from_le_bytes(b.try_into().unwrap());
+                usize::try_from(raw).map_err(|_| "negative BCF int32 vector length")?
             }
             _ => return Err("invalid BCF vector length type".into()),
         };
@@ -229,10 +232,11 @@ impl BcfDataset {
         let mut contig_lookup = HashMap::new();
         let mut samples = Vec::new();
         let mut filter_ids = HashMap::new();
-        let mut pass_filter_id = None;
+        // BCF v2.2 reserves dictionary index 0 for PASS implicitly.
+        let mut pass_filter_id = Some(0);
         let mut gt_fmt_id = None;
-        // HTSlib assigns dictionary indices in order of first appearance (PASS is 0 if not explicit).
-        let mut next_idx = 0u32;
+        filter_ids.insert(0, "PASS".to_owned());
+        let mut next_idx = 1u32;
 
         for line in header_str.lines() {
             if let Some(rest) = line.strip_prefix("##contig=") {
@@ -391,6 +395,9 @@ impl BcfDataset {
             let n_fmt = shared[23] as usize;
 
             if rid < 0 || rid as usize != target_rid {
+                if used_index && prev_pos > 0 {
+                    break;
+                }
                 continue;
             }
             let pos = (pos0 as i64 + 1) as u64;

@@ -29,10 +29,19 @@ pub struct GwasLinearResult {
 impl GwasLinearResult {
     /// Genomic inflation factor `λ_GC = median(chi²_1) / 0.454936423119572` for `trait_idx`.
     pub fn lambda_gc(&self, trait_idx: usize) -> f64 {
+        if trait_idx >= self.n_traits {
+            return f64::NAN;
+        }
         let mut chisq: Vec<f64> = (0..self.n_variants)
             .filter_map(|v| {
                 let p = self.p_value[v * self.n_traits + trait_idx];
-                (p.is_finite() && p > 0.0 && p <= 1.0).then(|| inv_chi2_1_from_p(p))
+                if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+                    None
+                } else if p == 0.0 {
+                    Some(f64::INFINITY)
+                } else {
+                    Some(inv_chi2_1_from_p(p))
+                }
             })
             .collect();
         median_in_place(&mut chisq) / 0.454_936_423_119_572
@@ -320,7 +329,7 @@ fn solve_spd(a: &[f64], b: &[f64], m: usize) -> Option<Vec<f64>> {
                 s -= l[i * m + k] * l[j * m + k];
             }
             if i == j {
-                if s <= 1e-14 {
+                if !s.is_finite() || s <= 1e-14 {
                     return None;
                 }
                 l[i * m + j] = s.sqrt();
@@ -361,6 +370,41 @@ fn invert_spd(a: &[f64], m: usize) -> Option<Vec<f64>> {
         }
     }
     Some(inv)
+}
+
+/// Build an orthonormal basis for `[1, covars]` restricted to `keep` sample indices
+/// using two-pass modified Gram-Schmidt QR.
+fn orthonormalize_subset(covars: Option<&[f64]>, n_cov: usize, keep: &[usize]) -> Vec<Vec<f64>> {
+    let nk = keep.len();
+    let mut cols: Vec<Vec<f64>> = Vec::with_capacity(1 + n_cov);
+    let inv_sqrt_n = 1.0 / (nk as f64).sqrt();
+    cols.push(vec![inv_sqrt_n; nk]);
+    if let Some(c) = covars {
+        for j in 0..n_cov {
+            let mut v: Vec<f64> = keep.iter().map(|&i| c[i * n_cov + j]).collect();
+            let raw_norm = dot_f64(&v, &v).sqrt();
+            if raw_norm == 0.0 {
+                continue;
+            }
+            for _ in 0..2 {
+                for q in &cols {
+                    let proj = dot_f64(q, &v);
+                    for (vi, &qi) in v.iter_mut().zip(q) {
+                        *vi -= proj * qi;
+                    }
+                }
+            }
+            let norm = dot_f64(&v, &v).sqrt();
+            if norm > 1e-10 * raw_norm {
+                let inv = 1.0 / norm;
+                for vi in &mut v {
+                    *vi *= inv;
+                }
+                cols.push(v);
+            }
+        }
+    }
+    cols
 }
 
 /// Exact Frisch-Waugh-Lovell (FWL) linear regression GWAS across one or more phenotypes.
@@ -417,18 +461,6 @@ pub fn gwas_linear(
         y_ss.push(ss);
     }
 
-    // Build raw `[1, covars]` design for exact missing-call OLS fallback.
-    let mut raw_cov: Vec<f64> = Vec::with_capacity((1 + n_cov) * n_samples);
-    raw_cov.resize(n_samples, 1.0);
-    if let Some(c) = covars {
-        for j in 0..n_cov {
-            for i in 0..n_samples {
-                raw_cov.push(c[i * n_cov + j]);
-            }
-        }
-    }
-    let p_cov = 1 + n_cov;
-
     type VariantOlsRow = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, u64, f64);
     let eval_variant = |v: usize| -> Result<VariantOlsRow> {
         let row = &dosages[v * n_samples..(v + 1) * n_samples];
@@ -470,89 +502,66 @@ pub fn gwas_linear(
                     let b = gty * inv_gss;
                     let rss = (y_ss[t] - b * gty).max(0.0);
                     let se = (rss / (df_complete_f * g_ss)).sqrt();
-                    let tstat = if se > 0.0 {
-                        b / se
+                    let (tstat, pval) = if se > 0.0 {
+                        let ts_v = b / se;
+                        (ts_v, t_pvalue_two_sided(ts_v, df_complete_f))
                     } else if b == 0.0 {
-                        0.0
+                        (f64::NAN, f64::NAN)
                     } else {
-                        f64::INFINITY * b.signum()
+                        (f64::INFINITY * b.signum(), 0.0)
                     };
                     betas[t] = b;
                     ses[t] = se;
                     ts[t] = tstat;
-                    ps[t] = if se > 0.0 {
-                        t_pvalue_two_sided(tstat, df_complete_f)
-                    } else {
-                        0.0
-                    };
+                    ps[t] = pval;
                 }
             }
-        } else if called as usize > p_cov + 1 {
-            // Exact OLS on non-missing samples for this variant.
+        } else if called as usize > 2 {
+            // Exact rank-safe FWL regression on non-missing samples (matches complete-cohort QR).
             let keep: Vec<usize> = row
                 .iter()
                 .enumerate()
                 .filter_map(|(i, &g)| (g >= 0).then_some(i))
                 .collect();
-            let nk = keep.len();
-            let m = p_cov + 1;
-            let df_f = (nk - m) as f64;
-            let mut xtx = vec![0.0f64; m * m];
-            for r in 0..m {
-                for c in r..m {
-                    let mut s = 0.0f64;
-                    for &i in &keep {
-                        let xr = if r < p_cov {
-                            raw_cov[r * n_samples + i]
-                        } else {
-                            row[i] as f64
-                        };
-                        let xc = if c < p_cov {
-                            raw_cov[c * n_samples + i]
-                        } else {
-                            row[i] as f64
-                        };
-                        s += xr * xc;
+            let q_sub = orthonormalize_subset(covars, n_cov, &keep);
+            let sub_rank = q_sub.len();
+            if keep.len() > sub_rank + 1 {
+                let df_f = (keep.len() - sub_rank - 1) as f64;
+                let mut g_perp: Vec<f64> = keep.iter().map(|&i| row[i] as f64).collect();
+                for q in &q_sub {
+                    let proj = dot_f64(q, &g_perp);
+                    for (gi, &qi) in g_perp.iter_mut().zip(q) {
+                        *gi -= proj * qi;
                     }
-                    xtx[r * m + c] = s;
-                    xtx[c * m + r] = s;
                 }
-            }
-            if let Some(inv_xtx) = invert_spd(&xtx, m) {
-                let var_diag = inv_xtx[(m - 1) * m + (m - 1)];
-                if var_diag > 0.0 {
-                    let mut xty = vec![0.0f64; m];
+                let g_ss = dot_f64(&g_perp, &g_perp);
+                if g_ss > 1e-12 {
+                    let inv_gss = 1.0 / g_ss;
                     for t in 0..n_traits {
-                        for (r, slot) in xty.iter_mut().enumerate() {
-                            let mut s = 0.0f64;
-                            for &i in &keep {
-                                let xr = if r < p_cov {
-                                    raw_cov[r * n_samples + i]
-                                } else {
-                                    row[i] as f64
-                                };
-                                s += xr * y[i * n_traits + t];
+                        let mut yt: Vec<f64> = keep.iter().map(|&i| y[i * n_traits + t]).collect();
+                        for q in &q_sub {
+                            let proj = dot_f64(q, &yt);
+                            for (yi, &qi) in yt.iter_mut().zip(q) {
+                                *yi -= proj * qi;
                             }
-                            *slot = s;
                         }
-                        if let Some(coef) = solve_spd(&xtx, &xty, m) {
-                            let mut rss = 0.0f64;
-                            for &i in &keep {
-                                let mut pred = coef[m - 1] * (row[i] as f64);
-                                for (r, &cr) in coef[..p_cov].iter().enumerate() {
-                                    pred += cr * raw_cov[r * n_samples + i];
-                                }
-                                let e = y[i * n_traits + t] - pred;
-                                rss += e * e;
-                            }
-                            let b = coef[m - 1];
-                            let se = ((rss / df_f) * var_diag).sqrt();
-                            let tstat = if se > 0.0 { b / se } else { f64::NAN };
-                            betas[t] = b;
-                            ses[t] = se;
-                            ts[t] = tstat;
-                            ps[t] = t_pvalue_two_sided(tstat, df_f);
-                        }
+                        let y_ss_t = dot_f64(&yt, &yt);
+                        let gty = dot_f64(&g_perp, &yt);
+                        let b = gty * inv_gss;
+                        let rss = (y_ss_t - b * gty).max(0.0);
+                        let se = (rss / (df_f * g_ss)).sqrt();
+                        let (tstat, pval) = if se > 0.0 {
+                            let ts_v = b / se;
+                            (ts_v, t_pvalue_two_sided(ts_v, df_f))
+                        } else if b == 0.0 {
+                            (f64::NAN, f64::NAN)
+                        } else {
+                            (f64::INFINITY * b.signum(), 0.0)
+                        };
+                        betas[t] = b;
+                        ses[t] = se;
+                        ts[t] = tstat;
+                        ps[t] = pval;
                     }
                 }
             }
@@ -689,6 +698,9 @@ fn fit_logistic(
             for c in 0..m {
                 s += inv[r * m + c] * score[c];
             }
+            if !s.is_finite() {
+                return None;
+            }
             step[r] = s;
             max_step = max_step.max(s.abs());
         }
@@ -697,8 +709,8 @@ fn fit_logistic(
         for r in 0..m {
             beta[r] += scale * step[r];
         }
-        if !firth && beta.iter().any(|b| b.abs() > 15.0) {
-            return None; // signal separation -> trigger Firth fallback
+        if !firth && beta.last().is_some_and(|b| b.abs() > 15.0) {
+            return None; // signal variant separation -> trigger Firth fallback
         }
         if max_step < 1e-8 {
             // Recompute final Fisher information inverse at converged beta.
@@ -733,9 +745,13 @@ fn fit_logistic(
 /// Binary-trait logistic regression GWAS via IRLS with automatic Firth penalised
 /// likelihood fallback on complete/quasi-complete separation.
 ///
+/// Uses an orthonormalised covariate basis (handling collinear and differently scaled
+/// covariates cleanly). Reports Wald *z*-test p-values (`b / se`); under severe separation
+/// Wald p-values are conservative relative to Firth penalised LRT p-values.
+///
 /// * `dosages`: row-major `(n_variants, n_samples)` diploid dosages (`0, 1, 2`, negative = missing)
 /// * `y`: binary outcomes in `{0.0, 1.0}` of length `n_samples`
-/// * `covars`: optional row-major `(n_samples, n_cov)` covariates (an intercept is always added)
+/// * `covars`: optional row-major `(n_samples, n_cov)` finite covariates (an intercept is always added)
 /// * `always_firth`: force Firth penalised likelihood for every variant
 #[allow(clippy::too_many_arguments)]
 pub fn gwas_logistic(
@@ -759,18 +775,8 @@ pub fn gwas_logistic(
     if y.iter().any(|&v| v != 0.0 && v != 1.0) {
         return Err("gwas_logistic expects binary phenotypes in {0.0, 1.0}".into());
     }
-    let mut base_cols: Vec<Vec<f64>> = Vec::with_capacity(1 + n_cov);
-    base_cols.push(vec![1.0f64; n_samples]);
-    if let Some(c) = covars {
-        if c.len() != n_samples * n_cov {
-            return Err("invalid covariate matrix shape".into());
-        }
-        for j in 0..n_cov {
-            base_cols.push((0..n_samples).map(|i| c[i * n_cov + j]).collect());
-        }
-    } else if n_cov != 0 {
-        return Err("n_cov must be 0 when covars is None".into());
-    }
+    // Validate finiteness + shape and orthonormalise `[1, covars]` (drops collinear cols).
+    let base_cols = orthonormalize_covars(covars, n_samples, n_cov)?;
     let p_mean = y.iter().sum::<f64>() / n_samples as f64;
     if p_mean <= 0.0 || p_mean >= 1.0 {
         return Err("binary phenotype has no variation (all 0 or all 1)".into());
@@ -824,6 +830,10 @@ pub fn gwas_logistic(
         let g_col = x_cols.last().unwrap();
         let g0 = g_col[0];
         if g_col.iter().all(|&x| x == g0) {
+            return Ok((f64::NAN, f64::NAN, f64::NAN, f64::NAN, called, af, false));
+        }
+        let y_sum: f64 = y_sub.iter().sum();
+        if y_sum <= 0.0 || y_sum >= y_sub.len() as f64 {
             return Ok((f64::NAN, f64::NAN, f64::NAN, f64::NAN, called, af, false));
         }
         let mut init = null_beta.clone();

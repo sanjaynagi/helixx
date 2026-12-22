@@ -118,10 +118,7 @@ pub fn parse_bed(input: &str) -> Result<Vec<Interval>> {
         let line = raw.trim_end_matches('\r');
         if line.is_empty()
             || line.starts_with('#')
-            || line.starts_with("track ")
-            || line == "track"
-            || line.starts_with("browser ")
-            || line == "browser"
+            || matches!(line.split_whitespace().next(), Some("track" | "browser"))
         {
             continue;
         }
@@ -206,26 +203,51 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-/// Parse either GFF3 (`key=value;...`) or GTF (`key "value"; ...`) column 9 attributes.
+/// Parse either GFF3 (`key=value;...`) or GTF (`key "value"; ...`) column 9 attributes,
+/// respecting double-quoted semicolons and `=` inside GTF attribute values.
 fn parse_attributes(raw: &str) -> Vec<(String, String)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "." {
         return Vec::new();
     }
     let mut out = Vec::new();
-    for entry in trimmed.split(';') {
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let bytes = trimmed.as_bytes();
+    let mut parts = Vec::new();
+    for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' && in_quotes {
+            escaped = true;
+        } else if b == b'"' {
+            in_quotes = !in_quotes;
+        } else if b == b';' && !in_quotes {
+            parts.push(&trimmed[start..i]);
+            start = i + 1;
+        }
+    }
+    if start < trimmed.len() {
+        parts.push(&trimmed[start..]);
+    }
+
+    for entry in parts {
         let part = entry.trim();
         if part.is_empty() {
             continue;
         }
-        if let Some((k, v)) = part.split_once('=') {
-            // GFF3 style: key=value
+        // Distinguish GFF3 (`key=value`, no whitespace/quotes in key) from GTF (`key "value"`).
+        if let Some((k, v)) = part.split_once('=')
+            && !k.chars().any(|c| c.is_whitespace() || c == '"')
+        {
             let key = k.trim();
             if !key.is_empty() {
                 out.push((key.to_owned(), percent_decode(v.trim())));
             }
         } else if let Some((k, v)) = part.split_once(char::is_whitespace) {
-            // GTF style: key "value" or key value
             let key = k.trim();
             let val = v.trim().trim_matches('"');
             if !key.is_empty() {

@@ -31,6 +31,16 @@ fn py_err(e: Box<dyn std::error::Error + Send + Sync>) -> PyErr {
     PyValueError::new_err(e.to_string())
 }
 
+#[inline]
+fn checked_width(start: u64, end: u64) -> PyResult<u64> {
+    if start == 0 || end < start {
+        return Err(PyValueError::new_err(
+            "invalid region: require 1 <= start <= end",
+        ));
+    }
+    Ok(end.saturating_sub(start).saturating_add(1))
+}
+
 fn counts_from_2d(arr: &PyReadonlyArray2<'_, u64>) -> PyResult<Vec<Counts>> {
     let shape = arr.shape();
     if shape[1] < 2 || shape[1] > 4 {
@@ -185,6 +195,7 @@ fn py_hwe_exact_test(obs_hets: u64, obs_hom1: u64, obs_hom2: u64) -> f64 {
 
 #[pyfunction]
 #[pyo3(name = "weir_cockerham_fst")]
+#[allow(clippy::type_complexity)]
 fn py_weir_cockerham_fst<'py>(
     py: Python<'py>,
     g: PyReadonlyArray3<'py, i8>,
@@ -313,6 +324,7 @@ fn py_ehh_decay<'py>(
 
 #[pyfunction]
 #[pyo3(name = "xpehh", signature = (h1, h2, pos, min_ehh=0.05, include_edges=false, gap_scale=20000.0, max_gap=200000.0))]
+#[allow(clippy::too_many_arguments)]
 fn py_xpehh<'py>(
     py: Python<'py>,
     h1: PyReadonlyArray2<'py, i8>,
@@ -347,6 +359,7 @@ fn py_xpehh<'py>(
 
 #[pyfunction]
 #[pyo3(name = "ihs", signature = (h, pos, min_maf=0.05, min_ehh=0.05, include_edges=false, gap_scale=20000.0, max_gap=200000.0))]
+#[allow(clippy::too_many_arguments)]
 fn py_ihs<'py>(
     py: Python<'py>,
     h: PyReadonlyArray2<'py, i8>,
@@ -403,6 +416,7 @@ fn py_xpnsl<'py>(
 
 #[pyfunction]
 #[pyo3(name = "pca", signature = (gn, n_components=10, ploidy=2.0))]
+#[allow(clippy::type_complexity)]
 fn py_pca<'py>(
     py: Python<'py>,
     gn: PyReadonlyArray2<'py, f64>,
@@ -706,7 +720,7 @@ fn py_qc_scan<'py>(
                 region: Region {
                     start,
                     end,
-                    width: end - start + 1,
+                    width: checked_width(start, end)?,
                 },
                 samples: srefs.as_deref(),
                 filter: if pass_only { Filter::Pass } else { Filter::All },
@@ -744,7 +758,7 @@ fn py_load_dosages<'py>(
                 region: Region {
                     start,
                     end,
-                    width: end - start + 1,
+                    width: checked_width(start, end)?,
                 },
                 samples: srefs.as_deref(),
                 filter: if pass_only { Filter::Pass } else { Filter::All },
@@ -782,7 +796,7 @@ fn py_read_plink_dosages<'py>(
             let region = Region {
                 start,
                 end,
-                width: end - start + 1,
+                width: checked_width(start, end)?,
             };
             let opts = PlinkOptions {
                 order: if count_a1 {
@@ -824,7 +838,7 @@ fn py_plink_qc_scan<'py>(
             let region = Region {
                 start,
                 end,
-                width: end - start + 1,
+                width: checked_width(start, end)?,
             };
             let opts = PlinkOptions {
                 order: if count_a1 {
@@ -912,7 +926,7 @@ fn py_read_vcf_dosages<'py>(
                 region: Region {
                     start,
                     end,
-                    width: end - start + 1,
+                    width: checked_width(start, end)?,
                 },
                 samples: srefs.as_deref(),
                 filter: if pass_only { Filter::Pass } else { Filter::All },
@@ -951,7 +965,7 @@ fn py_vcf_qc_scan<'py>(
                 region: Region {
                     start,
                     end,
-                    width: end - start + 1,
+                    width: checked_width(start, end)?,
                 },
                 samples: srefs.as_deref(),
                 filter: if pass_only { Filter::Pass } else { Filter::All },
@@ -1196,7 +1210,7 @@ fn py_read_bcf_dosages<'py>(
                 region: Region {
                     start,
                     end,
-                    width: end - start + 1,
+                    width: checked_width(start, end)?,
                 },
                 samples: srefs.as_deref(),
                 filter: if pass_only { Filter::Pass } else { Filter::All },
@@ -1237,7 +1251,7 @@ fn py_bcf_qc_scan<'py>(
                 region: Region {
                     start,
                     end,
-                    width: end - start + 1,
+                    width: checked_width(start, end)?,
                 },
                 samples: srefs.as_deref(),
                 filter: if pass_only { Filter::Pass } else { Filter::All },
@@ -1547,6 +1561,7 @@ fn py_tskit_afs<'py>(
 
 #[pyfunction]
 #[pyo3(name = "tskit_load_dosages", signature = (path, diploid=false))]
+#[allow(clippy::type_complexity)]
 fn py_tskit_load_dosages<'py>(
     py: Python<'py>,
     path: &str,
@@ -1813,6 +1828,7 @@ impl PyTreeSequence {
     }
 
     #[pyo3(signature = (diploid=false))]
+    #[allow(clippy::type_complexity)]
     fn load_dosages<'py>(
         &self,
         py: Python<'py>,
@@ -1842,9 +1858,10 @@ fn py_phased_ld_matrix<'py>(
     Bound<'py, PyArray1<u64>>,
 )> {
     let s = haplotypes.shape();
-    let data = haplotypes.as_slice()?;
+    // Copy owned buffer before releasing the GIL to prevent Python-side aliasing/data races.
+    let data = haplotypes.as_slice()?.to_vec();
     let rows = py
-        .detach(|| ld::phased_ld_matrix(data, s[0], s[1]))
+        .detach(move || ld::phased_ld_matrix(&data, s[0], s[1]))
         .map_err(py_err)?;
     let n = rows.len();
     let mut d = Vec::with_capacity(n);
@@ -1888,10 +1905,10 @@ fn py_phased_bounded_ld<'py>(
     Bound<'py, PyArray1<u64>>,
 )> {
     let s = haplotypes.shape();
-    let data = haplotypes.as_slice()?;
-    let pos = positions.as_slice()?;
+    let data = haplotypes.as_slice()?.to_vec();
+    let pos = positions.as_slice()?.to_vec();
     let pairs = py
-        .detach(|| ld::phased_bounded_ld(data, pos, s[1], max_distance, min_r2))
+        .detach(move || ld::phased_bounded_ld(&data, &pos, s[1], max_distance, min_r2))
         .map_err(py_err)?;
     let n = pairs.len();
     let mut ii = Vec::with_capacity(n);
@@ -1941,10 +1958,10 @@ fn py_phased_ld_decay<'py>(
     Bound<'py, PyArray1<f64>>,
 )> {
     let s = haplotypes.shape();
-    let data = haplotypes.as_slice()?;
-    let pos = positions.as_slice()?;
+    let data = haplotypes.as_slice()?.to_vec();
+    let pos = positions.as_slice()?.to_vec();
     let bins = py
-        .detach(|| ld::phased_ld_decay(data, pos, s[1], max_distance, bin_size))
+        .detach(move || ld::phased_ld_decay(&data, &pos, s[1], max_distance, bin_size))
         .map_err(py_err)?;
     let n = bins.len();
     let mut starts = Vec::with_capacity(n);
@@ -2028,22 +2045,22 @@ fn py_gwas_linear<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let gs = dosages.shape();
     let ys = y.shape();
-    let g_data = dosages.as_slice()?;
-    let y_data = y.as_slice()?;
+    let g_data = dosages.as_slice()?.to_vec();
+    let y_data = y.as_slice()?.to_vec();
     let c_pair = match &covars {
-        Some(c) => Some((c.as_slice()?, c.shape()[1])),
+        Some(c) => Some((c.as_slice()?.to_vec(), c.shape()[1])),
         None => None,
     };
     let res = py
-        .detach(|| {
+        .detach(move || {
             gwas::gwas_linear(
-                g_data,
+                &g_data,
                 gs[0],
                 gs[1],
-                y_data,
+                &y_data,
                 ys[1],
-                c_pair.map(|(s, _)| s),
-                c_pair.map(|(_, k)| k).unwrap_or(0),
+                c_pair.as_ref().map(|(s, _)| s.as_slice()),
+                c_pair.as_ref().map(|(_, k)| *k).unwrap_or(0),
             )
         })
         .map_err(py_err)?;
@@ -2077,21 +2094,21 @@ fn py_gwas_logistic<'py>(
     always_firth: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let gs = dosages.shape();
-    let g_data = dosages.as_slice()?;
-    let y_data = y.as_slice()?;
+    let g_data = dosages.as_slice()?.to_vec();
+    let y_data = y.as_slice()?.to_vec();
     let c_pair = match &covars {
-        Some(c) => Some((c.as_slice()?, c.shape()[1])),
+        Some(c) => Some((c.as_slice()?.to_vec(), c.shape()[1])),
         None => None,
     };
     let res = py
-        .detach(|| {
+        .detach(move || {
             gwas::gwas_logistic(
-                g_data,
+                &g_data,
                 gs[0],
                 gs[1],
-                y_data,
-                c_pair.map(|(s, _)| s),
-                c_pair.map(|(_, k)| k).unwrap_or(0),
+                &y_data,
+                c_pair.as_ref().map(|(s, _)| s.as_slice()),
+                c_pair.as_ref().map(|(_, k)| *k).unwrap_or(0),
                 always_firth,
             )
         })
@@ -2115,9 +2132,9 @@ fn py_maximal_independent_set<'py>(
     condensed_rel: PyReadonlyArray1<'py, f64>,
     threshold: f64,
 ) -> PyResult<Bound<'py, PyArray1<usize>>> {
-    let rel = condensed_rel.as_slice()?;
+    let rel = condensed_rel.as_slice()?.to_vec();
     let keep = py
-        .detach(|| statgen::maximal_independent_set(n_samples, rel, threshold))
+        .detach(move || statgen::maximal_independent_set(n_samples, &rel, threshold))
         .map_err(py_err)?;
     Ok(keep.into_pyarray(py))
 }
@@ -2131,10 +2148,10 @@ fn py_prs_score<'py>(
     impute_mean: bool,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let s = dosages.shape();
-    let d = dosages.as_slice()?;
-    let w = weights.as_slice()?;
+    let d = dosages.as_slice()?.to_vec();
+    let w = weights.as_slice()?.to_vec();
     let scores = py
-        .detach(|| statgen::prs_score(d, s[0], s[1], w, impute_mean))
+        .detach(move || statgen::prs_score(&d, s[0], s[1], &w, impute_mean))
         .map_err(py_err)?;
     Ok(scores.into_pyarray(py))
 }
@@ -2152,7 +2169,7 @@ fn py_ld_clump<'py>(
     p2: f64,
     r2: f64,
 ) -> PyResult<Bound<'py, PyList>> {
-    let p = p_values.as_slice()?;
+    let p = p_values.as_slice()?.to_vec();
     let ii = i_idx.as_slice()?;
     let jj = j_idx.as_slice()?;
     let rr = r2_vals.as_slice()?;
@@ -2166,7 +2183,7 @@ fn py_ld_clump<'py>(
         .map(|((&i, &j), &v)| (i, j, v))
         .collect();
     let clumps = py
-        .detach(|| statgen::ld_clump(p, &edges, p1, p2, r2))
+        .detach(move || statgen::ld_clump(&p, &edges, p1, p2, r2))
         .map_err(py_err)?;
     let out = PyList::empty(py);
     for c in clumps {
@@ -2192,7 +2209,7 @@ fn py_admixture_em<'py>(
     accelerate: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let s = dosages.shape();
-    let data = dosages.as_slice()?;
+    let data = dosages.as_slice()?.to_vec();
     let opts = admixture::AdmixtureOptions {
         k,
         max_iter,
@@ -2201,7 +2218,7 @@ fn py_admixture_em<'py>(
         accelerate,
     };
     let res = py
-        .detach(|| admixture::admixture_em(data, s[0], s[1], opts))
+        .detach(move || admixture::admixture_em(&data, s[0], s[1], opts))
         .map_err(py_err)?;
     let d = PyDict::new(py);
     d.set_item("q", to_py_arr2(py, res.q, res.n_samples, res.k)?)?;

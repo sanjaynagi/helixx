@@ -231,7 +231,7 @@ def main() -> None:
                 gn_d = np.ascontiguousarray(gn.T)
                 da_d = da.from_array(gn_d, chunks=(200, 2000))
                 _, t_rs, _, _ = bench(
-                    lambda: helixx.pairwise_distance(gn_f64, "euclidean")
+                    lambda: helixx.pairwise_distance(gn, "euclidean")
                 )
                 _, t_sg, _, _ = bench(
                     lambda: sgkit.pairwise_distance(da_d, metric="euclidean").compute()
@@ -304,6 +304,36 @@ def main() -> None:
                 record("pc_relate (2k x 200, 2 PCs)", t_rs, t_sg, f"max |dphi|={err:.1e}")
             except Exception as e:
                 print(f"SKIP pc_relate: {e}")
+
+            # gwas_linear (multi-trait FWL)
+            try:
+                cov_g = rng.normal(size=(ns, 3)).astype(np.float64)
+                y_g = rng.normal(size=(ns, 2)).astype(np.float64)
+                y_g[:, 0] += 0.35 * gn_f64[10]
+                ds_gw = ds2_dask.assign(
+                    sample_covariate=(["samples", "covariates"], cov_g),
+                    sample_trait=(["samples", "traits"], y_g),
+                )
+                r_rs_g, t_rs, _, _ = bench(lambda: helixx.gwas_linear(gn, y_g, cov_g))
+                r_sg_g, t_sg, _, _ = bench(
+                    lambda: sgkit.gwas_linear_regression(
+                        ds_gw,
+                        dosage="call_dosage",
+                        covariates="sample_covariate",
+                        traits="sample_trait",
+                    ).compute()
+                )
+                db = float(
+                    np.nanmax(np.abs(r_rs_g["beta"] - r_sg_g["variant_linreg_beta"].values))
+                )
+                record(
+                    "gwas_linear (2k x 200, 2t, 3c)",
+                    t_rs,
+                    t_sg,
+                    f"max |db|={db:.1e}",
+                )
+            except Exception as e:
+                print(f"SKIP gwas_linear: {e}")
 
             # variant_stats + HWE
             try:
