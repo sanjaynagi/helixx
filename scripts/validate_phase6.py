@@ -13,8 +13,8 @@ import msprime
 import numpy as np
 import tskit
 
-dylib = Path("target/release/liballel_rs.dylib")
-so_src = dylib if dylib.exists() else Path("target/release/liballel_rs.so")
+dylib = Path("target/release/libhelixx.dylib")
+so_src = dylib if dylib.exists() else Path("target/release/libhelixx.so")
 assert so_src.exists(), f"missing compiled extension {so_src}"
 
 
@@ -46,16 +46,16 @@ def make_demography_ts(
 
 with tempfile.TemporaryDirectory() as tmp:
     tmp_p = Path(tmp)
-    shutil.copyfile(so_src, tmp_p / "allel_rs.so")
+    shutil.copyfile(so_src, tmp_p / "helixx.so")
     sys.path.insert(0, tmp)
-    import allel_rs
+    import helixx
 
     # 1. Exact parity check across 4 populations, recurrent/multiallelic mutations, windows, branch & site modes
     ts, sets = make_demography_ts(n_per_pop=10, seq_len=5_000.0, seed=7)
     tree_path = str(tmp_p / "parity.trees")
     ts.dump(tree_path)
 
-    info = allel_rs.tskit_info(tree_path)
+    info = helixx.tskit_info(tree_path)
     assert info["sequence_length"] == ts.sequence_length
     assert info["num_nodes"] == ts.num_nodes
     assert info["num_edges"] == ts.num_edges
@@ -67,7 +67,7 @@ with tempfile.TemporaryDirectory() as tmp:
     wins = [0.0, 1000.0, 2500.0, 4000.0, 5000.0]
     for mode in ("branch", "site"):
         for w in (None, wins):
-            got_div = allel_rs.tskit_diversity(tree_path, sets, mode=mode, windows=w)
+            got_div = helixx.tskit_diversity(tree_path, sets, mode=mode, windows=w)
             ref_div = ts.diversity(sets, mode=mode, windows=w)
             ref_div = np.atleast_2d(ref_div)
             np.testing.assert_allclose(
@@ -75,7 +75,7 @@ with tempfile.TemporaryDirectory() as tmp:
             )
 
             idx2 = [(0, 1), (0, 2), (2, 3), (1, 3)]
-            got_dx = allel_rs.tskit_divergence(
+            got_dx = helixx.tskit_divergence(
                 tree_path, sets, idx2, mode=mode, windows=w
             )
             ref_dx = np.atleast_2d(
@@ -85,7 +85,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 got_dx, ref_dx, rtol=1e-11, atol=1e-12, err_msg=f"divx {mode} {w}"
             )
 
-            got_fst = allel_rs.tskit_fst(tree_path, sets, idx2, mode=mode, windows=w)
+            got_fst = helixx.tskit_fst(tree_path, sets, idx2, mode=mode, windows=w)
             ref_fst = np.atleast_2d(ts.Fst(sets, indexes=idx2, mode=mode, windows=w))
             np.testing.assert_allclose(
                 got_fst,
@@ -96,7 +96,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 err_msg=f"fst {mode} {w}",
             )
 
-            got_seg = allel_rs.tskit_segregating_sites(
+            got_seg = helixx.tskit_segregating_sites(
                 tree_path, sets, mode=mode, windows=w
             )
             ref_seg = np.atleast_2d(ts.segregating_sites(sets, mode=mode, windows=w))
@@ -104,7 +104,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 got_seg, ref_seg, rtol=1e-11, atol=1e-12, err_msg=f"seg {mode} {w}"
             )
 
-            got_td = allel_rs.tskit_tajimas_d(tree_path, sets, mode=mode, windows=w)
+            got_td = helixx.tskit_tajimas_d(tree_path, sets, mode=mode, windows=w)
             ref_td = np.atleast_2d(ts.Tajimas_D(sets, mode=mode, windows=w))
             np.testing.assert_allclose(
                 got_td,
@@ -115,28 +115,28 @@ with tempfile.TemporaryDirectory() as tmp:
                 err_msg=f"td {mode} {w}",
             )
 
-            got_f2 = allel_rs.tskit_f2(tree_path, sets, idx2, mode=mode, windows=w)
+            got_f2 = helixx.tskit_f2(tree_path, sets, idx2, mode=mode, windows=w)
             ref_f2 = np.atleast_2d(ts.f2(sets, indexes=idx2, mode=mode, windows=w))
             np.testing.assert_allclose(
                 got_f2, ref_f2, rtol=1e-10, atol=1e-12, err_msg=f"f2 {mode} {w}"
             )
 
             idx3 = [(0, 1, 2), (2, 0, 3)]
-            got_f3 = allel_rs.tskit_f3(tree_path, sets, idx3, mode=mode, windows=w)
+            got_f3 = helixx.tskit_f3(tree_path, sets, idx3, mode=mode, windows=w)
             ref_f3 = np.atleast_2d(ts.f3(sets, indexes=idx3, mode=mode, windows=w))
             np.testing.assert_allclose(
                 got_f3, ref_f3, rtol=1e-10, atol=1e-12, err_msg=f"f3 {mode} {w}"
             )
 
             idx4 = [(0, 1, 2, 3), (0, 2, 1, 3)]
-            got_f4 = allel_rs.tskit_f4(tree_path, sets, idx4, mode=mode, windows=w)
+            got_f4 = helixx.tskit_f4(tree_path, sets, idx4, mode=mode, windows=w)
             ref_f4 = np.atleast_2d(ts.f4(sets, indexes=idx4, mode=mode, windows=w))
             np.testing.assert_allclose(
                 got_f4, ref_f4, rtol=1e-10, atol=1e-12, err_msg=f"f4 {mode} {w}"
             )
 
         for pol in (True, False):
-            got_afs = allel_rs.tskit_afs(
+            got_afs = helixx.tskit_afs(
                 tree_path, sets[0], mode=mode, polarised=pol, span_normalise=True
             )
             ref_afs = ts.allele_frequency_spectrum(
@@ -156,7 +156,7 @@ with tempfile.TemporaryDirectory() as tmp:
     )
 
     # 2. Materialized dosages parity vs tskit.genotype_matrix() on biallelic sites
-    pos_rs, g_rs = allel_rs.tskit_load_dosages(tree_path, diploid=False)
+    pos_rs, g_rs = helixx.tskit_load_dosages(tree_path, diploid=False)
     G_ref = ts.genotype_matrix()
     keep = []
     for i, var in enumerate(ts.variants()):
@@ -182,29 +182,29 @@ with tempfile.TemporaryDirectory() as tmp:
     for label, fn_rs, fn_ts in [
         (
             "diversity (branch)",
-            lambda: allel_rs.tskit_diversity(big_path, sets_big, mode="branch"),
+            lambda: helixx.tskit_diversity(big_path, sets_big, mode="branch"),
             lambda: ts_big.diversity(sets_big, mode="branch"),
         ),
         (
             "diversity (site)",
-            lambda: allel_rs.tskit_diversity(big_path, sets_big, mode="site"),
+            lambda: helixx.tskit_diversity(big_path, sets_big, mode="site"),
             lambda: ts_big.diversity(sets_big, mode="site"),
         ),
         (
             "f4 (branch)",
-            lambda: allel_rs.tskit_f4(
+            lambda: helixx.tskit_f4(
                 big_path, sets_big, [(0, 1, 2, 3)], mode="branch"
             ),
             lambda: ts_big.f4(sets_big, indexes=[(0, 1, 2, 3)], mode="branch"),
         ),
         (
             "f4 (site)",
-            lambda: allel_rs.tskit_f4(big_path, sets_big, [(0, 1, 2, 3)], mode="site"),
+            lambda: helixx.tskit_f4(big_path, sets_big, [(0, 1, 2, 3)], mode="site"),
             lambda: ts_big.f4(sets_big, indexes=[(0, 1, 2, 3)], mode="site"),
         ),
         (
             "afs (branch)",
-            lambda: allel_rs.tskit_afs(big_path, sets_big[0], mode="branch"),
+            lambda: helixx.tskit_afs(big_path, sets_big[0], mode="branch"),
             lambda: ts_big.allele_frequency_spectrum([sets_big[0]], mode="branch"),
         ),
     ]:
@@ -223,5 +223,5 @@ with tempfile.TemporaryDirectory() as tmp:
         mr = float(np.median(t_rs))
         mt = float(np.median(t_ts))
         print(
-            f"  {label:22s}: allel-rs {mr:6.2f} ms (incl. file load) | tskit {mt:6.2f} ms (in-mem) | {mt / mr:.2f}x"
+            f"  {label:22s}: helixx {mr:6.2f} ms (incl. file load) | tskit {mt:6.2f} ms (in-mem) | {mt / mr:.2f}x"
         )

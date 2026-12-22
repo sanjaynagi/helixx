@@ -1,6 +1,6 @@
 //! Pure-Rust integration tests for Phase 6 (`tskit` kastore v1.0 loader & direct stats).
 //! Works with `--no-default-features` (zero external dependencies).
-use allel_rs::tskit::{StatMode, TreeSequence};
+use helixx::tskit::{StatMode, TreeSequence};
 
 /// Minimal kastore v1.0 writer for synthetic test tree sequences.
 fn build_kastore(items: &[(&str, u8, &[u8], usize)]) -> Vec<u8> {

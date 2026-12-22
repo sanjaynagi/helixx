@@ -1,4 +1,4 @@
-use allel_rs::{AllCallable, Counts, Region, Result};
+use helixx::{AllCallable, Counts, Region, Result};
 
 #[test]
 fn partial_calls_and_padding() -> Result<()> {
@@ -123,7 +123,7 @@ fn randomized_rechunking_and_sample_remapping() -> Result<()> {
 
 #[test]
 fn clipped_intervals_and_invalid_inputs() -> Result<()> {
-    use allel_rs::{Callable, Genotypes, Windows};
+    use helixx::{Callable, Genotypes, Windows};
     let region = Region {
         start: 4,
         end: 11,
@@ -177,7 +177,7 @@ fn hudson_excludes_singletons_from_both_sums() -> Result<()> {
 
 #[test]
 fn masked_order_and_sparse_calls() -> Result<()> {
-    use allel_rs::{Callable, Windows};
+    use helixx::{Callable, Windows};
     let mut w = Windows::with_mask(
         Region {
             start: 1,
@@ -230,7 +230,7 @@ fn dense_word_boundaries_and_invalid_lanes() -> Result<()> {
 
 #[test]
 fn haplotype_mask_matches_gather_and_handles_edges() -> Result<()> {
-    use allel_rs::HaplotypeMask;
+    use helixx::HaplotypeMask;
     assert!(HaplotypeMask::new(4, [&[0, 0], &[1]]).is_err());
     assert!(HaplotypeMask::new(4, [&[0, 1], &[1, 2]]).is_err());
     assert!(HaplotypeMask::new(4, [&[4], &[0]]).is_err());

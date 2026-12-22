@@ -12,8 +12,8 @@ import allel
 import numpy as np
 import zarr
 
-dylib = Path("target/release/liballel_rs.dylib")
-so_src = dylib if dylib.exists() else Path("target/release/liballel_rs.so")
+dylib = Path("target/release/libhelixx.dylib")
+so_src = dylib if dylib.exists() else Path("target/release/libhelixx.so")
 assert so_src.exists(), f"missing compiled extension {so_src}"
 
 
@@ -73,10 +73,10 @@ def median_ms(fn, reps=7, warmup=1) -> float:
 
 with tempfile.TemporaryDirectory() as tmp:
     tmp_p = Path(tmp)
-    target = tmp_p / "allel_rs.so"
+    target = tmp_p / "helixx.so"
     shutil.copyfile(so_src, target)
     sys.path.insert(0, tmp)
-    import allel_rs
+    import helixx
 
     # 1. VCF Zarr 0.4 compatibility
     v04 = tmp_p / "tiny_04.vcz"
@@ -85,10 +85,10 @@ with tempfile.TemporaryDirectory() as tmp:
     attrs = json.loads(zattrs.read_text())
     attrs["vcf_zarr_version"] = "0.4"
     zattrs.write_text(json.dumps(attrs))
-    w_v05 = allel_rs.scan_windows(
+    w_v05 = helixx.scan_windows(
         "tests/tiny.vcz", "1", 1, 100, 100, ["s0", "s1"], ["s2", "s3", "s4"]
     )
-    w_v04 = allel_rs.scan_windows(
+    w_v04 = helixx.scan_windows(
         str(v04), "1", 1, 100, 100, ["s0", "s1"], ["s2", "s3", "s4"]
     )
     assert w_v04 == w_v05, f"v0.4 mismatch: {w_v04} vs {w_v05}"
@@ -97,16 +97,16 @@ with tempfile.TemporaryDirectory() as tmp:
     # 2. Real Zarr v3 compatibility
     v3 = tmp_p / "tiny_v3.vcz"
     write_vcz_v3(Path("tests/tiny.vcz"), v3)
-    w_v3 = allel_rs.scan_windows(
+    w_v3 = helixx.scan_windows(
         str(v3), "1", 1, 100, 100, ["s0", "s1"], ["s2", "s3", "s4"]
     )
     assert w_v3 == w_v05, f"Zarr v3 mismatch: {w_v3} vs {w_v05}"
-    qc_v3 = allel_rs.qc_scan(str(v3), "1", 1, 100)
-    qc_v2 = allel_rs.qc_scan("tests/tiny.vcz", "1", 1, 100)
+    qc_v3 = helixx.qc_scan(str(v3), "1", 1, 100)
+    qc_v2 = helixx.qc_scan("tests/tiny.vcz", "1", 1, 100)
     assert list(qc_v3["positions"]) == list(qc_v2["positions"])
     np.testing.assert_allclose(qc_v3["maf"], qc_v2["maf"], equal_nan=True)
-    _, dpos_v3, dmat_v3 = allel_rs.load_dosages(str(v3), "1", 1, 100)
-    _, dpos_v2, dmat_v2 = allel_rs.load_dosages("tests/tiny.vcz", "1", 1, 100)
+    _, dpos_v3, dmat_v3 = helixx.load_dosages(str(v3), "1", 1, 100)
+    _, dpos_v2, dmat_v2 = helixx.load_dosages("tests/tiny.vcz", "1", 1, 100)
     np.testing.assert_array_equal(dpos_v3, dpos_v2)
     np.testing.assert_array_equal(dmat_v3, dmat_v2)
     print("PASS: Zarr v3 compatibility (scan_windows, qc_scan, load_dosages)")
@@ -151,11 +151,11 @@ with tempfile.TemporaryDirectory() as tmp:
         fh.write(vcf_text.encode())
 
     # Correctness cross-checks across PLINK, VCF, VCF.GZ, and scikit-allel
-    _, p_pos, p_dos = allel_rs.read_plink_dosages(
+    _, p_pos, p_dos = helixx.read_plink_dosages(
         str(plink_prefix), "1", 1, int(pos[-1])
     )
-    _, v_pos, v_dos = allel_rs.read_vcf_dosages(str(vcf_path), "1", 1, int(pos[-1]))
-    _, g_pos, g_dos = allel_rs.read_vcf_dosages(str(vcf_gz_path), "1", 1, int(pos[-1]))
+    _, v_pos, v_dos = helixx.read_vcf_dosages(str(vcf_path), "1", 1, int(pos[-1]))
+    _, g_pos, g_dos = helixx.read_vcf_dosages(str(vcf_gz_path), "1", 1, int(pos[-1]))
     np.testing.assert_array_equal(p_pos, pos)
     np.testing.assert_array_equal(p_dos, dos)
     np.testing.assert_array_equal(v_pos, pos)
@@ -168,10 +168,10 @@ with tempfile.TemporaryDirectory() as tmp:
     ref_dos = np.where(gt_ref.is_called(), gt_ref.to_n_alt(), -1).astype(np.int8)
     np.testing.assert_array_equal(p_dos, ref_dos)
 
-    pw = allel_rs.plink_scan_windows(
+    pw = helixx.plink_scan_windows(
         str(plink_prefix), "1", 1, int(pos[-1]), int(pos[-1]), pop_a, pop_b
     )
-    vw = allel_rs.vcf_scan_windows(
+    vw = helixx.vcf_scan_windows(
         str(vcf_path), "1", 1, int(pos[-1]), int(pos[-1]), pop_a, pop_b
     )
     assert pw == vw
@@ -179,16 +179,16 @@ with tempfile.TemporaryDirectory() as tmp:
 
     end = int(pos[-1])
     t_plink_dos = median_ms(
-        lambda: allel_rs.read_plink_dosages(str(plink_prefix), "1", 1, end)
+        lambda: helixx.read_plink_dosages(str(plink_prefix), "1", 1, end)
     )
     t_plink_win = median_ms(
-        lambda: allel_rs.plink_scan_windows(
+        lambda: helixx.plink_scan_windows(
             str(plink_prefix), "1", 1, end, end, pop_a, pop_b
         )
     )
-    t_vcf_dos = median_ms(lambda: allel_rs.read_vcf_dosages(str(vcf_path), "1", 1, end))
+    t_vcf_dos = median_ms(lambda: helixx.read_vcf_dosages(str(vcf_path), "1", 1, end))
     t_vcfgz_dos = median_ms(
-        lambda: allel_rs.read_vcf_dosages(str(vcf_gz_path), "1", 1, end)
+        lambda: helixx.read_vcf_dosages(str(vcf_gz_path), "1", 1, end)
     )
     t_py_vcf = median_ms(
         lambda: allel.read_vcf(str(vcf_path), fields=["calldata/GT"]), reps=3
@@ -197,10 +197,10 @@ with tempfile.TemporaryDirectory() as tmp:
         lambda: allel.read_vcf(str(vcf_gz_path), fields=["calldata/GT"]), reps=3
     )
     print("BENCH (10,000 x 500 diploid, 5M genotypes, median ms):")
-    print(f"  allel-rs PLINK dosages: {t_plink_dos:.2f} ms")
-    print(f"  allel-rs PLINK windows: {t_plink_win:.2f} ms")
-    print(f"  allel-rs VCF dosages:   {t_vcf_dos:.2f} ms")
-    print(f"  allel-rs VCF.GZ dosages:{t_vcfgz_dos:.2f} ms")
+    print(f"  helixx PLINK dosages: {t_plink_dos:.2f} ms")
+    print(f"  helixx PLINK windows: {t_plink_win:.2f} ms")
+    print(f"  helixx VCF dosages:   {t_vcf_dos:.2f} ms")
+    print(f"  helixx VCF.GZ dosages:{t_vcfgz_dos:.2f} ms")
     print(f"  scikit-allel read_vcf:  {t_py_vcf:.2f} ms ({t_py_vcf / t_vcf_dos:.2f}x)")
     print(
         f"  scikit-allel read_vcf.gz:{t_py_vcfgz:.2f} ms ({t_py_vcfgz / t_vcfgz_dos:.2f}x)"

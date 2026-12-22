@@ -1,5 +1,5 @@
 //! Cross-validation JSON emitter and IBIS/KING benchmark runner.
-use allel_rs::{
+use helixx::{
     Result, distance, genotype,
     ibis::{self, IbisOptions},
     ld,

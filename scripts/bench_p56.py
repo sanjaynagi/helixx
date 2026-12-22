@@ -11,8 +11,8 @@ import msprime
 import numpy as np
 import pysam
 
-dylib = Path("target/release/liballel_rs.dylib")
-so_src = dylib if dylib.exists() else Path("target/release/liballel_rs.so")
+dylib = Path("target/release/libhelixx.dylib")
+so_src = dylib if dylib.exists() else Path("target/release/libhelixx.so")
 assert so_src.exists(), f"missing compiled extension {so_src}"
 
 
@@ -30,9 +30,9 @@ def bench(label: str, fn, reps: int = 5) -> float:
 
 with tempfile.TemporaryDirectory() as tmp:
     tmp_p = Path(tmp)
-    shutil.copyfile(so_src, tmp_p / "allel_rs.so")
+    shutil.copyfile(so_src, tmp_p / "helixx.so")
     sys.path.insert(0, tmp)
-    import allel_rs
+    import helixx
 
     rng = np.random.default_rng(42)
     print("=== Phase 5 benchmarks ===")
@@ -43,7 +43,7 @@ with tempfile.TemporaryDirectory() as tmp:
         np.int8
     )
     pcs = rng.normal(size=(ns, npcs))
-    bench("pc_relate (5k x 200, 4 PCs)", lambda: allel_rs.pc_relate(dos, pcs, 0.01))
+    bench("pc_relate (5k x 200, 4 PCs)", lambda: helixx.pc_relate(dos, pcs, 0.01))
 
     # 2. roh_mhmm: 50,000 SNPs across 50 Mbp contig
     csize = 50_000_000
@@ -58,7 +58,7 @@ with tempfile.TemporaryDirectory() as tmp:
     )
     bench(
         "roh_mhmm (50k SNPs, 50 Mbp)",
-        lambda: allel_rs.roh_mhmm(
+        lambda: helixx.roh_mhmm(
             rdos,
             rpos,
             phet_roh=0.001,
@@ -75,7 +75,7 @@ with tempfile.TemporaryDirectory() as tmp:
         )
         for _ in range(16)
     ]
-    bench("all_pairs_fst (16 pops x 10k)", lambda: allel_rs.all_pairs_fst(pops))
+    bench("all_pairs_fst (16 pops x 10k)", lambda: helixx.all_pairs_fst(pops))
 
     # 4. windowed_weir_cockerham_fst: 10k variants x 100 samples
     calls = rng.integers(0, 2, size=(10_000, 100, 2), dtype=np.int8)
@@ -83,7 +83,7 @@ with tempfile.TemporaryDirectory() as tmp:
     subpops = [list(range(50)), list(range(50, 100))]
     t_rs = bench(
         "win_wc_fst rs (10k x 100)",
-        lambda: allel_rs.windowed_weir_cockerham_fst(
+        lambda: helixx.windowed_weir_cockerham_fst(
             calls, subpops, 1, wpos, 1, 1_000_000, 100_000
         ),
     )
@@ -128,7 +128,7 @@ with tempfile.TemporaryDirectory() as tmp:
             vout.write(rec)
     bench(
         "read_bcf_dosages (10k x 200)",
-        lambda: allel_rs.read_bcf_dosages(str(bcf_p), "1", 1, 1_000_000),
+        lambda: helixx.read_bcf_dosages(str(bcf_p), "1", 1, 1_000_000),
     )
 
     print("\n=== Phase 6 benchmarks (2,000 samples, ~1.5M edges, 100k sites) ===")
@@ -153,26 +153,26 @@ with tempfile.TemporaryDirectory() as tmp:
         f"  samples={ts.num_samples}, nodes={ts.num_nodes}, edges={ts.num_edges}, sites={ts.num_sites}, muts={ts.num_mutations}"
     )
 
-    has_handle = hasattr(allel_rs, "PyTreeSequence")
+    has_handle = hasattr(helixx, "PyTreeSequence")
     if has_handle:
-        handle = allel_rs.PyTreeSequence(ts_path)
+        handle = helixx.PyTreeSequence(ts_path)
 
     for label, fn_rs, fn_inmem, fn_ts in [
         (
             "diversity (branch)",
-            lambda: allel_rs.tskit_diversity(ts_path, sets, mode="branch"),
+            lambda: helixx.tskit_diversity(ts_path, sets, mode="branch"),
             (lambda: handle.diversity(sets, mode="branch")) if has_handle else None,
             lambda: ts.diversity(sets, mode="branch"),
         ),
         (
             "diversity (site)",
-            lambda: allel_rs.tskit_diversity(ts_path, sets, mode="site"),
+            lambda: helixx.tskit_diversity(ts_path, sets, mode="site"),
             (lambda: handle.diversity(sets, mode="site")) if has_handle else None,
             lambda: ts.diversity(sets, mode="site"),
         ),
         (
             "f4 (branch)",
-            lambda: allel_rs.tskit_f4(ts_path, sets, [(0, 1, 2, 3)], mode="branch"),
+            lambda: helixx.tskit_f4(ts_path, sets, [(0, 1, 2, 3)], mode="branch"),
             (lambda: handle.f4(sets, [(0, 1, 2, 3)], mode="branch"))
             if has_handle
             else None,
@@ -180,7 +180,7 @@ with tempfile.TemporaryDirectory() as tmp:
         ),
         (
             "f4 (site)",
-            lambda: allel_rs.tskit_f4(ts_path, sets, [(0, 1, 2, 3)], mode="site"),
+            lambda: helixx.tskit_f4(ts_path, sets, [(0, 1, 2, 3)], mode="site"),
             (lambda: handle.f4(sets, [(0, 1, 2, 3)], mode="site"))
             if has_handle
             else None,
@@ -188,7 +188,7 @@ with tempfile.TemporaryDirectory() as tmp:
         ),
         (
             "afs (branch)",
-            lambda: allel_rs.tskit_afs(ts_path, sets[0], mode="branch"),
+            lambda: helixx.tskit_afs(ts_path, sets[0], mode="branch"),
             (lambda: handle.afs(sets[0], mode="branch")) if has_handle else None,
             lambda: ts.allele_frequency_spectrum([sets[0]], mode="branch"),
         ),

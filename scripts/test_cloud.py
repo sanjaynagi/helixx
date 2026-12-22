@@ -15,8 +15,8 @@ from pathlib import Path
 import numpy as np
 import zarr
 
-dylib = Path("target/release/liballel_rs.dylib")
-so_src = dylib if dylib.exists() else Path("target/release/liballel_rs.so")
+dylib = Path("target/release/libhelixx.dylib")
+so_src = dylib if dylib.exists() else Path("target/release/libhelixx.so")
 assert so_src.exists(), f"missing compiled extension {so_src}"
 
 
@@ -157,10 +157,10 @@ def write_sharded_v3(src_v2: Path, dst_v3: Path) -> None:
 
 with tempfile.TemporaryDirectory() as tmp:
     tmp_p = Path(tmp)
-    target = tmp_p / "allel_rs.so"
+    target = tmp_p / "helixx.so"
     shutil.copyfile(so_src, target)
     sys.path.insert(0, tmp)
-    import allel_rs
+    import helixx
 
     root = tmp_p / "serve"
     root.mkdir()
@@ -177,15 +177,15 @@ with tempfile.TemporaryDirectory() as tmp:
 
     try:
         # Local reference
-        w_ref = allel_rs.scan_windows(
+        w_ref = helixx.scan_windows(
             "tests/tiny.vcz", "1", 1, 100, 100, ["s0", "s1"], ["s2", "s3", "s4"]
         )
-        qc_ref = allel_rs.qc_scan("tests/tiny.vcz", "1", 1, 100)
-        _, dpos_ref, dmat_ref = allel_rs.load_dosages("tests/tiny.vcz", "1", 1, 100)
+        qc_ref = helixx.qc_scan("tests/tiny.vcz", "1", 1, 100)
+        _, dpos_ref, dmat_ref = helixx.load_dosages("tests/tiny.vcz", "1", 1, 100)
 
         # 1. Plain HTTP Zarr v2 with 4 workers + transient 503 retry
         state.fail_once.add("tiny.vcz/call_genotype/0.0.0")
-        w_http = allel_rs.scan_windows(
+        w_http = helixx.scan_windows(
             f"{base}/tiny.vcz",
             "1",
             1,
@@ -197,10 +197,10 @@ with tempfile.TemporaryDirectory() as tmp:
         )
         assert w_http == w_ref, f"HTTP v2 mismatch: {w_http} vs {w_ref}"
         assert any(s == 503 for _, _, s, _ in state.requests), "expected 503 retry test"
-        qc_http = allel_rs.qc_scan(f"{base}/tiny.vcz", "1", 1, 100)
+        qc_http = helixx.qc_scan(f"{base}/tiny.vcz", "1", 1, 100)
         assert list(qc_http["positions"]) == list(qc_ref["positions"])
         np.testing.assert_allclose(qc_http["maf"], qc_ref["maf"], equal_nan=True)
-        _, dpos_http, dmat_http = allel_rs.load_dosages(f"{base}/tiny.vcz", "1", 1, 100)
+        _, dpos_http, dmat_http = helixx.load_dosages(f"{base}/tiny.vcz", "1", 1, 100)
         np.testing.assert_array_equal(dpos_http, dpos_ref)
         np.testing.assert_array_equal(dmat_http, dmat_ref)
         print(
@@ -209,7 +209,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
         # 2. Consolidated .zmetadata store (zero individual .zarray/.zattrs/.zgroup GETs!)
         state.requests.clear()
-        w_cons = allel_rs.scan_windows(
+        w_cons = helixx.scan_windows(
             f"{base}/consolidated.vcz",
             "1",
             1,
@@ -233,7 +233,7 @@ with tempfile.TemporaryDirectory() as tmp:
         # 3. Real Zarr v3 SHARDED store over HTTP (must use 206 Partial Content Range requests!)
         state.requests.clear()
         state.range_requests = 0
-        w_v3 = allel_rs.scan_windows(
+        w_v3 = helixx.scan_windows(
             f"{base}/sharded_v3.vcz",
             "1",
             1,
@@ -256,7 +256,7 @@ with tempfile.TemporaryDirectory() as tmp:
         os.environ["AWS_SECRET_ACCESS_KEY"] = "secretEXAMPLE"
         os.environ["AWS_SESSION_TOKEN"] = "tokenEXAMPLE"
         try:
-            w_s3 = allel_rs.scan_windows(
+            w_s3 = helixx.scan_windows(
                 "s3://my-bucket/consolidated.vcz",
                 "1",
                 1,

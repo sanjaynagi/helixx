@@ -3,7 +3,7 @@
 Fetches the Vgsc region (2L:2,350,000-2,460,000) for AG1000G-GH and AG1000G-BF-A
 from `gs://vo_agam_release_master_us_central1/v3` using `gcloud` auth, wraps the
 slice into a temporary standard VCF Zarr 0.5 store served over HTTP (with
-consolidated `.zmetadata`), and validates `allel_rs` (`scan_windows`, `qc_scan`,
+consolidated `.zmetadata`), and validates `helixx` (`scan_windows`, `qc_scan`,
 `load_dosages`, `weir_cockerham_fst`, `moving_tajima_d`, `grm`, `king_kinship`)
 against `scikit-allel` and NumPy references.
 
@@ -159,8 +159,8 @@ def write_standard_vcz(
 
 
 def main() -> None:
-    dylib = Path("target/release/liballel_rs.dylib")
-    so_src = dylib if dylib.exists() else Path("target/release/liballel_rs.so")
+    dylib = Path("target/release/libhelixx.dylib")
+    so_src = dylib if dylib.exists() else Path("target/release/libhelixx.so")
     assert so_src.exists(), f"missing compiled extension {so_src}"
 
     token = get_token()
@@ -220,9 +220,9 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_p = Path(tmp)
-        shutil.copyfile(so_src, tmp_p / "allel_rs.so")
+        shutil.copyfile(so_src, tmp_p / "helixx.so")
         sys.path.insert(0, tmp)
-        import allel_rs
+        import helixx
 
         vcz_dir = tmp_p / "ag3_vgsc.vcz"
         write_standard_vcz(vcz_dir, s_gh + s_bf, pos, refs, alts, flt, gt)
@@ -232,7 +232,7 @@ def main() -> None:
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         try:
             url = f"http://127.0.0.1:{port}/ag3_vgsc.vcz"
-            wins = allel_rs.scan_windows(
+            wins = helixx.scan_windows(
                 url, "2L", START, END, WIDTH, s_gh, s_bf, pass_only=True, workers=4
             )
             pos_m = pos[flt]
@@ -260,20 +260,20 @@ def main() -> None:
                 np.testing.assert_allclose(w["dxy"], r_dxy, rtol=1e-12, atol=1e-12)
                 np.testing.assert_allclose(w["fst"], r_fst, rtol=1e-12, atol=1e-12)
             print(
-                "PASS: generic allel_rs HTTP VCF Zarr scan_windows matches scikit-allel on Ag3 Vgsc"
+                "PASS: generic helixx HTTP VCF Zarr scan_windows matches scikit-allel on Ag3 Vgsc"
             )
 
             # Also spot-check QC scan and dosages on a 5,000 bp slice.
             # Note: Ag3 sites carry all 3 ALT bases per site (n_alleles == 4), so
             # biallelic-only Ti/Tv is 0 unless sites are subsetted to biallelic.
-            sids, dpos, dmat = allel_rs.load_dosages(url, "2L", START, START + 5_000)
+            sids, dpos, dmat = helixx.load_dosages(url, "2L", START, START + 5_000)
             assert sids == s_gh + s_bf
             assert dmat.shape == (len(dpos), len(sids))
-            qc = allel_rs.qc_scan(url, "2L", START, START + 5_000)
+            qc = helixx.qc_scan(url, "2L", START, START + 5_000)
             assert list(qc["positions"]) == dpos.tolist()
             assert int(np.sum(qc["sample_called"])) > 0
             print(
-                f"PASS: generic allel_rs HTTP qc_scan + load_dosages on Ag3 Vgsc "
+                f"PASS: generic helixx HTTP qc_scan + load_dosages on Ag3 Vgsc "
                 f"({len(dpos)} sites, {len(sids)} samples)"
             )
         finally:

@@ -1,4 +1,4 @@
-"""Phase 7 unified per-function correctness & benchmark matrix for allel-rs.
+"""Phase 7 unified per-function correctness & benchmark matrix for helixx.
 
 Compares every public functional group against canonical references:
   - scikit-allel 1.3.x (SFS, diversity, FST, Tajima's D, Garud H, EHH/iHS/nSL/XP-EHH/XP-nSL, LD, admixture, F_IS)
@@ -125,8 +125,8 @@ def main() -> None:
     parser.add_argument("--reps", type=int, default=7)
     args = parser.parse_args()
 
-    dylib = Path("target/release/liballel_rs.dylib")
-    so_src = dylib if dylib.exists() else Path("target/release/liballel_rs.so")
+    dylib = Path("target/release/libhelixx.dylib")
+    so_src = dylib if dylib.exists() else Path("target/release/libhelixx.so")
     assert so_src.exists(), f"missing compiled extension {so_src}"
 
     rows: list[dict] = []
@@ -172,15 +172,15 @@ def main() -> None:
         )
 
     print(
-        "| Group | Function | Reference | allel-rs ms | Ref ms | Speedup | Max err | Status |"
+        "| Group | Function | Reference | helixx ms | Ref ms | Speedup | Max err | Status |"
     )
     print("| --- | --- | --- | ---: | ---: | ---: | ---: | --- |")
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_p = Path(tmp)
-        shutil.copyfile(so_src, tmp_p / "allel_rs.so")
+        shutil.copyfile(so_src, tmp_p / "helixx.so")
         sys.path.insert(0, tmp)
-        import allel_rs
+        import helixx
 
         rng = np.random.default_rng(2026)
 
@@ -202,14 +202,14 @@ def main() -> None:
         n_chrom = 2 * ns
 
         # === 1. SFS & Neutrality ===
-        r, tm, t0, t1 = bench(lambda: allel_rs.sfs(dac, n_chrom), args.reps)
+        r, tm, t0, t1 = bench(lambda: helixx.sfs(dac, n_chrom), args.reps)
         rf, rm, r0, r1 = bench(
             lambda: allel.sfs(dac.astype(int), n=n_chrom), args.reps
         )
         e, _ = max_err(r, rf)
         record("SFS", "sfs", "scikit-allel", tm, t0, t1, rm, r0, r1, e, e == 0.0)
 
-        r, tm, t0, t1 = bench(lambda: allel_rs.sfs_folded(ac_all, n_chrom), args.reps)
+        r, tm, t0, t1 = bench(lambda: helixx.sfs_folded(ac_all, n_chrom), args.reps)
         rf, rm, r0, r1 = bench(
             lambda: allel.sfs_folded(ac_all.astype(int), n=n_chrom), args.reps
         )
@@ -217,7 +217,7 @@ def main() -> None:
         record("SFS", "sfs_folded", "scikit-allel", tm, t0, t1, rm, r0, r1, e, e == 0.0)
 
         r, tm, t0, t1 = bench(
-            lambda: allel_rs.joint_sfs_folded(ac1, ac2, 132, 134), args.reps
+            lambda: helixx.joint_sfs_folded(ac1, ac2, 132, 134), args.reps
         )
         rf, rm, r0, r1 = bench(
             lambda: allel.joint_sfs_folded(
@@ -241,7 +241,7 @@ def main() -> None:
         )
 
         r, tm, t0, t1 = bench(
-            lambda: allel_rs.watterson_theta(pos, ac_all, 1, int(pos[-1])), args.reps
+            lambda: helixx.watterson_theta(pos, ac_all, 1, int(pos[-1])), args.reps
         )
         rf, rm, r0, r1 = bench(
             lambda: allel.watterson_theta(
@@ -265,7 +265,7 @@ def main() -> None:
         )
 
         r, tm, t0, t1 = bench(
-            lambda: allel_rs.windowed_watterson_theta(
+            lambda: helixx.windowed_watterson_theta(
                 pos, ac_all, 1, int(pos[-1]), 10_000
             ),
             args.reps,
@@ -295,7 +295,7 @@ def main() -> None:
             e < 1e-12,
         )
 
-        r, tm, t0, t1 = bench(lambda: allel_rs.tajima_d(ac_all), args.reps)
+        r, tm, t0, t1 = bench(lambda: helixx.tajima_d(ac_all), args.reps)
         rf, rm, r0, r1 = bench(lambda: allel.tajima_d(ac_all.astype(int)), args.reps)
         e, _ = max_err(r, rf)
         record(
@@ -303,7 +303,7 @@ def main() -> None:
         )
 
         r, tm, t0, t1 = bench(
-            lambda: allel_rs.moving_tajima_d(ac_all, 100, 10), args.reps
+            lambda: helixx.moving_tajima_d(ac_all, 100, 10), args.reps
         )
         rf, rm, r0, r1 = bench(
             lambda: allel.moving_tajima_d(ac_all.astype(int), size=100, step=10),
@@ -329,13 +329,13 @@ def main() -> None:
         pi_ref = float(np.sum(2 * dac_poly * (n_chrom - dac_poly))) / (nf * (nf - 1))
         th_ref = float(np.sum(2 * dac_poly * dac_poly)) / (nf * (nf - 1))
         r, tm, t0, t1 = bench(
-            lambda: allel_rs.fay_wu_h(dac_poly, n_chrom, normed=False), args.reps
+            lambda: helixx.fay_wu_h(dac_poly, n_chrom, normed=False), args.reps
         )
         e, _ = max_err(r, pi_ref - th_ref)
         record(
             "Neutrality", "fay_wu_h", "exact", tm, t0, t1, None, None, None, e, e < 1e-11
         )
-        r, tm, t0, t1 = bench(lambda: allel_rs.fu_li_d(dac_poly, n_chrom), args.reps)
+        r, tm, t0, t1 = bench(lambda: helixx.fu_li_d(dac_poly, n_chrom), args.reps)
         record(
             "Neutrality",
             "fu_li_d",
@@ -349,7 +349,7 @@ def main() -> None:
             None,
             bool(np.isfinite(r)),
         )
-        r, tm, t0, t1 = bench(lambda: allel_rs.fu_li_f(dac_poly, n_chrom), args.reps)
+        r, tm, t0, t1 = bench(lambda: helixx.fu_li_f(dac_poly, n_chrom), args.reps)
         record(
             "Neutrality",
             "fu_li_f",
@@ -365,7 +365,7 @@ def main() -> None:
         )
 
         # === 2. Genotype & FST ===
-        r, tm, t0, t1 = bench(lambda: allel_rs.observed_heterozygosity(calls), args.reps)
+        r, tm, t0, t1 = bench(lambda: helixx.observed_heterozygosity(calls), args.reps)
         rf, rm, r0, r1 = bench(lambda: allel.heterozygosity_observed(g_allel), args.reps)
         e, _ = max_err(r, rf)
         record(
@@ -382,7 +382,7 @@ def main() -> None:
             e < 1e-12,
         )
 
-        r, tm, t0, t1 = bench(lambda: allel_rs.inbreeding_coefficient(calls), args.reps)
+        r, tm, t0, t1 = bench(lambda: helixx.inbreeding_coefficient(calls), args.reps)
         rf, rm, r0, r1 = bench(lambda: allel.inbreeding_coefficient(g_allel), args.reps)
         e, _ = max_err(r, rf)
         record(
@@ -400,7 +400,7 @@ def main() -> None:
         )
 
         r, tm, t0, t1 = bench(
-            lambda: allel_rs.weir_cockerham_fst(calls, subpops3, 1), args.reps
+            lambda: helixx.weir_cockerham_fst(calls, subpops3, 1), args.reps
         )
         rf, rm, r0, r1 = bench(
             lambda: allel.weir_cockerham_fst(g_allel, subpops3, max_allele=1), args.reps
@@ -421,7 +421,7 @@ def main() -> None:
         )
 
         r, tm, t0, t1 = bench(
-            lambda: allel_rs.windowed_weir_cockerham_fst(
+            lambda: helixx.windowed_weir_cockerham_fst(
                 calls, subpops2, 1, pos, 1, int(pos[-1]), 10_000
             ),
             args.reps,
@@ -454,7 +454,7 @@ def main() -> None:
         )
 
         pops_list = [ac1, ac2, ac3, ac4]
-        r, tm, t0, t1 = bench(lambda: allel_rs.all_pairs_fst(pops_list), args.reps)
+        r, tm, t0, t1 = bench(lambda: helixx.all_pairs_fst(pops_list), args.reps)
         rf_num, rf_den = allel.hudson_fst(ac1.astype(int), ac2.astype(int))
         e, _ = max_err(r[0], np.nansum(rf_num) / np.nansum(rf_den))
         record(
@@ -473,7 +473,7 @@ def main() -> None:
 
         # === 3. LD & Selection ===
         gn_ld = gn[:200]
-        r, tm, t0, t1 = bench(lambda: allel_rs.rogers_huff_r(gn_ld), args.reps)
+        r, tm, t0, t1 = bench(lambda: helixx.rogers_huff_r(gn_ld), args.reps)
         rf, rm, r0, r1 = bench(lambda: allel.rogers_huff_r(gn_ld), args.reps)
         e, _ = max_err(r, rf)
         record(
@@ -493,7 +493,7 @@ def main() -> None:
 
         gn_miss = gn_ld.copy()
         gn_miss[rng.random(gn_miss.shape) < 0.05] = -1
-        r, tm, t0, t1 = bench(lambda: allel_rs.rogers_huff_r(gn_miss), args.reps)
+        r, tm, t0, t1 = bench(lambda: helixx.rogers_huff_r(gn_miss), args.reps)
         rf, rm, r0, r1 = bench(lambda: allel.rogers_huff_r(gn_miss), args.reps)
         e, _ = max_err(r, rf)
         record(
@@ -511,7 +511,7 @@ def main() -> None:
             note="scikit-allel uses float32 internally",
         )
 
-        r, tm, t0, t1 = bench(lambda: allel_rs.locate_unlinked(gn_ld, 20, 10, 0.2), args.reps)
+        r, tm, t0, t1 = bench(lambda: helixx.locate_unlinked(gn_ld, 20, 10, 0.2), args.reps)
         rf, rm, r0, r1 = bench(
             lambda: allel.locate_unlinked(gn_ld, size=20, step=10, threshold=0.2),
             args.reps,
@@ -526,7 +526,7 @@ def main() -> None:
         hpos = np.cumsum(rng.integers(50, 500, size=1000)).astype(np.uint64)
         ha1, ha2 = allel.HaplotypeArray(h1), allel.HaplotypeArray(h2)
 
-        r, tm, t0, t1 = bench(lambda: allel_rs.moving_garud_h(h1, 100, 20), args.reps)
+        r, tm, t0, t1 = bench(lambda: helixx.moving_garud_h(h1, 100, 20), args.reps)
         rf, rm, r0, r1 = bench(
             lambda: allel.moving_garud_h(ha1, size=100, step=20), args.reps
         )
@@ -545,7 +545,7 @@ def main() -> None:
             e < 1e-12,
         )
 
-        r, tm, t0, t1 = bench(lambda: allel_rs.moving_garud_g(gn, 100, 20), args.reps)
+        r, tm, t0, t1 = bench(lambda: helixx.moving_garud_g(gn, 100, 20), args.reps)
         record(
             "Selection",
             "moving_garud_g (2k x 200)",
@@ -561,7 +561,7 @@ def main() -> None:
         )
 
         r, tm, t0, t1 = bench(
-            lambda: allel_rs.pbs(ac1, ac2, ac3, 50, 10, True), args.reps
+            lambda: helixx.pbs(ac1, ac2, ac3, 50, 10, True), args.reps
         )
         rf, rm, r0, r1 = bench(
             lambda: allel.pbs(
@@ -579,7 +579,7 @@ def main() -> None:
             "Selection", "pbs (50/10, normed)", "scikit-allel", tm, t0, t1, rm, r0, r1, e, e < 1e-12
         )
 
-        r, tm, t0, t1 = bench(lambda: allel_rs.ehh_decay(h1[:400], False), args.reps)
+        r, tm, t0, t1 = bench(lambda: helixx.ehh_decay(h1[:400], False), args.reps)
         rf, rm, r0, r1 = bench(
             lambda: allel.ehh_decay(ha1[:400], truncate=False), args.reps
         )
@@ -599,7 +599,7 @@ def main() -> None:
         )
 
         r, tm, t0, t1 = bench(
-            lambda: allel_rs.xpehh(h1, h2, hpos, 0.05, False, 20000.0, 200000.0),
+            lambda: helixx.xpehh(h1, h2, hpos, 0.05, False, 20000.0, 200000.0),
             max(3, args.reps - 2),
         )
         rf, rm, r0, r1 = bench(
@@ -624,7 +624,7 @@ def main() -> None:
         )
 
         r, tm, t0, t1 = bench(
-            lambda: allel_rs.ihs(h1, hpos, 0.05, 0.05, True, 20000.0, 200000.0),
+            lambda: helixx.ihs(h1, hpos, 0.05, 0.05, True, 20000.0, 200000.0),
             max(3, args.reps - 2),
         )
         rf, rm, r0, r1 = bench(
@@ -648,7 +648,7 @@ def main() -> None:
             e < 1e-12,
         )
 
-        r, tm, t0, t1 = bench(lambda: allel_rs.nsl(h1), max(3, args.reps - 2))
+        r, tm, t0, t1 = bench(lambda: helixx.nsl(h1), max(3, args.reps - 2))
         rf, rm, r0, r1 = bench(lambda: allel.nsl(ha1, use_threads=False), max(3, args.reps - 2))
         e, _ = max_err(r, rf)
         record(
@@ -665,7 +665,7 @@ def main() -> None:
             e < 1e-12,
         )
 
-        r, tm, t0, t1 = bench(lambda: allel_rs.xpnsl(h1, h2), max(3, args.reps - 2))
+        r, tm, t0, t1 = bench(lambda: helixx.xpnsl(h1, h2), max(3, args.reps - 2))
         rf, rm, r0, r1 = bench(
             lambda: allel.xpnsl(ha1, ha2, use_threads=False), max(3, args.reps - 2)
         )
@@ -697,7 +697,7 @@ def main() -> None:
             return ev[:k] / np.sum(ev)
 
         gn_f64 = gn.astype(np.float64)
-        r, tm, t0, t1 = bench(lambda: allel_rs.pca(gn_f64, 10, 2.0), args.reps)
+        r, tm, t0, t1 = bench(lambda: helixx.pca(gn_f64, 10, 2.0), args.reps)
         rf, rm, r0, r1 = bench(lambda: np_patterson_svd(gn_f64, 10), args.reps)
         e_pca, _ = max_err(r[1], rf)
         record(
@@ -717,7 +717,7 @@ def main() -> None:
         gn_d = np.ascontiguousarray(gn[:, :120])
         for metric in ("cityblock", "euclidean", "hamming"):
             r, tm, t0, t1 = bench(
-                lambda m=metric: allel_rs.pairwise_distance(gn_d, m), args.reps
+                lambda m=metric: helixx.pairwise_distance(gn_d, m), args.reps
             )
             if HAS_SCIPY:
                 rf, rm, r0, r1 = bench(
@@ -764,7 +764,7 @@ def main() -> None:
             with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
                 return (z.T @ z) / denom
 
-        r, tm, t0, t1 = bench(lambda: allel_rs.grm(gn, "vanraden"), args.reps)
+        r, tm, t0, t1 = bench(lambda: helixx.grm(gn, "vanraden"), args.reps)
         rf, rm, r0, r1 = bench(lambda: np_grm_vanraden(gn), args.reps)
         e, _ = max_err(r, rf)
         record(
@@ -782,7 +782,7 @@ def main() -> None:
         )
 
         gn_100 = np.ascontiguousarray(gn[:, :100])
-        r, tm, t0, t1 = bench(lambda: allel_rs.king_kinship(gn_100), args.reps)
+        r, tm, t0, t1 = bench(lambda: helixx.king_kinship(gn_100), args.reps)
         record(
             "Relatedness",
             "king_kinship (2k x 100)",
@@ -799,7 +799,7 @@ def main() -> None:
 
         ib_pos = np.arange(1, nv + 1, dtype=np.uint64) * 1000
         r, tm, t0, t1 = bench(
-            lambda: allel_rs.find_ibd(gn_100, ib_pos, 50_000, 64), args.reps
+            lambda: helixx.find_ibd(gn_100, ib_pos, 50_000, 64), args.reps
         )
         record(
             "IBD",
@@ -822,7 +822,7 @@ def main() -> None:
         rd_s[rp_s < 2_500] = rng.choice([0, 1], size=int((rp_s < 2_500).sum()), p=[0.7, 0.3])
         rd_s[rp_s > 7_500] = rng.choice([0, 1], size=int((rp_s > 7_500).sum()), p=[0.7, 0.3])
         ref_roh = per_base_viterbi_ref(rd_s, rp_s, 0.0005, [0.01], 1e-3, cs_small)
-        got_roh, _ = allel_rs.roh_mhmm(
+        got_roh, _ = helixx.roh_mhmm(
             rd_s, rp_s, phet_roh=0.0005, phet_nonroh=[0.01], transition=1e-3, contig_size=cs_small
         )
         roh_ok = [(s["start"], s["stop"]) for s in got_roh] == ref_roh
@@ -832,7 +832,7 @@ def main() -> None:
         )
         rd_big = rng.choice([0, 1, 2], size=50_000, p=[0.45, 0.1, 0.45]).astype(np.int8)
         _, tm, t0, t1 = bench(
-            lambda: allel_rs.roh_mhmm(
+            lambda: helixx.roh_mhmm(
                 rd_big, rp_big, phet_roh=0.001, phet_nonroh=[0.0025, 0.01], transition=1e-6, contig_size=csize
             ),
             args.reps,
@@ -853,7 +853,7 @@ def main() -> None:
 
         # PC-Relate vs sgkit if installed
         pcs = rng.normal(size=(ns, 2))
-        r_pcr, tm, t0, t1 = bench(lambda: allel_rs.pc_relate(gn, pcs, 0.01), max(3, args.reps - 2))
+        r_pcr, tm, t0, t1 = bench(lambda: helixx.pc_relate(gn, pcs, 0.01), max(3, args.reps - 2))
         if HAS_SGKIT:
             ds_sg = xr.Dataset(
                 {
@@ -914,7 +914,7 @@ def main() -> None:
         a_i, b_i, c_i, d_i = [
             allel.AlleleCountsArray(x.astype(int)) for x in (ac1, ac2, ac3, ac4)
         ]
-        r, tm, t0, t1 = bench(lambda: allel_rs.patterson_f2(ac1, ac2), args.reps)
+        r, tm, t0, t1 = bench(lambda: helixx.patterson_f2(ac1, ac2), args.reps)
         rf, rm, r0, r1 = bench(lambda: allel.patterson_f2(a_i, b_i), args.reps)
         e, _ = max_err(r, rf)
         record(
@@ -922,7 +922,7 @@ def main() -> None:
         )
 
         r, tm, t0, t1 = bench(
-            lambda: allel_rs.average_patterson_f3(ac3, ac1, ac2, 200, True), args.reps
+            lambda: helixx.average_patterson_f3(ac3, ac1, ac2, 200, True), args.reps
         )
         rf, rm, r0, r1 = bench(
             lambda: allel.average_patterson_f3(c_i, a_i, b_i, blen=200, normed=True),
@@ -944,7 +944,7 @@ def main() -> None:
         )
 
         r, tm, t0, t1 = bench(
-            lambda: allel_rs.average_patterson_d(ac1, ac2, ac3, ac4, 200), args.reps
+            lambda: helixx.average_patterson_d(ac1, ac2, ac3, ac4, 200), args.reps
         )
         rf, rm, r0, r1 = bench(
             lambda: allel.average_patterson_d(a_i, b_i, c_i, d_i, blen=200), args.reps
@@ -991,11 +991,11 @@ def main() -> None:
         pysam.tabix_index(str(bcf_p), preset="bcf", csi=True, force=True)
 
         _, tm, t0, t1 = bench(
-            lambda: allel_rs.read_vcf_dosages(str(gz_p), "1", 1, 500_000), args.reps
+            lambda: helixx.read_vcf_dosages(str(gz_p), "1", 1, 500_000), args.reps
         )
         record("I/O", "vcf.gz + .tbi (5k x 200)", "pysam", tm, t0, t1, None, None, None, None, True)
         _, tm, t0, t1 = bench(
-            lambda: allel_rs.read_bcf_dosages(str(bcf_p), "1", 1, 500_000), args.reps
+            lambda: helixx.read_bcf_dosages(str(bcf_p), "1", 1, 500_000), args.reps
         )
         record("I/O", "bcf + .csi (5k x 200)", "pysam", tm, t0, t1, None, None, None, None, True)
 
@@ -1018,7 +1018,7 @@ def main() -> None:
             sets = [list(ts.samples(population=p)) for p in range(4)]
             ts_path = str(tmp_p / "big.trees")
             ts.dump(ts_path)
-            handle = allel_rs.PyTreeSequence(ts_path)
+            handle = helixx.PyTreeSequence(ts_path)
 
             for label, fn_rs, fn_ts in [
                 (

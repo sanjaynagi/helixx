@@ -1828,7 +1828,7 @@ impl PyTreeSequence {
 }
 
 #[pymodule]
-fn allel_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn helixx(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTreeSequence>()?;
     macro_rules! add {
         ($($fn:ident),+ $(,)?) => {

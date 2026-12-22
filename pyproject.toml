@@ -3,12 +3,12 @@ requires = ["maturin>=1.7,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "allel-rs"
+name = "helixx"
 version = "0.1.0"
-description = "High-performance Rust population genetics library with VCF Zarr streaming"
+description = "High-performance Rust population and statistical genetics toolkit"
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.24"]
 
 [tool.maturin]
 features = ["python"]
-module-name = "allel_rs"
+module-name = "helixx"

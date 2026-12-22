@@ -1,4 +1,4 @@
-use allel_rs::{
+use helixx::{
     Counts, Result, admixture,
     distance::{self, Metric},
 };

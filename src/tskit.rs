@@ -2484,7 +2484,7 @@ impl TreeSequence {
     }
 
     /// Materialize biallelic sites into a compact haploid (`0`/`1`) or diploid (`0`/`1`/`2`)
-    /// `DosageBlock` for direct handoff to all existing `allel-rs` estimators (`garud_h`, `xpehh`,
+    /// `DosageBlock` for direct handoff to all existing `helixx` estimators (`garud_h`, `xpehh`,
     /// `ld`, `pca`, `ibis`, `roh_mhmm`, `pc_relate`).
     ///
     /// - When `diploid` is `false`, returns one column per sample node (values `0` or `1`).

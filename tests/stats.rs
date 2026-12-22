@@ -1,4 +1,4 @@
-use allel_rs::{
+use helixx::{
     Callable, Counts, Result, genotype, ld,
     pca::{self, Scaler},
     selection::{self, XpehhOptions},

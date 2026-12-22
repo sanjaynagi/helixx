@@ -75,7 +75,7 @@ with tempfile.TemporaryDirectory() as tmpdir:
 
     print("\n## Pairwise distance & admixture (5,000 variants, 120 samples / 4 pops)\n")
     print(
-        "| Workload | allel-rs ms (min–max) | scikit-allel / NumPy ms (min–max) | Speedup |"
+        "| Workload | helixx ms (min–max) | scikit-allel / NumPy ms (min–max) | Speedup |"
     )
     print("| --- | ---: | ---: | ---: |")
 

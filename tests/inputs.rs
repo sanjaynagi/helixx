@@ -1,4 +1,4 @@
-use allel_rs::{
+use helixx::{
     Callable, Region,
     io::{Filter, Query, RegionQuery},
     plink::{PlinkDataset, PlinkOptions, PlinkOrder},

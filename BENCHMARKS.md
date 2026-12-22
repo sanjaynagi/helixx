@@ -64,7 +64,7 @@ Measured via `cargo build --release --example bench_stats --locked && python scr
 
 ### Synthetic diploid cohort (2,000 variants × 200 samples, 3 pops)
 
-| Workload | allel-rs ms (min–max) | scikit-allel / NumPy ms (min–max) | Speedup |
+| Workload | helixx ms (min–max) | scikit-allel / NumPy ms (min–max) | Speedup |
 | --- | ---: | ---: | ---: |
 | `moving_tajima_d` (100/10) | 0.027 (0.027–0.030) | 3.954 (3.867–4.070) | **147.00×** |
 | `pbs` (50/10, normed) | 0.018 (0.018–0.027) | 2.122 (2.071–2.202) | **115.95×** |
@@ -80,7 +80,7 @@ Measured via `cargo build --release --example bench_stats --locked && python scr
 
 ### Real Bouaké Ag3 haplotypes (6,810 variants × 454 haplotypes, GH=113, BF=111)
 
-| Workload | allel-rs ms (min–max) | scikit-allel ms (min–max) | Speedup |
+| Workload | helixx ms (min–max) | scikit-allel ms (min–max) | Speedup |
 | --- | ---: | ---: | ---: |
 | `moving_tajima_d` (100/10) | 0.021 (0.020–0.029) | 12.012 (11.664–12.389) | **571.99×** |
 | `ehh_decay` (500×454) | 0.215 (0.213–0.228) | 13.193 (13.024–13.935) | **61.33×** |
@@ -93,7 +93,7 @@ Key optimisations from this benchmark pass: bit-parallel `u64` equivalence-class
 
 Measured via `cargo build --release --example bench_dist_adm --locked && python scripts/bench_dist_adm.py` on Apple M4. Every output matched `scikit-allel 1.3.13` (or NumPy `pdist` reference since `scipy` is not installed in `.venv`) to `rtol=1e-12, atol=1e-12`.
 
-| Workload | allel-rs ms (min–max) | scikit-allel / NumPy ms (min–max) | Speedup |
+| Workload | helixx ms (min–max) | scikit-allel / NumPy ms (min–max) | Speedup |
 | --- | ---: | ---: | ---: |
 | `pdist` euclidean (numpy) | 0.636 (0.587–0.824) | 29.270 (28.919–29.353) | **46.05×** |
 | `pdist` hamming (numpy) | 1.049 (0.987–1.210) | 37.943 (37.824–38.584) | **36.18×** |
@@ -117,7 +117,7 @@ Measured via `target/release/examples/bench_ibis_kit bench` on Apple M4 with 100
 
 Pure safe Rust (64-variant cache-blocked transpose + shared 4×2 register-blocked `symmetric_gram` with `rayon` under feature `vcz`) compared against NumPy Apple Accelerate BLAS (`dgemm`). Both methods matched NumPy to `rtol=1e-12, atol=1e-12`.
 
-| Method | allel-rs ms | NumPy Accelerate ms | Notes |
+| Method | helixx ms | NumPy Accelerate ms | Notes |
 | --- | ---: | ---: | --- |
 | `grm` VanRaden (2008) | **3.57 ms** | 2.26 ms | 0.63× vs AMX `dgemm` (zero BLAS dep) |
 | `grm` Yang et al. (2010 / GCTA) | **3.46 ms** | 2.39 ms | 0.69× vs AMX `dgemm` (zero BLAS dep) |
@@ -126,7 +126,7 @@ Pure safe Rust (64-variant cache-blocked transpose + shared 4×2 register-blocke
 
 Measured on an Apple M4 using [scripts/test_inputs.py](scripts/test_inputs.py) on a synthetic 10,000-variant × 500-sample diploid dataset (5 million genotypes, 2% missing; median ms over 7 repetitions after 1 warm-up for Rust, 3 for `scikit-allel`). All outputs match `scikit-allel` exactly.
 
-| Format and operation | allel-rs | scikit-allel `read_vcf` | Speedup |
+| Format and operation | helixx | scikit-allel `read_vcf` | Speedup |
 | --- | ---: | ---: | ---: |
 | PLINK 1 `.bed` dosages | 4.95 ms | — | ~1.01B genotypes/s |
 | PLINK 1 `.bed` windows (π, Dxy, FST) | 13.29 ms | — | branchless LUT |
@@ -137,7 +137,7 @@ VCF Zarr 0.4 metadata and real Zarr v3 (`zarr 3.4.2`, `zstd` codec) stores also 
 
 ## Live GCS MalariaGEN Ag3 (*Vgsc*, `2L:2,350,000–2,460,000`)
 
-Tested via the auxiliary script [scripts/test_ag3_cloud.py](scripts/test_ag3_cloud.py) (no MalariaGEN-specific adaptors in the library). The script fetches `AG1000G-GH` (100 samples) and `AG1000G-BF-A` (181 samples) with `dt_20200416/gamb_colu` site filters from `gs://vo_agam_release_master_us_central1/v3` (62,592 passing and 43,181 filtered sites in the queried region) into a temporary standard consolidated VCF Zarr 0.5 store and serves it over HTTP to the generic `allel_rs` cloud reader (`scan_windows`, `qc_scan`, `load_dosages`).
+Tested via the auxiliary script [scripts/test_ag3_cloud.py](scripts/test_ag3_cloud.py) (no MalariaGEN-specific adaptors in the library). The script fetches `AG1000G-GH` (100 samples) and `AG1000G-BF-A` (181 samples) with `dt_20200416/gamb_colu` site filters from `gs://vo_agam_release_master_us_central1/v3` (62,592 passing and 43,181 filtered sites in the queried region) into a temporary standard consolidated VCF Zarr 0.5 store and serves it over HTTP to the generic `helixx` cloud reader (`scan_windows`, `qc_scan`, `load_dosages`).
 
 Earlier prototype measurements with a removed in-library federated reader showed 2.82 s open (4 consolidated `.zmetadata` stores), 16.82 s serial vs 7.97 s `rayon`-parallel tile fetch (11 `POS` chunks, 12 `GT` tiles, 29.34 MB), and exact agreement with `scikit-allel` (`|ΔFST| ≤ 2.78 × 10⁻¹⁷`).
 
@@ -203,7 +203,7 @@ Validated via `uv run --no-project --with tskit --with msprime python scripts/va
 
 Benchmarked via `scripts/bench_p56.py` on a larger 2,000-sample `msprime` tree sequence (`228,790` nodes, `1,477,059` edges, `100,000` sites, `2,034,987` mutations) on Apple M4:
 
-| Stat (2,000 samples, 1.48M edges, 2.03M muts) | `tskit` C (in-mem) | `allel-rs` before (in-mem) | `allel-rs` after (in-mem) | vs `tskit` C (in-mem) | vs `tskit` C (incl. file load) |
+| Stat (2,000 samples, 1.48M edges, 2.03M muts) | `tskit` C (in-mem) | `helixx` before (in-mem) | `helixx` after (in-mem) | vs `tskit` C (in-mem) | vs `tskit` C (incl. file load) |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `diversity (branch)` | 280.70 ms | 206.02 ms | **34.47 ms** | **8.14×** | **5.61×** (50.02 ms) |
 | `diversity (site)` | 129.33 ms | 127.55 ms | **46.07 ms** | **2.81×** | **2.10×** (61.61 ms) |
@@ -219,7 +219,7 @@ Key Phase 6 optimisations: `u32` edge-order indexes (halves index memory), early
 
 Run via `uv run --no-project --with scikit-allel --with scipy --with sgkit --with pysam --with tskit --with msprime python scripts/bench_matrix.py` (writes `target/phase7_matrix.json`). All **45/45 rows passed parity** (noting `rogers_huff_r` compares against `scikit-allel`'s internal `float32`, `max_err = 3.8e-7`; `pc_relate` fixed `k2 = 4*phi - 1 + k0` and matched `sgkit 0.10.0` `stat_phi` to `4.2e-14`). Selected highlights (median ms):
 
-| Group | Function | Reference | `allel-rs` ms | Ref ms | Speedup | Max err |
+| Group | Function | Reference | `helixx` ms | Ref ms | Speedup | Max err |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
 | Neutrality | `moving_tajima_d` (100/10) | `scikit-allel` | 0.016 | 4.834 | **296.7×** | `3.9e-13` |
 | Selection | `xpehh` (1k × 200) | `scikit-allel` | 1.356 | 175.624 | **129.5×** | `0.0` |
@@ -245,7 +245,7 @@ Run via `uv run --no-project --with scikit-allel --with scipy --with sgkit --wit
 
 Full test suites (`default` and `--no-default-features`) passed on Linux `x86_64` (Ubuntu 22.04, 72-core Intel Xeon Gold 6254, 1.5 TiB RAM). Head-to-head runs on an identical PLINK 1 `.bed`/`.bim`/`.fam` cohort (`20,000` SNPs × `1,000` samples, 1 planted twin pair, default Rust SSE2 release flags):
 
-| Workload | Threads | `allel-rs` ms | Reference ms | Tool | Ratio |
+| Workload | Threads | `helixx` ms | Reference ms | Tool | Ratio |
 | --- | ---: | ---: | ---: | --- | ---: |
 | `king_kinship` (incl. load) | 4 | **206.93** (192.06 in-mem) | 261.15 | `PLINK v2.00a3` | **1.26–1.36× faster** |
 | `king_kinship` (incl. load) | 1 | 759.30 | 547.33 | `PLINK v2.00a3` | 0.72× |

@@ -1,5 +1,5 @@
 //! Validation and benchmark runner for distance and admixture modules.
-use allel_rs::{
+use helixx::{
     Counts, Result, admixture,
     distance::{self, Metric},
 };

@@ -1,5 +1,5 @@
 #![cfg(feature = "vcz")]
-use allel_rs::{
+use helixx::{
     Callable, Region, Result,
     vcz::{Dataset, Filter, Options, Query},
 };

@@ -1,5 +1,5 @@
 //! Emits JSON results of all post-0.1 statistics for scripts/validate_stats.py.
-use allel_rs::{
+use helixx::{
     Callable, Counts, Result, genotype, ld,
     pca::{self, Scaler},
     selection::{self, XpehhOptions},

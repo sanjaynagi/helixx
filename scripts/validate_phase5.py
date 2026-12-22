@@ -19,8 +19,8 @@ import allel
 import numpy as np
 import pysam
 
-dylib = Path("target/release/liballel_rs.dylib")
-so_src = dylib if dylib.exists() else Path("target/release/liballel_rs.so")
+dylib = Path("target/release/libhelixx.dylib")
+so_src = dylib if dylib.exists() else Path("target/release/libhelixx.so")
 assert so_src.exists(), f"missing compiled extension {so_src}"
 
 
@@ -78,9 +78,9 @@ def per_base_viterbi_ref(
 
 with tempfile.TemporaryDirectory() as tmp:
     tmp_p = Path(tmp)
-    shutil.copyfile(so_src, tmp_p / "allel_rs.so")
+    shutil.copyfile(so_src, tmp_p / "helixx.so")
     sys.path.insert(0, tmp)
-    import allel_rs
+    import helixx
 
     rng = np.random.default_rng(123)
 
@@ -91,15 +91,15 @@ with tempfile.TemporaryDirectory() as tmp:
     pi = float(np.sum(2 * dac * (n - dac))) / (nf * (nf - 1))
     th = float(np.sum(2 * dac * dac)) / (nf * (nf - 1))
     np.testing.assert_allclose(
-        allel_rs.fay_wu_h(dac, n, normed=False), pi - th, rtol=1e-12
+        helixx.fay_wu_h(dac, n, normed=False), pi - th, rtol=1e-12
     )
-    assert np.isfinite(allel_rs.fay_wu_h(dac, n, normed=True))
-    assert np.isfinite(allel_rs.fu_li_d(dac, n))
-    assert np.isfinite(allel_rs.fu_li_f(dac, n))
+    assert np.isfinite(helixx.fay_wu_h(dac, n, normed=True))
+    assert np.isfinite(helixx.fu_li_d(dac, n))
+    assert np.isfinite(helixx.fu_li_f(dac, n))
 
     pos = np.cumsum(rng.integers(5, 25, size=80)).astype(np.uint64)
     ac = np.column_stack((dac[:80], 10 - dac[:80])).astype(np.uint64)
-    ww = allel_rs.windowed_watterson_theta(pos, ac, 1, 800, 200)
+    ww = helixx.windowed_watterson_theta(pos, ac, 1, 800, 200)
     ww_ref, ww_bins, _, _ = allel.windowed_watterson_theta(
         pos.astype(int), ac.astype(int), size=200, start=1, stop=800
     )
@@ -109,7 +109,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # 2. windowed_weir_cockerham_fst & all_pairs_fst
     calls = rng.integers(0, 2, size=(80, 20, 2), dtype=np.int8)
     subpops = [list(range(10)), list(range(10, 20))]
-    wcf = allel_rs.windowed_weir_cockerham_fst(calls, subpops, 1, pos, 1, 800, 200)
+    wcf = helixx.windowed_weir_cockerham_fst(calls, subpops, 1, pos, 1, 800, 200)
     wcf_ref, _, _ = allel.windowed_weir_cockerham_fst(
         pos.astype(int),
         allel.GenotypeArray(calls),
@@ -127,7 +127,7 @@ with tempfile.TemporaryDirectory() as tmp:
     ac2 = (
         allel.GenotypeArray(calls[:, 10:]).count_alleles(max_allele=1).astype(np.uint64)
     )
-    ap = allel_rs.all_pairs_fst([ac1, ac2])
+    ap = helixx.all_pairs_fst([ac1, ac2])
     num, den = allel.hudson_fst(ac1.astype(int), ac2.astype(int))
     np.testing.assert_allclose(ap[0], np.nansum(num) / np.nansum(den), rtol=1e-12)
     print("PASS: windowed_weir_cockerham_fst, all_pairs_fst")
@@ -143,7 +143,7 @@ with tempfile.TemporaryDirectory() as tmp:
         [0, 1], size=int((rpos > 3_500).sum()), p=[0.9, 0.1]
     )
     ref_segs = per_base_viterbi_ref(rdos, rpos, 0.001, [0.0025, 0.01], 1e-4, csize)
-    rs_segs, froh = allel_rs.roh_mhmm(
+    rs_segs, froh = helixx.roh_mhmm(
         rdos,
         rpos,
         phet_roh=0.001,
@@ -168,7 +168,7 @@ with tempfile.TemporaryDirectory() as tmp:
     )
     ref_segs2 = per_base_viterbi_ref(rdos2, rpos2, 0.0005, [0.01], 1e-3, csize2)
     assert len(ref_segs2) >= 1, f"expected non-empty ROH ref, got {ref_segs2}"
-    rs_segs2, froh2 = allel_rs.roh_mhmm(
+    rs_segs2, froh2 = helixx.roh_mhmm(
         rdos2,
         rpos2,
         phet_roh=0.0005,
@@ -191,7 +191,7 @@ with tempfile.TemporaryDirectory() as tmp:
         np.int8
     )
     pcs = rng.normal(size=(ns, 2))
-    phi, k0, k2 = allel_rs.pc_relate(pdos, pcs, maf_thresh=0.02)
+    phi, k0, k2 = helixx.pc_relate(pdos, pcs, maf_thresh=0.02)
     assert phi.shape == (ns * (ns - 1) // 2,)
     assert np.isfinite(phi).all() and np.isfinite(k0).all() and np.isfinite(k2).all()
     print("PASS: pc_relate shape & finiteness")
@@ -217,7 +217,7 @@ with tempfile.TemporaryDirectory() as tmp:
     gz_tbi = tmp_p / "tbi.vcf.gz"
     pysam.tabix_compress(str(vcf_plain), str(gz_tbi), force=True)
     pysam.tabix_index(str(gz_tbi), preset="vcf", force=True)
-    sids, tpos, td = allel_rs.read_vcf_dosages(str(gz_tbi), "2", 500, 1500)
+    sids, tpos, td = helixx.read_vcf_dosages(str(gz_tbi), "2", 500, 1500)
     assert sids == ["S0", "S1", "S2", "S3"]
     assert tpos.tolist() == list(range(500, 1501, 100))
     assert td.shape == (11, 4) and np.all(td[:, 0] == 2)
@@ -226,7 +226,7 @@ with tempfile.TemporaryDirectory() as tmp:
     gz_csi = tmp_p / "csi.vcf.gz"
     pysam.tabix_compress(str(vcf_plain), str(gz_csi), force=True)
     pysam.tabix_index(str(gz_csi), preset="vcf", csi=True, force=True)
-    _, cpos, cd = allel_rs.read_vcf_dosages(str(gz_csi), "2", 500, 1500)
+    _, cpos, cd = helixx.read_vcf_dosages(str(gz_csi), "2", 500, 1500)
     assert cpos.tolist() == tpos.tolist()
     np.testing.assert_array_equal(cd, td)
     print("PASS: Tabix (.tbi) and CSI (.csi) random-access .vcf.gz")
@@ -240,14 +240,14 @@ with tempfile.TemporaryDirectory() as tmp:
         for rec in vin:
             vout.write(rec)
     pysam.tabix_index(str(bcf_path), preset="bcf", csi=True, force=True)
-    bsids, bpos, bd = allel_rs.read_bcf_dosages(str(bcf_path), "2", 500, 1500)
+    bsids, bpos, bd = helixx.read_bcf_dosages(str(bcf_path), "2", 500, 1500)
     assert bsids == sids
     assert bpos.tolist() == tpos.tolist()
     np.testing.assert_array_equal(bd, td)
-    bqc = allel_rs.bcf_qc_scan(str(bcf_path), "1", 100, 5000)
+    bqc = helixx.bcf_qc_scan(str(bcf_path), "1", 100, 5000)
     assert len(bqc["positions"]) == 50 and bqc["transitions"] == 50
     t0 = time.perf_counter()
-    bw = allel_rs.bcf_scan_windows(
+    bw = helixx.bcf_scan_windows(
         str(bcf_path), "2", 500, 1500, 500, ["S0", "S1"], ["S2", "S3"]
     )
     assert len(bw) == 3 and bw[0]["sites"] == 5

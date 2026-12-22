@@ -1,4 +1,4 @@
-# allel-rs
+# helixx
 
 An experimental Rust library for high-performance population genetic statistics from local and cloud-native VCF Zarr (v2/v3, 0.4/0.5, `https://`, `http://`, `s3://`, `gs://`), PLINK 1 (`.bed`/`.bim`/`.fam`), plain or Tabix/CSI-indexed gzipped/BGZF VCF (`.vcf`/`.vcf.gz`), BCF (v2.1/v2.2), and `tskit` tree sequences (`.trees`). The default features enable `parallel` (`rayon`), VCF Zarr (`vcz`), gzip/BGZF (`gzip`), and cloud object storage (`cloud`). Disable default features for the zero-dependency in-memory, PLINK 1, plain VCF, uncompressed BCF, and `tskit` API (or enable `--no-default-features --features parallel` for multi-core compute without `zarrs`/`blosc-src`).
 
@@ -16,7 +16,7 @@ cargo run --release --example scan
 [The example](examples/scan.rs) splits samples in store order and scans bases 1 through 100,000 of contig 1. For an analysis, supply explicit sample IDs and interval bounds as below.
 
 ```rust
-use allel_rs::{Callable, Region, Result, vcz::{Dataset, Filter, Options, Query}};
+use helixx::{Callable, Region, Result, vcz::{Dataset, Filter, Options, Query}};
 
 fn main() -> Result<()> {
     let ds = Dataset::open("tests/tiny.vcz")?;

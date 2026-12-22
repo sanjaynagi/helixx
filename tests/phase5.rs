@@ -1,4 +1,4 @@
-use allel_rs::{
+use helixx::{
     Callable, Counts,
     bcf::{BcfDataset, BcfOptions},
     distance, genotype,
@@ -247,7 +247,7 @@ fn bcf_uncompressed_v2_2_reads_dosages_and_filters() {
         .load_dosages(
             &RegionQuery {
                 contig: "1",
-                region: allel_rs::Region {
+                region: helixx::Region {
                     start: 1,
                     end: 50,
                     width: 50,

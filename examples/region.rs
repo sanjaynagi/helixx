@@ -1,5 +1,5 @@
 //! Inspect a sparse cross-chunk selection on the bundled fixture.
-use allel_rs::{
+use helixx::{
     Region, Result,
     vcz::{Dataset, Filter, Query},
 };

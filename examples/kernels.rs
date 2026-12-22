@@ -1,5 +1,5 @@
 //! Benchmark-only materialisation of the seeded dense fixture.
-use allel_rs::{
+use helixx::{
     AllCallable, Counts, Region, Result,
     vcz::{Dataset, Filter, Options, Query},
 };

@@ -1,4 +1,4 @@
-"""Benchmark post-0.1 allel-rs statistics vs scikit-allel 1.3.13 (and NumPy SVD for PCA)."""
+"""Benchmark post-0.1 helixx statistics vs scikit-allel 1.3.13 (and NumPy SVD for PCA)."""
 
 import csv
 import subprocess
@@ -84,7 +84,7 @@ def run_synthetic(tmp: Path):
     read_f = lambda n: np.fromfile(tmp / n, dtype="<f8")
 
     print("\n## Synthetic diploid cohort (2,000 variants × 200 samples, 3 pops)\n")
-    print("| Workload | allel-rs ms (min–max) | scikit-allel ms (min–max) | Speedup |")
+    print("| Workload | helixx ms (min–max) | scikit-allel ms (min–max) | Speedup |")
     print("| --- | ---: | ---: | ---: |")
 
     ac_i = allel.AlleleCountsArray(ac_all.astype(int))
@@ -223,7 +223,7 @@ def run_ag3(tmp: Path, folder: Path):
     print(
         "\n## Real Bouaké Ag3 haplotypes (6,810 variants × 454 haplotypes, GH=113, BF=111)\n"
     )
-    print("| Workload | allel-rs ms (min–max) | scikit-allel ms (min–max) | Speedup |")
+    print("| Workload | helixx ms (min–max) | scikit-allel ms (min–max) | Speedup |")
     print("| --- | ---: | ---: | ---: |")
 
     mgh_py, t_mgh = bench(lambda: allel.moving_garud_h(ha, size=100, step=10), reps=9)

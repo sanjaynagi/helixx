@@ -1,5 +1,5 @@
 //! Called by scripts/panel.py with an anonymised haploid store.
-use allel_rs::{
+use helixx::{
     HaplotypeMask, Region, Result, Windows,
     vcz::{Dataset, Filter, Options, Query},
 };

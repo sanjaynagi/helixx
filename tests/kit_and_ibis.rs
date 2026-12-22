@@ -1,4 +1,4 @@
-use allel_rs::{
+use helixx::{
     Result, distance, genotype,
     ibis::{self, IbdKind, IbisOptions},
     ld, selection, sfs,

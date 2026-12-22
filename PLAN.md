@@ -1,10 +1,12 @@
-# allel-rs implementation plan
+# helixx implementation plan
 
-Build a Rust library that can answer a population genetics question in one bounded-memory scan of a VCF Zarr store. Use scikit-allel as a reference for estimators, examples and numerical tests. Design the Rust API around the data each calculation needs and the work several calculations can share.
+Build a Rust library and CLI (`helixx`) that can answer population and statistical genetics questions in bounded-memory streaming scans across VCF Zarr, PLINK, VCF/BCF, and `tskit` tree sequences. Use `scikit-allel`, `sgkit`, `PLINK2`, and `tskit` as references for estimators, examples, and numerical tests. Design the API around the data each calculation needs and the work several calculations can share, keeping core numerical code zero-dependency (`--no-default-features`) and cleanly extensible toward full statistical genetics (`statgen`).
+
+> **Naming note:** Named **`helixx`** for now (available on both crates.io and PyPI as of 2026-12-22). Confirm final branding/trademark clearance before Phase 9 public release.
 
 ## Progress
 
-Phases 1–3 and 5–8 (CPU pass) are complete and verified on both Apple M4 (`arm64`) and Linux `x86_64` (Intel Xeon Gold 6254, AVX-512F). See [benchmark results and limitations](BENCHMARKS.md) and [reproduction commands](README.md). Phase 4 remains open pending a public redistributable real-data fixture (Dryad API download returned HTTP 401 without a bearer token), and the private NVIDIA GPU check (`kr-colab/pg_gpu`) awaits a CUDA host. Phase 9 (public release, CI, crates.io/PyPI, at-scale benchmarks, manuscript) is next.
+Phases 1–3 and 5–8 (CPU pass) are complete and verified on both Apple M4 (`arm64`) and Linux `x86_64` (Intel Xeon Gold 6254, AVX-512F). See [benchmark results and limitations](BENCHMARKS.md) and [reproduction commands](README.md). Phase 4 remains open pending a public redistributable real-data fixture (Dryad API download returned HTTP 401 without a bearer token), and the private NVIDIA GPU check (`kr-colab/pg_gpu`) awaits a CUDA host. Phase 8.5 (BED/GFF/GTF parsers, phased haplotype LD, and CLI binary) and the modular statistical genetics roadmap precede Phase 9 public release.
 
 - [x] Phase 1. Verify selected raw calls, storage bytes and tile counts on bio2zarr output.
 - [x] Phase 2. Match the serial and in-memory statistics across both chunk layouts and the Python reference.
@@ -136,8 +138,21 @@ Establish the Python and decode-only baselines in milestone 1. If the reader alo
 - [ ] Remaining CPU/I/O wins: fuse dosage decoding directly into `BK`-wide packed panels in `grm` (avoid full `160 MB` `W` allocation), `memchr`/word-level `\t` scanning in `src/vcf.rs`, runtime `POPCNT` in `DosageBitboards::pair_r`, `parallel` `get_partial_many` prefetching across Zarr v3 shards, and OpenEvolve-guided search.
 - [ ] Optional **GPU backend** (`wgpu` / Metal on Apple Silicon, CUDA on Linux) for genuinely compute-bound `O(M²)`/`O(N²)` kernels (dense LD, local PCA, GRM at biobank scale), keeping CPU + streaming I/O dependency-free.
 
+### 8.5. General-genetics usability & haplotype LD (Next)
+- [ ] **BED / GFF3 / GTF parsers** (`src/intervals.rs`, zero-dep under `--no-default-features`): convert 0-based half-open BED and 1-based inclusive GFF3/GTF (`ID`/`gene_id`/`gene_name`, feature-type filters) into `Region`, merged `Callable::Intervals` masks, and per-gene/feature windows.
+- [ ] **Phased haplotype LD** (`src/ld.rs`): bit-parallel `u64` packed haplotype representation with runtime-dispatched `POPCNT` for exact phased `D`, `D'`, `r`, and `r²` with missing masks, bounded-distance windows (`max_dist_bp` / `max_sites`), LD decay curves, and thresholded pair output.
+- [ ] **CLI binary** (`helixx`, feature-gated `cli` so library users pay zero extra compile cost): unified subcommands (`windows`, `qc`, `ld`, `pca`, `grm`, `king`, `ibis`, `roh`, `tskit`) across `.vcz`, PLINK `.bed`, `.vcf/.vcf.gz`, `.bcf`, and `.trees`, with `--bed`/`--gff` inputs and TSV/JSON/CSV stdout.
+
 ### 9. Public v0.1 / v1.0 release, at-scale testing & manuscript
-- Initialise Git repo + GitHub Actions CI (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `windows-x86_64`).
-- Publish `allel-rs` crate on crates.io and prebuilt wheels on PyPI via `maturin` (`abi3-py310`, zero-copy NumPy/Arrow interop).
+- Confirm final public name (`helixx` or replacement) and trademark/ecosystem clearance.
+- Initialise GitHub Actions CI (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `windows-x86_64`).
+- Publish crate on crates.io and prebuilt wheels on PyPI via `maturin` (`abi3-py310`, zero-copy NumPy/Arrow interop).
 - **At-scale validation** on public biobank-scale cohorts (e.g. 1000 Genomes / HGDP+1kG / Ag3 full chromosomes / UKB-scale synthetic `.trees` + Zarr v3 sharded stores on S3/GCS) measuring cold/warm cloud throughput, peak RSS, and core scaling (1 → 128 cores).
-- Draft **bioRxiv preprint + blog post** (*"Ultrafast population genetics for the post-biobank era"*): unified architecture (streaming Zarr v3 + PLINK + VCF + `tskit` + cloud + fused bit-parallel kernels), full reproducibility repo, and cross-ecosystem benchmark figures.
+- Draft **bioRxiv preprint + blog post** (*"Ultrafast population & statistical genetics for the post-biobank era"*): unified architecture (streaming Zarr v3 + PLINK + VCF + `tskit` + cloud + fused bit-parallel kernels), full reproducibility repo, and cross-ecosystem benchmark figures.
+
+### 10. Modular statistical genetics (`statgen`) expansion
+Keep core streaming I/O and `--no-default-features` lightweight while growing into a unified population + statistical genetics platform (opt-in feature or sibling workspace crate):
+- **Biobank I/O & continuous dosages**: PLINK 2 `.pgen`/`.pvar`/`.psam`, BGEN v1.2/v1.3, continuous dosage/genotype probability (`DS`/`GP`) support, and filtered store/Arrow/Parquet export.
+- **QC & pedigree tooling**: Ti/Tv ratio, sex check, Mendelian errors, and maximal unrelated set pruning from KING/PC-Relate (`--king-cutoff`).
+- **Structure & inference**: reference PCA projection (`transform`), fast `ADMIXTURE`-style NMF/EM ancestry, and streaming `f4`/D-statistic block-jackknife tables.
+- **Association & fine-mapping**: linear/logistic/Firth GWAS (`--glm`-style), Haseman–Elston heritability & LMM association (reusing `grm` + `pca`), sparse windowed LD matrices / LD scores, clumping & PRS, and gene-level rare-variant burden/SKAT tests (using `src/intervals.rs`).

@@ -1,5 +1,5 @@
 #![cfg(feature = "vcz")]
-use allel_rs::{
+use helixx::{
     Region, Result,
     vcz::{Dataset, Filter, Query},
 };
@@ -98,7 +98,7 @@ fn sample_ids_and_contigs() -> Result<()> {
 
 #[test]
 fn equivalent_across_layouts_workers_and_in_memory() -> Result<()> {
-    use allel_rs::{Genotypes, Windows, vcz::Options};
+    use helixx::{Genotypes, Windows, vcz::Options};
     let mut q = query();
     q.region = Region {
         start: 1,
@@ -153,7 +153,7 @@ fn equivalent_across_layouts_workers_and_in_memory() -> Result<()> {
 
 #[test]
 fn masking_and_filters_skip_reads() -> Result<()> {
-    use allel_rs::{Callable, vcz::Options};
+    use helixx::{Callable, vcz::Options};
     let ds = Dataset::open("tests/alternate.vcz")?;
     let mut q = query();
     q.region = Region {
@@ -188,7 +188,7 @@ fn masking_and_filters_skip_reads() -> Result<()> {
 
 #[test]
 fn scratch_limit_caps_concurrency_or_errors() -> Result<()> {
-    use allel_rs::vcz::Options;
+    use helixx::vcz::Options;
     let ds = Dataset::open("tests/tiny.vcz")?;
     let m = ds.scan_all_callable(&query(), |_| {})?;
     let mut opts = Options {
