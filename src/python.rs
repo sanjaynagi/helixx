@@ -1,6 +1,6 @@
 //! Coarse-grained Python bindings via PyO3 + zero-copy NumPy arrays.
 use crate::{
-    Callable, Counts, Region, Window, admixture, ancibd,
+    Callable, Counts, Region, Window, admixture, adna, ancibd,
     bcf::{BcfDataset, BcfOptions},
     distance::{self, GrmMethod, Metric},
     genotype, gwas,
@@ -2401,6 +2401,110 @@ fn py_ancibd_posteriors_hap<'py>(
     Ok(post.into_pyarray(py))
 }
 
+#[pyfunction]
+#[pyo3(name = "pmr_pseudohaploid")]
+#[allow(clippy::type_complexity)]
+fn py_pmr_pseudohaploid<'py>(
+    py: Python<'py>,
+    calls: PyReadonlyArray2<'py, i8>,
+) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<u64>>)> {
+    let s = calls.shape();
+    let data = calls.as_slice()?.to_vec();
+    let (pmr, cnt) = py
+        .detach(move || adna::pmr_pseudohaploid(&data, s[0], s[1]))
+        .map_err(py_err)?;
+    Ok((pmr.into_pyarray(py), cnt.into_pyarray(py)))
+}
+
+#[pyfunction]
+#[pyo3(name = "read_relatedness", signature = (n_samples, pmr, n_called, p0_ref=None, min_snps=100))]
+fn py_read_relatedness<'py>(
+    py: Python<'py>,
+    n_samples: usize,
+    pmr: PyReadonlyArray1<'py, f64>,
+    n_called: PyReadonlyArray1<'py, u64>,
+    p0_ref: Option<f64>,
+    min_snps: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let pv = pmr.as_slice()?.to_vec();
+    let cv = n_called.as_slice()?.to_vec();
+    let res = py
+        .detach(move || adna::read_relatedness(n_samples, &pv, &cv, p0_ref, min_snps))
+        .map_err(py_err)?;
+    let out = PyDict::new(py);
+    out.set_item("p0", res.p0)?;
+    let rows = PyList::empty(py);
+    for pair in res.pairs {
+        let d = PyDict::new(py);
+        d.set_item("sample_a", pair.sample_a)?;
+        d.set_item("sample_b", pair.sample_b)?;
+        d.set_item("pmr", pair.pmr)?;
+        d.set_item("p0_norm", pair.p0_norm)?;
+        d.set_item("n_called", pair.n_called)?;
+        d.set_item("degree", pair.degree.as_str())?;
+        rows.append(d)?;
+    }
+    out.set_item("pairs", rows)?;
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(name = "qp_dstat", signature = (positions, aca, acb, acc, acd, block_size_bp=5_000_000))]
+#[allow(clippy::too_many_arguments)]
+fn py_qp_dstat<'py>(
+    py: Python<'py>,
+    positions: PyReadonlyArray1<'py, u64>,
+    aca: PyReadonlyArray2<'py, u64>,
+    acb: PyReadonlyArray2<'py, u64>,
+    acc: PyReadonlyArray2<'py, u64>,
+    acd: PyReadonlyArray2<'py, u64>,
+    block_size_bp: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let pos = positions.as_slice()?.to_vec();
+    let a = counts_from_2d(&aca)?;
+    let b = counts_from_2d(&acb)?;
+    let c = counts_from_2d(&acc)?;
+    let d = counts_from_2d(&acd)?;
+    let st = py
+        .detach(move || adna::qp_dstat(&pos, &a, &b, &c, &d, block_size_bp))
+        .map_err(py_err)?;
+    let out = PyDict::new(py);
+    out.set_item("estimate", st.estimate)?;
+    out.set_item("se", st.se)?;
+    out.set_item("z_score", st.z_score)?;
+    out.set_item("p_value", st.p_value())?;
+    out.set_item("n_sites", st.n_sites)?;
+    out.set_item("n_blocks", st.n_blocks)?;
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(name = "qp_f3", signature = (positions, acc, aca, acb, block_size_bp=5_000_000))]
+fn py_qp_f3<'py>(
+    py: Python<'py>,
+    positions: PyReadonlyArray1<'py, u64>,
+    acc: PyReadonlyArray2<'py, u64>,
+    aca: PyReadonlyArray2<'py, u64>,
+    acb: PyReadonlyArray2<'py, u64>,
+    block_size_bp: u64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let pos = positions.as_slice()?.to_vec();
+    let c = counts_from_2d(&acc)?;
+    let a = counts_from_2d(&aca)?;
+    let b = counts_from_2d(&acb)?;
+    let st = py
+        .detach(move || adna::qp_f3(&pos, &c, &a, &b, block_size_bp))
+        .map_err(py_err)?;
+    let out = PyDict::new(py);
+    out.set_item("estimate", st.estimate)?;
+    out.set_item("se", st.se)?;
+    out.set_item("z_score", st.z_score)?;
+    out.set_item("p_value", st.p_value())?;
+    out.set_item("n_sites", st.n_sites)?;
+    out.set_item("n_blocks", st.n_blocks)?;
+    Ok(out)
+}
+
 #[pymodule]
 fn helixx(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTreeSequence>()?;
@@ -2483,6 +2587,10 @@ fn helixx(m: &Bound<'_, PyModule>) -> PyResult<()> {
         py_ancibd_hap,
         py_ancibd_gp,
         py_ancibd_posteriors_hap,
+        py_pmr_pseudohaploid,
+        py_read_relatedness,
+        py_qp_dstat,
+        py_qp_f3,
     );
     Ok(())
 }

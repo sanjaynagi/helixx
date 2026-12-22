@@ -1,5 +1,6 @@
 //! Streaming SNP statistics for two disjoint populations.
 pub mod admixture;
+pub mod adna;
 pub mod ancibd;
 pub mod bcf;
 mod bitboard;

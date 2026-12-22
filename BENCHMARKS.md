@@ -343,6 +343,11 @@ Head-to-head vs official **`ancIBD 0.8`** (`FiveStateTransitions` + `HaplotypeSh
 | `2,000 × 30` (`0.87M` mp) | multi-thread | 5.64 ms | **2.45 ms** (`355M` mp/s) | 62.12 ms | 28.81 ms | **25.4×** | **11.8×** |
 | `10,000 × 20` (`1.90M` mp) | multi-thread | 10.60 ms | **5.17 ms** (`368M` mp/s) | 107.16 ms | 57.96 ms | **20.7×** | **11.2×** |
 
+## Ancient DNA module (`src/adna.rs`, Apple M4)
+
+- **`pmr_pseudohaploid`** (`20,000` SNPs × `200` pseudo-haploid samples, `20%` missing = `398M` SNP-pairs): **`15.21 ms`** median (**`26.2B` SNP-pairs/s**), `READ`-estimated baseline `P0 = 0.5000`.
+- **`qp_dstat` / `qp_f3`**: one-call `ADMIXTOOLS`-style `D(A, B; C, D)` and `f3(C; A, B)` reusing `patterson_d`/`patterson_f3` and `block_jackknife_ratio` over configurable genomic blocks (default `5 Mbp`).
+
 ## Environment and limits
 
 Apple M4, macOS 26.5.2, Rust 1.100.1 (aarch64, Cargo release defaults), Python 3.12, scikit-allel 1.3.13, bio2zarr 0.2.1. Cross-compilation for `x86_64-apple-darwin` passed (`cargo check --locked --release --target x86_64-apple-darwin --all-targets`). Runtime `x86_64` verification and external benchmarks were executed on Ubuntu 22.04, 72-core Intel Xeon Gold 6254 (AVX-512F). See [reproduction commands](README.md), [Cargo.lock](Cargo.lock) and [Python versions](scripts/requirements.txt). Both comparisons use warm local storage. Worker settings do not guarantee equal CPU utilisation. Cold caches, broad hardware coverage, very wide cohorts, and a public redistributable real-data store remain Phase 4 release checks.

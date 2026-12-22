@@ -238,8 +238,11 @@ fn erfc_approx(x: f64) -> f64 {
 /// Exact two-sided standard normal *z* p-value.
 #[inline]
 pub fn z_pvalue_two_sided(z: f64) -> f64 {
-    if !z.is_finite() {
+    if z.is_nan() {
         return f64::NAN;
+    }
+    if z.is_infinite() {
+        return 0.0;
     }
     erfc_approx(z.abs() * std::f64::consts::FRAC_1_SQRT_2).clamp(0.0, 1.0)
 }
