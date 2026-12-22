@@ -232,12 +232,13 @@ fn pair_corrcoef(a: &[i8], b: &[i8], a_complete: bool, b_complete: bool) -> f64 
 struct DosageBitboards {
     words: usize,
     n_samples: usize,
+    all_complete: bool,
     /// Row-major `(n_variants, words)` triples `[valid, het, hom2]`.
     data: Vec<[u64; 3]>,
     /// Per-variant completeness flag (`true` iff zero missing calls).
     complete: Vec<bool>,
-    /// Precomputed `(sx, sxx)` for complete variants.
-    sums: Vec<(i64, i64)>,
+    /// Precomputed `(sx, sxx, inv_sd)` for complete variants.
+    sums: Vec<(i64, i64, f64)>,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -283,13 +284,15 @@ unsafe fn pair_stats_missing_popcnt(
 
 #[inline]
 fn pair_sxy_scalar(a: &[[u64; 3]], b: &[[u64; 3]]) -> i64 {
-    let mut s = 0i64;
+    let mut c11 = 0u64;
+    let mut c12 = 0u64;
+    let mut c22 = 0u64;
     for (&[_, h1i, h2i], &[_, h1j, h2j]) in a.iter().zip(b) {
-        s += (h1i & h1j).count_ones() as i64
-            + 2 * ((h1i & h2j).count_ones() as i64 + (h2i & h1j).count_ones() as i64)
-            + 4 * (h2i & h2j).count_ones() as i64;
+        c11 += (h1i & h1j).count_ones() as u64;
+        c12 += (h1i & h2j).count_ones() as u64 + (h2i & h1j).count_ones() as u64;
+        c22 += (h2i & h2j).count_ones() as u64;
     }
-    s
+    (c11 + 2 * c12 + 4 * c22) as i64
 }
 
 #[inline]
@@ -336,7 +339,9 @@ impl DosageBitboards {
         let words = n_samples.div_ceil(64);
         let mut data = vec![[0u64; 3]; n_variants * words];
         let mut complete = vec![true; n_variants];
-        let mut sums = vec![(0i64, 0i64); n_variants];
+        let mut sums = vec![(0i64, 0i64, 0.0f64); n_variants];
+        let mut cohort_complete = true;
+        let ns_i64 = n_samples as i64;
         for v in 0..n_variants {
             let row = &dosages[v * n_samples..(v + 1) * n_samples];
             let dst = &mut data[v * words..(v + 1) * words];
@@ -369,12 +374,22 @@ impl DosageBitboards {
                 }
                 dst[wi] = [valid, het, hom2];
             }
+            if !all_valid {
+                cohort_complete = false;
+            }
             complete[v] = all_valid;
-            sums[v] = (sx, sxx);
+            let vx = (ns_i64 * sxx - sx * sx) as f64;
+            let inv_sd = if all_valid && vx > 0.0 {
+                1.0 / vx.sqrt()
+            } else {
+                0.0
+            };
+            sums[v] = (sx, sxx, inv_sd);
         }
         Some(Self {
             words,
             n_samples,
+            all_complete: cohort_complete,
             data,
             complete,
             sums,
@@ -389,10 +404,13 @@ impl DosageBitboards {
 
     #[inline(always)]
     fn pair_r_complete(&self, i: usize, j: usize) -> f64 {
+        let (sx, _, inv_x) = self.sums[i];
+        let (sy, _, inv_y) = self.sums[j];
+        if inv_x == 0.0 || inv_y == 0.0 {
+            return f64::NAN;
+        }
         let ra = self.row(i);
         let rb = self.row(j);
-        let (sx, sxx) = self.sums[i];
-        let (sy, syy) = self.sums[j];
         #[cfg(target_arch = "x86_64")]
         let sxy = if is_x86_feature_detected!("popcnt") {
             // SAFETY: guarded by runtime `popcnt` detection above.
@@ -402,7 +420,8 @@ impl DosageBitboards {
         };
         #[cfg(not(target_arch = "x86_64"))]
         let sxy = pair_sxy_scalar(ra, rb);
-        finalize_r(self.n_samples as i64, sx, sy, sxx, syy, sxy)
+        let cov = ((self.n_samples as i64) * sxy) as f64 - (sx as f64) * (sy as f64);
+        (cov * inv_x * inv_y).clamp(-1.0, 1.0)
     }
 
     #[inline(always)]
@@ -420,15 +439,61 @@ impl DosageBitboards {
         let (n, sx, sy, sxx, syy, sxy) = pair_stats_missing_scalar(ra, rb);
         finalize_r(n, sx, sy, sxx, syy, sxy)
     }
+}
 
-    #[inline]
-    fn pair_r(&self, i: usize, j: usize) -> f64 {
-        if self.complete[i] && self.complete[j] {
-            self.pair_r_complete(i, j)
-        } else {
-            self.pair_r_missing(i, j)
+#[inline]
+fn pack_complete_2word(
+    dosages: &[i8],
+    n_variants: usize,
+    n_samples: usize,
+) -> Option<Vec<[u64; 2]>> {
+    let words = n_samples.div_ceil(64);
+    let mut data = vec![[0u64; 2]; n_variants * words];
+    for v in 0..n_variants {
+        let row = &dosages[v * n_samples..(v + 1) * n_samples];
+        let dst = &mut data[v * words..(v + 1) * words];
+        for (wi, chunk) in row.chunks(64).enumerate() {
+            let mut h1 = 0u64;
+            let mut h2 = 0u64;
+            for (bit_i, &g) in chunk.iter().enumerate() {
+                if !(0..=2).contains(&g) {
+                    return None;
+                }
+                let bit = 1u64 << bit_i;
+                h1 |= bit * u64::from(g == 1);
+                h2 |= bit * u64::from(g == 2);
+            }
+            dst[wi] = [h1, h2];
         }
     }
+    Some(data)
+}
+
+#[inline(always)]
+fn sxy_2word_scalar(a: &[[u64; 2]], b: &[[u64; 2]]) -> i64 {
+    let mut c11 = 0u64;
+    let mut c12 = 0u64;
+    let mut c22 = 0u64;
+    for (&[h1i, h2i], &[h1j, h2j]) in a.iter().zip(b) {
+        c11 += (h1i & h1j).count_ones() as u64;
+        c12 += (h1i & h2j).count_ones() as u64 + (h2i & h1j).count_ones() as u64;
+        c22 += (h2i & h2j).count_ones() as u64;
+    }
+    (c11 + 2 * c12 + 4 * c22) as i64
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "popcnt")]
+unsafe fn sxy_2word_popcnt(a: &[[u64; 2]], b: &[[u64; 2]]) -> i64 {
+    let mut c11 = 0u64;
+    let mut c12 = 0u64;
+    let mut c22 = 0u64;
+    for (&[h1i, h2i], &[h1j, h2j]) in a.iter().zip(b) {
+        c11 += (h1i & h1j).count_ones() as u64;
+        c12 += (h1i & h2j).count_ones() as u64 + (h2i & h1j).count_ones() as u64;
+        c22 += (h2i & h2j).count_ones() as u64;
+    }
+    (c11 + 2 * c12 + 4 * c22) as i64
 }
 
 /// Pairwise Rogers & Huff `r` in condensed upper-triangle order (`i < j`).
@@ -442,16 +507,96 @@ pub fn rogers_huff_r(dosages: &[i8], n_variants: usize, n_samples: usize) -> Res
     if n_samples == 0 {
         return Ok(vec![f64::NAN; pairs]);
     }
-    // Phase 8: route BOTH complete and missing diploid matrices through 64-sample
-    // `DosageBitboards` (`popcnt`) when `n_variants >= 16` — avoids allocating/scanning an
-    // `f64` normalized matrix and runs ~1.7× faster on complete rows as well!
+    // Complete diploid fast path: 2-word `[h1, h2]` bitboards (33% smaller than `[valid, h1, h2]`),
+    // zero missing-check branches, and parallelised with Rayon for `n_variants >= 128`.
+    if n_variants >= 16
+        && let Some(data2) = pack_complete_2word(dosages, n_variants, n_samples)
+    {
+        let words = n_samples.div_ceil(64);
+        let ns_i64 = n_samples as i64;
+        let sums: Vec<(i64, i64, f64)> = (0..n_variants)
+            .map(|v| {
+                let row = &data2[v * words..(v + 1) * words];
+                let mut c1 = 0i64;
+                let mut c2 = 0i64;
+                for &[h1, h2] in row {
+                    c1 += h1.count_ones() as i64;
+                    c2 += h2.count_ones() as i64;
+                }
+                let sx = c1 + 2 * c2;
+                let sxx = c1 + 4 * c2;
+                let vx = (ns_i64 * sxx - sx * sx) as f64;
+                let inv_sd = if vx > 0.0 { 1.0 / vx.sqrt() } else { 0.0 };
+                (sx, sxx, inv_sd)
+            })
+            .collect();
+        #[cfg(target_arch = "x86_64")]
+        let use_popcnt = is_x86_feature_detected!("popcnt");
+        let row_fn = |i: usize| -> Vec<f64> {
+            let ra = &data2[i * words..(i + 1) * words];
+            let (sx, _, inv_x) = sums[i];
+            let mut row = Vec::with_capacity(n_variants - i - 1);
+            if inv_x == 0.0 {
+                row.resize(n_variants - i - 1, f64::NAN);
+                return row;
+            }
+            let sx_f = sx as f64;
+            for j in (i + 1)..n_variants {
+                let (sy, _, inv_y) = sums[j];
+                if inv_y == 0.0 {
+                    row.push(f64::NAN);
+                    continue;
+                }
+                let rb = &data2[j * words..(j + 1) * words];
+                #[cfg(target_arch = "x86_64")]
+                let sxy = if use_popcnt {
+                    // SAFETY: guarded by runtime `popcnt` detection above.
+                    unsafe { sxy_2word_popcnt(ra, rb) }
+                } else {
+                    sxy_2word_scalar(ra, rb)
+                };
+                #[cfg(not(target_arch = "x86_64"))]
+                let sxy = sxy_2word_scalar(ra, rb);
+                let cov = (ns_i64 * sxy) as f64 - sx_f * (sy as f64);
+                row.push((cov * inv_x * inv_y).clamp(-1.0, 1.0));
+            }
+            row
+        };
+        #[cfg(feature = "parallel")]
+        if n_variants >= 128 {
+            use rayon::prelude::*;
+            let rows: Vec<Vec<f64>> = (0..n_variants - 1).into_par_iter().map(row_fn).collect();
+            return Ok(rows.into_iter().flatten().collect());
+        }
+        let mut out = Vec::with_capacity(pairs);
+        for i in 0..n_variants - 1 {
+            out.extend(row_fn(i));
+        }
+        return Ok(out);
+    }
+    // Missing-data diploid fallback: 3-word `[valid, h1, h2]` bitboards.
     if n_variants >= 16
         && let Some(bb) = DosageBitboards::try_pack(dosages, n_variants, n_samples)
     {
+        let all_complete = bb.all_complete;
         let row_fn = |i: usize| -> Vec<f64> {
             let mut row = Vec::with_capacity(n_variants - i - 1);
-            for j in (i + 1)..n_variants {
-                row.push(bb.pair_r(i, j));
+            if all_complete {
+                for j in (i + 1)..n_variants {
+                    row.push(bb.pair_r_complete(i, j));
+                }
+            } else if bb.complete[i] {
+                for j in (i + 1)..n_variants {
+                    row.push(if bb.complete[j] {
+                        bb.pair_r_complete(i, j)
+                    } else {
+                        bb.pair_r_missing(i, j)
+                    });
+                }
+            } else {
+                for j in (i + 1)..n_variants {
+                    row.push(bb.pair_r_missing(i, j));
+                }
             }
             row
         };

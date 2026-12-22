@@ -328,7 +328,10 @@ pub(crate) fn solve_spd(a: &[f64], b: &[f64], m: usize) -> Option<Vec<f64>> {
     Some(solve_cholesky(&l, b, m))
 }
 
+/// Right-looking blocked Cholesky factorisation (`A = L L^T`, lower triangle of `l`)
+/// reusing `dot_f64` and the 4x4 register-blocked `gram_tile_4x4` microkernel.
 fn cholesky_spd(a: &[f64], m: usize) -> Option<Vec<f64>> {
+    const NB: usize = 32;
     let max_diag = (0..m)
         .map(|i| a[i * m + i])
         .filter(|x| x.is_finite() && *x > 0.0)
@@ -336,20 +339,129 @@ fn cholesky_spd(a: &[f64], m: usize) -> Option<Vec<f64>> {
     let tol = (1e-30 * max_diag).max(0.0);
     let mut l = vec![0.0f64; m * m];
     for i in 0..m {
-        for j in 0..=i {
-            let mut s = a[i * m + j];
-            for k in 0..j {
-                s -= l[i * m + k] * l[j * m + k];
-            }
-            if i == j {
-                if !s.is_finite() || s <= tol {
-                    return None;
+        let row_src = &a[i * m..i * m + i + 1];
+        l[i * m..i * m + i + 1].copy_from_slice(row_src);
+    }
+
+    let mut k0 = 0usize;
+    while k0 < m {
+        let k1 = (k0 + NB).min(m);
+        // 1. Factor diagonal `kb x kb` block.
+        for i in k0..k1 {
+            for j in k0..=i {
+                let mut s = l[i * m + j];
+                if j > k0 {
+                    let li = &l[i * m + k0..i * m + j];
+                    let lj = &l[j * m + k0..j * m + j];
+                    s -= dot_f64(li, lj);
                 }
-                l[i * m + j] = s.sqrt();
-            } else {
+                if i == j {
+                    if !s.is_finite() || s <= tol {
+                        return None;
+                    }
+                    l[i * m + j] = s.sqrt();
+                } else {
+                    l[i * m + j] = s / l[j * m + j];
+                }
+            }
+        }
+        if k1 == m {
+            break;
+        }
+        // 2. Triangular solve on panel `L[k1..m, k0..k1]`.
+        for i in k1..m {
+            for j in k0..k1 {
+                let mut s = l[i * m + j];
+                if j > k0 {
+                    let li = &l[i * m + k0..i * m + j];
+                    let lj = &l[j * m + k0..j * m + j];
+                    s -= dot_f64(li, lj);
+                }
                 l[i * m + j] = s / l[j * m + j];
             }
         }
+        // 3. Symmetric rank-`kb` update on trailing lower triangle `L[k1..m, k1..m]`.
+        let bk = k1 - k0;
+        let tail_rows = m - k1;
+        // Pack panel `L[k1..m, k0..k1]` contiguously for sequential L1/L2 loads.
+        let mut panel = vec![0.0f64; tail_rows * bk];
+        for r in 0..tail_rows {
+            panel[r * bk..(r + 1) * bk].copy_from_slice(&l[(k1 + r) * m + k0..(k1 + r) * m + k1]);
+        }
+        let update_block = |ri0: usize, blen: usize, out_rows: &mut [f64]| {
+            if blen == 4 {
+                let r0 = &panel[ri0 * bk..(ri0 + 1) * bk];
+                let r1 = &panel[(ri0 + 1) * bk..(ri0 + 2) * bk];
+                let r2 = &panel[(ri0 + 2) * bk..(ri0 + 3) * bk];
+                let r3 = &panel[(ri0 + 3) * bk..(ri0 + 4) * bk];
+                let mut rj = 0usize;
+                while rj + 3 < ri0 {
+                    let c0 = &panel[rj * bk..(rj + 1) * bk];
+                    let c1 = &panel[(rj + 1) * bk..(rj + 2) * bk];
+                    let c2 = &panel[(rj + 2) * bk..(rj + 3) * bk];
+                    let c3 = &panel[(rj + 3) * bk..(rj + 4) * bk];
+                    let acc = crate::gram_tile_4x4(r0, r1, r2, r3, c0, c1, c2, c3);
+                    for r in 0..4 {
+                        let dst = &mut out_rows[r * m + k1 + rj..r * m + k1 + rj + 4];
+                        dst[0] -= acc[r][0];
+                        dst[1] -= acc[r][1];
+                        dst[2] -= acc[r][2];
+                        dst[3] -= acc[r][3];
+                    }
+                    rj += 4;
+                }
+                while rj < ri0 + 4 {
+                    let cj = &panel[rj * bk..(rj + 1) * bk];
+                    for r in 0..4 {
+                        if rj <= ri0 + r {
+                            let rr = &panel[(ri0 + r) * bk..(ri0 + r + 1) * bk];
+                            out_rows[r * m + k1 + rj] -= dot_f64(rr, cj);
+                        }
+                    }
+                    rj += 1;
+                }
+            } else {
+                for r in 0..blen {
+                    let ri = ri0 + r;
+                    let rr = &panel[ri * bk..(ri + 1) * bk];
+                    let dst = &mut out_rows[r * m + k1..r * m + k1 + ri + 1];
+                    for (rj, slot) in dst.iter_mut().enumerate() {
+                        let cj = &panel[rj * bk..(rj + 1) * bk];
+                        *slot -= dot_f64(rr, cj);
+                    }
+                }
+            }
+        };
+
+        #[cfg(feature = "parallel")]
+        if tail_rows >= 96 {
+            use rayon::prelude::*;
+            l[k1 * m..]
+                .par_chunks_mut(4 * m)
+                .enumerate()
+                .for_each(|(blk, slice)| {
+                    let ri0 = blk * 4;
+                    let blen = (tail_rows - ri0).min(4);
+                    update_block(ri0, blen, slice);
+                });
+        } else {
+            let mut ri0 = 0usize;
+            while ri0 < tail_rows {
+                let blen = (tail_rows - ri0).min(4);
+                update_block(ri0, blen, &mut l[(k1 + ri0) * m..(k1 + ri0 + blen) * m]);
+                ri0 += blen;
+            }
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            let mut ri0 = 0usize;
+            while ri0 < tail_rows {
+                let blen = (tail_rows - ri0).min(4);
+                update_block(ri0, blen, &mut l[(k1 + ri0) * m..(k1 + ri0 + blen) * m]);
+                ri0 += blen;
+            }
+        }
+        k0 = k1;
     }
     Some(l)
 }
@@ -357,19 +469,18 @@ fn cholesky_spd(a: &[f64], m: usize) -> Option<Vec<f64>> {
 fn solve_cholesky(l: &[f64], b: &[f64], m: usize) -> Vec<f64> {
     let mut y = vec![0.0f64; m];
     for i in 0..m {
-        let mut s = b[i];
-        for k in 0..i {
-            s -= l[i * m + k] * y[k];
-        }
+        let s = b[i] - dot_f64(&l[i * m..i * m + i], &y[..i]);
         y[i] = s / l[i * m + i];
     }
-    let mut x = vec![0.0f64; m];
+    // Sequential row-wise backward substitution (avoids strided column loads).
+    let mut x = y;
     for i in (0..m).rev() {
-        let mut s = y[i];
-        for k in (i + 1)..m {
-            s -= l[k * m + i] * x[k];
+        let xi = x[i] / l[i * m + i];
+        x[i] = xi;
+        let row = &l[i * m..i * m + i];
+        for (xk, &lik) in x[..i].iter_mut().zip(row) {
+            *xk -= lik * xi;
         }
-        x[i] = s / l[i * m + i];
     }
     x
 }

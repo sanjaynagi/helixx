@@ -202,9 +202,14 @@ pub fn prs_ridge_estimate(
     let intercept = y.iter().sum::<f64>() / n_samples as f64;
     let yc: Vec<f64> = y.iter().map(|&yi| yi - intercept).collect();
 
-    // Mean-center variants (imputing missing calls with variant mean).
+    // Mean-center variants (imputing missing calls with variant mean) and fuse `X y_c`.
     let mut x = vec![0.0f64; n_variants * n_samples];
     let mut means = vec![0.0f64; n_variants];
+    let mut rhs_primal = if n_variants <= n_samples {
+        vec![0.0f64; n_variants]
+    } else {
+        Vec::new()
+    };
     for v in 0..n_variants {
         let row = &dosages[v * n_samples..(v + 1) * n_samples];
         let mut called = 0u64;
@@ -225,8 +230,18 @@ pub fn prs_ridge_estimate(
         };
         means[v] = mu;
         let dst = &mut x[v * n_samples..(v + 1) * n_samples];
-        for (d, &g) in dst.iter_mut().zip(row) {
-            *d = if g < 0 { 0.0 } else { g as f64 - mu };
+        if n_variants <= n_samples {
+            let mut dot = 0.0f64;
+            for ((d, &g), &yi) in dst.iter_mut().zip(row).zip(&yc) {
+                let val = if g < 0 { 0.0 } else { g as f64 - mu };
+                *d = val;
+                dot += val * yi;
+            }
+            rhs_primal[v] = dot;
+        } else {
+            for (d, &g) in dst.iter_mut().zip(row) {
+                *d = if g < 0 { 0.0 } else { g as f64 - mu };
+            }
         }
     }
 
@@ -245,18 +260,27 @@ pub fn prs_ridge_estimate(
         for i in 0..n_variants {
             a[i * n_variants + i] += lambda;
         }
-        let rhs: Vec<f64> = (0..n_variants)
-            .map(|v| dot_f64(&x[v * n_samples..(v + 1) * n_samples], &yc))
-            .collect();
-        gwas::solve_spd(&a, &rhs, n_variants).ok_or("ridge primal system failed Cholesky")?
+        gwas::solve_spd(&a, &rhs_primal, n_variants).ok_or("ridge primal system failed Cholesky")?
     } else {
-        // Woodbury dual: transpose to `(n_samples, n_variants)` so symmetric_gram builds X^T X.
+        // Woodbury dual: cache-blocked 32x32 transpose to `(n_samples, n_variants)`
+        // so `symmetric_gram` builds `X^T X` with sequential loads.
+        const TILE: usize = 32;
         let mut xt = vec![0.0f64; n_samples * n_variants];
-        for v in 0..n_variants {
-            let row = &x[v * n_samples..(v + 1) * n_samples];
-            for (s, &val) in row.iter().enumerate() {
-                xt[s * n_variants + v] = val;
+        let mut v0 = 0usize;
+        while v0 < n_variants {
+            let v1 = (v0 + TILE).min(n_variants);
+            let mut s0 = 0usize;
+            while s0 < n_samples {
+                let s1 = (s0 + TILE).min(n_samples);
+                for v in v0..v1 {
+                    let row = &x[v * n_samples..];
+                    for s in s0..s1 {
+                        xt[s * n_variants + v] = row[s];
+                    }
+                }
+                s0 = s1;
             }
+            v0 = v1;
         }
         let mut k = symmetric_gram(&xt, n_samples, n_variants, 1.0);
         for i in 0..n_samples {
