@@ -252,7 +252,10 @@ fn decode_bed_row(raw: &[u8], lut: &[[i8; 4]; 256], out: &mut [i8]) {
 #[inline]
 fn first_base(allele: &str) -> u8 {
     if allele.len() == 1 {
-        allele.as_bytes()[0].to_ascii_uppercase()
+        match allele.as_bytes()[0].to_ascii_uppercase() {
+            b @ (b'A' | b'C' | b'G' | b'T') => b,
+            _ => 0,
+        }
     } else {
         0
     }

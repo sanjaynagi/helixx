@@ -331,7 +331,16 @@ impl TreeSequence {
         }
 
         let edge_insertion_order: Vec<u32> = match ks.get_i32_opt("indexes/edge_insertion_order")? {
-            Some(v) if v.len() == n_edges => v.into_iter().map(|x| x as u32).collect(),
+            Some(v) if v.len() == n_edges => {
+                let mut out = Vec::with_capacity(n_edges);
+                for x in v {
+                    if x < 0 || (x as usize) >= n_edges {
+                        return Err("edge_insertion_order index out of bounds".into());
+                    }
+                    out.push(x as u32);
+                }
+                out
+            }
             _ => {
                 let mut ord: Vec<u32> = (0..n_edges as u32).collect();
                 ord.sort_by(|&a, &b| {
@@ -349,7 +358,16 @@ impl TreeSequence {
             }
         };
         let edge_removal_order: Vec<u32> = match ks.get_i32_opt("indexes/edge_removal_order")? {
-            Some(v) if v.len() == n_edges => v.into_iter().map(|x| x as u32).collect(),
+            Some(v) if v.len() == n_edges => {
+                let mut out = Vec::with_capacity(n_edges);
+                for x in v {
+                    if x < 0 || (x as usize) >= n_edges {
+                        return Err("edge_removal_order index out of bounds".into());
+                    }
+                    out.push(x as u32);
+                }
+                out
+            }
             _ => {
                 let mut ord: Vec<u32> = (0..n_edges as u32).collect();
                 ord.sort_by(|&a, &b| {
@@ -374,6 +392,16 @@ impl TreeSequence {
         if site_ancestral_state_offset.len() != n_sites + 1 {
             return Err("mismatched site ancestral_state_offset length".into());
         }
+        if site_position.windows(2).any(|w| w[1] < w[0]) {
+            return Err("sites/position must be sorted ascending".into());
+        }
+        if site_ancestral_state_offset.windows(2).any(|w| w[1] < w[0])
+            || site_ancestral_state_offset
+                .last()
+                .is_some_and(|&end| end as usize > site_ancestral_state.len())
+        {
+            return Err("invalid sites/ancestral_state_offset bounds".into());
+        }
 
         let mutation_site = ks.get_i32("mutations/site")?;
         let mutation_node = ks.get_i32("mutations/node")?;
@@ -388,6 +416,15 @@ impl TreeSequence {
             || mutation_derived_state_offset.len() != n_muts + 1
         {
             return Err("mismatched mutation table column lengths".into());
+        }
+        if mutation_derived_state_offset
+            .windows(2)
+            .any(|w| w[1] < w[0])
+            || mutation_derived_state_offset
+                .last()
+                .is_some_and(|&end| end as usize > mutation_derived_state.len())
+        {
+            return Err("invalid mutations/derived_state_offset bounds".into());
         }
 
         // Build per-site mutation range (mutations are guaranteed sorted by site in tskit).
@@ -412,6 +449,9 @@ impl TreeSequence {
                 return Err(
                     "mutation parent index invalid (must be -1 or < mutation index)".into(),
                 );
+            }
+            if mp >= 0 && mutation_site[mp as usize] as usize != s {
+                return Err("mutation parent must belong to the same site".into());
             }
             site_mut_offset[s + 1] += 1;
         }
@@ -1369,6 +1409,12 @@ impl TreeSequence {
                 return Err("divergence index out of bounds".into());
             }
         }
+        let k = sample_sets.len();
+        for &(a, b) in indexes {
+            if a >= k || b >= k {
+                return Err("sample set index out of bounds in f2".into());
+            }
+        }
         let is_branch = mode == StatMode::Branch;
         self.general_stat(
             sample_sets,
@@ -1405,6 +1451,11 @@ impl TreeSequence {
     ) -> Result<Vec<f64>> {
         let k = sample_sets.len();
         let m = indexes.len();
+        for &(a, b) in indexes {
+            if a >= k || b >= k {
+                return Err("sample set index out of bounds in fst".into());
+            }
+        }
         let is_branch = mode == StatMode::Branch;
         let mult = if is_branch { 2.0 } else { 1.0 };
         let div_and_pi =
@@ -1684,6 +1735,12 @@ impl TreeSequence {
         windows: Option<&[f64]>,
         span_normalise: bool,
     ) -> Result<Vec<f64>> {
+        let k = sample_sets.len();
+        for &(a, b) in indexes {
+            if a >= k || b >= k {
+                return Err("sample set index out of bounds in f2".into());
+            }
+        }
         let is_branch = mode == StatMode::Branch;
         self.general_stat(
             sample_sets,
@@ -1731,6 +1788,12 @@ impl TreeSequence {
         windows: Option<&[f64]>,
         span_normalise: bool,
     ) -> Result<Vec<f64>> {
+        let k = sample_sets.len();
+        for &(a, b, c) in indexes {
+            if a >= k || b >= k || c >= k {
+                return Err("sample set index out of bounds in f3".into());
+            }
+        }
         let is_branch = mode == StatMode::Branch;
         self.general_stat(
             sample_sets,
@@ -2167,6 +2230,12 @@ impl TreeSequence {
         {
             let wins = self.normalize_windows(windows)?;
             let n_win = wins.len() - 1;
+            let k = sample_sets.len();
+            for &(a, b, c, d) in indexes {
+                if a >= k || b >= k || c >= k || d >= k {
+                    return Err("sample set index out of bounds in f4".into());
+                }
+            }
             let m = indexes.len();
             let cols: Vec<Vec<f64>> = indexes
                 .iter()
@@ -2199,6 +2268,12 @@ impl TreeSequence {
                 }
             }
             return Ok(out);
+        }
+        let k = sample_sets.len();
+        for &(a, b, c, d) in indexes {
+            if a >= k || b >= k || c >= k || d >= k {
+                return Err("sample set index out of bounds in f4".into());
+            }
         }
         self.general_stat(
             sample_sets,
@@ -2395,12 +2470,10 @@ impl TreeSequence {
                                 if weights_all[u] > 0 {
                                     if polarised {
                                         afs[weights[u] as usize] += 1.0;
-                                    } else {
+                                    } else if weights_all[u] < self.samples.len() as u64 {
                                         let wd = weights[u] as usize;
                                         afs[wd] += 0.5;
-                                        if weights_all[u] < self.samples.len() as u64 {
-                                            afs[n - wd] += 0.5;
-                                        }
+                                        afs[n - wd] += 0.5;
                                     }
                                 }
                             }

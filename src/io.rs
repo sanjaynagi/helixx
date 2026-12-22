@@ -250,7 +250,7 @@ impl QcAccumulator {
             self.hwe_p.push(hwe_exact_test(site_het, site_hr, site_ha));
             if is_transition(ref_b, alt_b) {
                 self.transitions += 1;
-            } else if ref_b != 0 && alt_b != 0 {
+            } else if ref_b != 0 && alt_b != 0 && ref_b != alt_b {
                 self.transversions += 1;
             }
         } else {

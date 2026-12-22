@@ -56,10 +56,11 @@ fn beta_maf_weights_and_acat_stability() {
     let expected = 2.0 / (1e20 + 1e18);
     assert!((p_tiny - expected).abs() / expected < 1e-8);
 
-    // Order independence for exact 0.0 and 1.0.
+    // Order independence for exact 0.0 and 1.0 (R ACAT behavior: only all-1.0 returns 1.0).
     assert_eq!(rare::acat_combine(&[1.0, 0.0], None).unwrap(), 0.0);
     assert_eq!(rare::acat_combine(&[0.0, 1.0], None).unwrap(), 0.0);
-    assert_eq!(rare::acat_combine(&[1.0, 0.01], None).unwrap(), 1.0);
+    assert_eq!(rare::acat_combine(&[1.0, 1.0], None).unwrap(), 1.0);
+    assert!(rare::acat_combine(&[1.0, 1e-10], None).unwrap() < 1e-8);
 }
 
 #[test]

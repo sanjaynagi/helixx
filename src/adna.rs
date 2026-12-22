@@ -10,7 +10,7 @@
 //! (`hapROH`-style gap-skipping Viterbi ROH), [`crate::admixture`] (`f2`, `f3`, `D`,
 //! `f4-ratio`, `admixture_em`), and [`crate::pca::PcaResult::transform`] (projection onto
 //! modern reference PCs).
-use crate::{Counts, Result, admixture, gwas, sfs};
+use crate::{Counts, Result, admixture, gwas};
 
 /// Relatedness degree classification from `READ`-normalised PMR (`p0_norm = PMR / P0`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -299,6 +299,7 @@ fn jackknife_by_position(
     }
     let mut block_num: Vec<f64> = Vec::new();
     let mut block_den: Vec<f64> = Vec::new();
+    let mut block_m: Vec<f64> = Vec::new();
     let mut cur_block: Option<u64> = None;
     let mut n_sites = 0usize;
 
@@ -310,25 +311,68 @@ fn jackknife_by_position(
         if cur_block != Some(bid) {
             block_num.push(0.0);
             block_den.push(0.0);
+            block_m.push(0.0);
             cur_block = Some(bid);
         }
         *block_num.last_mut().unwrap() += n;
         *block_den.last_mut().unwrap() += d;
+        *block_m.last_mut().unwrap() += 1.0;
         n_sites += 1;
     }
 
-    let n_blocks = block_num.len();
-    let jk = sfs::block_jackknife_ratio(&block_num, &block_den)?;
-    let z_score = if jk.standard_error > 0.0 {
-        jk.estimate / jk.standard_error
-    } else if jk.estimate == 0.0 {
+    // Drop zero-denominator blocks (e.g. monomorphic-only windows).
+    let mut kept_num = Vec::with_capacity(block_num.len());
+    let mut kept_den = Vec::with_capacity(block_den.len());
+    let mut kept_m = Vec::with_capacity(block_m.len());
+    for ((n, d), m) in block_num.into_iter().zip(block_den).zip(block_m) {
+        if d != 0.0 {
+            kept_num.push(n);
+            kept_den.push(d);
+            kept_m.push(m);
+        }
+    }
+    let n_blocks = kept_num.len();
+    if n_blocks < 2 {
+        return Err("block jackknife requires at least two informative blocks".into());
+    }
+    let total_num: f64 = kept_num.iter().sum();
+    let total_den: f64 = kept_den.iter().sum();
+    if total_den == 0.0 {
+        return Err("total denominator is zero in block jackknife".into());
+    }
+    // Busing et al. (1999) SNP-count weighted delete-block jackknife.
+    let estimate = total_num / total_den;
+    let m_total: f64 = kept_m.iter().sum();
+    let g_f = n_blocks as f64;
+    let mut theta_jk = 0.0f64;
+    let mut var_terms = Vec::with_capacity(n_blocks);
+    for j in 0..n_blocks {
+        let h_j = m_total / kept_m[j];
+        let leave_den = total_den - kept_den[j];
+        if leave_den == 0.0 || !h_j.is_finite() || h_j <= 1.0 {
+            return Err("degenerate block weight in weighted jackknife".into());
+        }
+        let theta_j = (total_num - kept_num[j]) / leave_den;
+        let pseudo_j = h_j * estimate - (h_j - 1.0) * theta_j;
+        theta_jk += pseudo_j / h_j;
+        var_terms.push((h_j, pseudo_j));
+    }
+    let mut var = 0.0f64;
+    for (h_j, pseudo_j) in var_terms {
+        let diff = pseudo_j - theta_jk;
+        var += (diff * diff) / (h_j - 1.0);
+    }
+    let se = (var / g_f).sqrt();
+    let z_score = if se > 0.0 {
+        estimate / se
+    } else if estimate == 0.0 {
         0.0
     } else {
-        f64::INFINITY * jk.estimate.signum()
+        f64::INFINITY * estimate.signum()
     };
     Ok(BlockJackknifeStat {
-        estimate: jk.estimate,
-        se: jk.standard_error,
+        estimate,
+        se,
         z_score,
         n_sites,
         n_blocks,

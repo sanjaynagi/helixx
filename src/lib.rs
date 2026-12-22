@@ -1060,11 +1060,7 @@ impl<'a, F: FnMut(Window)> Windows<'a, F> {
     }
 
     pub fn push(&mut self, pos: u64, groups: [Counts; 2]) -> Result<()> {
-        if pos < self.last_seen
-            || pos == self.last
-            || pos < self.region.start
-            || pos > self.region.end
-        {
+        if pos <= self.last_seen || pos < self.region.start || pos > self.region.end {
             return Err("positions must be unique, increasing and in range".into());
         }
         self.last_seen = pos;

@@ -37,19 +37,23 @@ pub struct GeneTestResult {
 /// Regularized upper incomplete gamma function `Q(a, x) = Gamma(a, x) / Gamma(a)`
 /// for `a > 0, x >= 0` (series for `x < a + 1`, Lentz continued fraction otherwise).
 pub fn gammaincc(a: f64, x: f64) -> f64 {
-    if !a.is_finite() || !x.is_finite() || a <= 0.0 {
+    if !a.is_finite() || a <= 0.0 || x.is_nan() {
         return f64::NAN;
+    }
+    if x == f64::INFINITY {
+        return 0.0;
     }
     if x <= 0.0 {
         return 1.0;
     }
     let gln = gwas::ln_gamma(a);
+    const MAX_IT: usize = 2000;
     if x < a + 1.0 {
         // Series for lower regularized gamma P(a, x).
         let mut ap = a;
         let mut sum = 1.0 / a;
         let mut del = sum;
-        for _ in 0..200 {
+        for _ in 0..MAX_IT {
             ap += 1.0;
             del *= x / ap;
             sum += del;
@@ -66,7 +70,7 @@ pub fn gammaincc(a: f64, x: f64) -> f64 {
         let mut c = 1.0 / FPMIN;
         let mut d = 1.0 / b.max(FPMIN);
         let mut h = d;
-        for i in 1..=200 {
+        for i in 1..=MAX_IT {
             let fi = i as f64;
             let an = -fi * (fi - a);
             b += 2.0;
@@ -135,17 +139,32 @@ fn weighted_chi2_pvalue(q: f64, lambdas: &[f64]) -> f64 {
     }
 }
 
-/// Wu et al. (2011) `Beta(a, b)` MAF weights (`Beta(1, 25)` is the standard SKAT default).
-/// Uses unnormalised density `maf^(a-1) * (1 - maf)^(b-1)` (constant scale cancels in SKAT/ACAT).
+/// Wu et al. (2011) `Beta(a, b)` MAF density weights (`Beta(1, 25)` is the standard SKAT default).
+/// Computed in log space to avoid overflow at large `(a, b)`.
 pub fn beta_maf_weights(af: &[f64], a: f64, b: f64) -> Vec<f64> {
-    let norm = (-gwas::ln_gamma(a) - gwas::ln_gamma(b) + gwas::ln_gamma(a + b)).exp();
+    if !a.is_finite() || !b.is_finite() || a <= 0.0 || b <= 0.0 {
+        return vec![f64::NAN; af.len()];
+    }
+    let log_norm = -gwas::ln_gamma(a) - gwas::ln_gamma(b) + gwas::ln_gamma(a + b);
     af.iter()
         .map(|&f| {
             if !f.is_finite() {
                 return 0.0;
             }
             let maf = f.min(1.0 - f).clamp(0.0, 0.5);
-            norm * maf.powf(a - 1.0) * (1.0 - maf).powf(b - 1.0)
+            let t1 = if a == 1.0 {
+                0.0
+            } else if maf == 0.0 {
+                return f64::INFINITY;
+            } else {
+                (a - 1.0) * maf.ln()
+            };
+            let t2 = if b == 1.0 {
+                0.0
+            } else {
+                (b - 1.0) * (1.0 - maf).ln()
+            };
+            (log_norm + t1 + t2).exp()
         })
         .collect()
 }
@@ -164,7 +183,8 @@ pub fn acat_combine(p_values: &[f64], weights: Option<&[f64]>) -> Result<f64> {
     let mut t_stat = 0.0f64;
     let mut w_sum = 0.0f64;
     let mut has_zero = false;
-    let mut has_one = false;
+    let mut n_valid = 0usize;
+    let mut n_ones = 0usize;
     for (i, &p) in p_values.iter().enumerate() {
         if !p.is_finite() || !(0.0..=1.0).contains(&p) {
             continue;
@@ -173,12 +193,13 @@ pub fn acat_combine(p_values: &[f64], weights: Option<&[f64]>) -> Result<f64> {
         if !w.is_finite() || w <= 0.0 {
             continue;
         }
+        n_valid += 1;
         if p == 0.0 {
             has_zero = true;
             continue;
         }
         if p == 1.0 {
-            has_one = true;
+            n_ones += 1;
             continue;
         }
         let cauchy = if p < 1e-15 {
@@ -195,8 +216,26 @@ pub fn acat_combine(p_values: &[f64], weights: Option<&[f64]>) -> Result<f64> {
     if has_zero {
         return Ok(0.0);
     }
-    if has_one {
+    if n_valid == 0 {
+        return Ok(f64::NAN);
+    }
+    if n_ones == n_valid {
         return Ok(1.0);
+    }
+    // Match R `ACAT` package behavior: cap exact `1.0` to `1 - 1 / n_valid` so a single
+    // null test (e.g. Burden beta == 0) cannot destroy a significant paired test.
+    if n_ones > 0 {
+        let p_cap = (1.0 - 1.0 / (n_valid as f64)).clamp(0.5, 1.0 - 1e-15);
+        let c_cap = ((0.5 - p_cap) * std::f64::consts::PI).tan();
+        for (i, &p) in p_values.iter().enumerate() {
+            if p == 1.0 {
+                let w = weights.map(|ws| ws[i]).unwrap_or(1.0);
+                if w.is_finite() && w > 0.0 {
+                    t_stat += w * c_cap;
+                    w_sum += w;
+                }
+            }
+        }
     }
     if w_sum <= 0.0 {
         return Ok(f64::NAN);
@@ -278,8 +317,17 @@ fn build_rare_z(
         if !w.is_finite() || w == 0.0 {
             continue;
         }
+        // Flip high-AF rare-REF variants to minor-allele polarity so Burden aggregates consistently.
+        let flip = af > 0.5;
+        let fill = if flip { 2.0 - mean } else { mean };
         for (dst, &g) in buf.iter_mut().zip(row) {
-            *dst = if g < 0 { mean } else { g as f64 };
+            *dst = if g < 0 {
+                fill
+            } else if flip {
+                2.0 - g as f64
+            } else {
+                g as f64
+            };
         }
         for q in q_cols {
             let proj = dot_f64(q, &buf);
@@ -464,6 +512,21 @@ pub fn scan_genes(
     if positions.windows(2).any(|w| w[1] < w[0]) {
         return Err("positions must be sorted ascending".into());
     }
+    if y.len() != n_samples || y.iter().any(|x| !x.is_finite()) {
+        return Err("y must be finite and match n_samples".into());
+    }
+    if !maf_max.is_finite() || maf_max < 0.0 {
+        return Err("maf_max must be finite and non-negative".into());
+    }
+    let q_cols = gwas::orthonormalize_covars(covars, n_samples, n_cov)?;
+    let rank = q_cols.len();
+    if n_samples <= rank + 1 {
+        return Err("insufficient samples for gene-level tests".into());
+    }
+    let (y_perp, y_ss) = project_y(y, &q_cols);
+    let df_burden = (n_samples - rank - 1) as f64;
+    let sigma2_skat = y_ss / (n_samples - rank) as f64;
+
     let mut out = Vec::new();
     for feat in features {
         if feat.contig != contig {
@@ -476,11 +539,74 @@ pub fn scan_genes(
         }
         let sub_g = &dosages[s * n_samples..e * n_samples];
         let sub_m = e - s;
-        let burden = burden_test(sub_g, sub_m, n_samples, y, covars, n_cov, None, maf_max)?;
-        let skat = skat_test(sub_g, sub_m, n_samples, y, covars, n_cov, None, maf_max)?;
-        if burden.n_variants == 0 && skat.n_variants == 0 {
+        let (z, kept) = build_rare_z(sub_g, sub_m, n_samples, &q_cols, None, maf_max)?;
+        if kept == 0 {
             continue;
         }
+        // Burden from shared `z`
+        let mut burden_col = vec![0.0f64; n_samples];
+        for row in z.chunks_exact(n_samples) {
+            for (b, &x) in burden_col.iter_mut().zip(row) {
+                *b += x;
+            }
+        }
+        let b_ss = dot_f64(&burden_col, &burden_col);
+        let burden = if b_ss <= 1e-12 {
+            SetTestResult {
+                n_variants: kept,
+                stat: f64::NAN,
+                beta: f64::NAN,
+                se: f64::NAN,
+                p_value: f64::NAN,
+            }
+        } else {
+            let bty = dot_f64(&burden_col, &y_perp);
+            let beta = bty / b_ss;
+            let rss = (y_ss - beta * bty).max(0.0);
+            let se = (rss / (df_burden * b_ss)).sqrt();
+            let (tstat, pval) = if se > 0.0 {
+                let t = beta / se;
+                (t, gwas::t_pvalue_two_sided(t, df_burden))
+            } else if beta == 0.0 {
+                (f64::NAN, f64::NAN)
+            } else {
+                (f64::INFINITY * beta.signum(), 0.0)
+            };
+            SetTestResult {
+                n_variants: kept,
+                stat: tstat,
+                beta,
+                se,
+                p_value: pval,
+            }
+        };
+        // SKAT from shared `z`
+        let skat = if sigma2_skat <= 0.0 {
+            SetTestResult {
+                n_variants: kept,
+                stat: 0.0,
+                beta: f64::NAN,
+                se: f64::NAN,
+                p_value: f64::NAN,
+            }
+        } else {
+            let mut score_sq = 0.0f64;
+            for row in z.chunks_exact(n_samples) {
+                let sc = dot_f64(row, &y_perp);
+                score_sq += sc * sc;
+            }
+            let q_stat = score_sq / sigma2_skat;
+            let gram = symmetric_gram(&z, kept, n_samples, 1.0);
+            let (evals, _) = pca::sym_eigen(gram, kept);
+            let pval = weighted_chi2_pvalue(q_stat, &evals);
+            SetTestResult {
+                n_variants: kept,
+                stat: q_stat,
+                beta: f64::NAN,
+                se: f64::NAN,
+                p_value: pval,
+            }
+        };
         let acat_p = acat_combine(&[burden.p_value, skat.p_value], None)?;
         let gene_id = feat
             .gene_name()

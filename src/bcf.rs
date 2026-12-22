@@ -80,20 +80,41 @@ fn open_bcf_stream(path: &Path, is_gzip: bool, offset: u64) -> Result<Box<dyn Re
     }
 }
 
-/// Extract `ID=<name>` and optional `IDX=<n>` from a BCF/VCF `##contig` / `##FILTER` / `##FORMAT` line.
+/// Extract `ID=<name>` and optional `IDX=<n>` from a BCF/VCF `##contig` / `##FILTER` / `##FORMAT` line,
+/// respecting double-quoted values (e.g., `Description="a, IDX=99"`).
 fn parse_header_kv(line: &str) -> (Option<String>, Option<u32>) {
     let mut id = None;
     let mut idx = None;
     if let Some(start) = line.find('<')
         && let Some(end) = line.rfind('>')
+        && end > start
     {
-        for item in line[start + 1..end].split(',') {
+        let inner = &line[start + 1..end];
+        let mut in_quotes = false;
+        let mut escaped = false;
+        let mut seg_start = 0usize;
+        let mut handle = |item: &str| {
             if let Some(v) = item.strip_prefix("ID=") {
                 id = Some(v.to_owned());
             } else if let Some(v) = item.strip_prefix("IDX=") {
                 idx = v.parse::<u32>().ok();
             }
+        };
+        for (i, ch) in inner.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' && in_quotes {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = !in_quotes;
+            } else if ch == ',' && !in_quotes {
+                handle(&inner[seg_start..i]);
+                seg_start = i + 1;
+            }
         }
+        handle(&inner[seg_start..]);
     }
     (id, idx)
 }
@@ -151,25 +172,23 @@ fn read_typed_int(buf: &[u8], cur: &mut usize) -> Result<u32> {
     if n == 0 {
         return Ok(0);
     }
+    let elem = type_elem_size(ty)?;
+    let total = n.checked_mul(elem).ok_or("BCF typed int size overflow")?;
+    let end = cur
+        .checked_add(total)
+        .filter(|&e| e <= buf.len())
+        .ok_or("truncated BCF typed int")?;
     let val = match ty {
-        1 => {
-            let v = *buf.get(*cur).ok_or("truncated BCF int8")? as i8 as i32;
-            *cur += n;
-            v
-        }
-        2 => {
-            let b = buf.get(*cur..*cur + 2).ok_or("truncated BCF int16")?;
-            *cur += n * 2;
-            i16::from_le_bytes(b.try_into().unwrap()) as i32
-        }
-        3 => {
-            let b = buf.get(*cur..*cur + 4).ok_or("truncated BCF int32")?;
-            *cur += n * 4;
-            i32::from_le_bytes(b.try_into().unwrap())
-        }
+        1 => buf[*cur] as i8 as i32,
+        2 => i16::from_le_bytes(buf[*cur..*cur + 2].try_into().unwrap()) as i32,
+        3 => i32::from_le_bytes(buf[*cur..*cur + 4].try_into().unwrap()),
         _ => return Err("expected integer dictionary key in BCF".into()),
     };
-    Ok(val.max(0) as u32)
+    *cur = end;
+    if val < 0 {
+        return Err("negative or missing dictionary key in BCF".into());
+    }
+    Ok(val as u32)
 }
 
 fn skip_typed(buf: &[u8], cur: &mut usize) -> Result<()> {
@@ -200,6 +219,9 @@ fn decode_bcf_gt_elem(raw: i8) -> (bool, i8) {
     let u = raw as u8;
     if u == 0x81 {
         return (true, -2); // BCF END_OF_VECTOR
+    }
+    if u == 0x80 {
+        return (false, -1); // BCF int8 missing sentinel
     }
     let val = u >> 1;
     if val == 0 {
@@ -232,11 +254,31 @@ impl BcfDataset {
         let mut contig_lookup = HashMap::new();
         let mut samples = Vec::new();
         let mut filter_ids = HashMap::new();
-        // BCF v2.2 reserves dictionary index 0 for PASS implicitly.
+        // BCF v2.2 shares a single deduplicated BCF_DT_ID dictionary across FILTER/INFO/FORMAT,
+        // with index 0 implicitly reserved for "PASS".
+        let mut id_to_idx: HashMap<String, u32> = HashMap::new();
+        id_to_idx.insert("PASS".to_owned(), 0);
         let mut pass_filter_id = Some(0);
         let mut gt_fmt_id = None;
         filter_ids.insert(0, "PASS".to_owned());
         let mut next_idx = 1u32;
+
+        let mut register_id = |name: Option<&str>, explicit: Option<u32>| -> u32 {
+            let idx = if let Some(ex) = explicit {
+                ex
+            } else if let Some(n) = name
+                && let Some(&existing) = id_to_idx.get(n)
+            {
+                existing
+            } else {
+                next_idx
+            };
+            if let Some(n) = name {
+                id_to_idx.entry(n.to_owned()).or_insert(idx);
+            }
+            next_idx = next_idx.max(idx.saturating_add(1));
+            idx
+        };
 
         for line in header_str.lines() {
             if let Some(rest) = line.strip_prefix("##contig=") {
@@ -248,8 +290,7 @@ impl BcfDataset {
                 }
             } else if let Some(rest) = line.strip_prefix("##FILTER=") {
                 let (id, explicit) = parse_header_kv(rest);
-                let idx = explicit.unwrap_or(next_idx);
-                next_idx = next_idx.max(idx + 1);
+                let idx = register_id(id.as_deref(), explicit);
                 if let Some(name) = id {
                     if name == "PASS" {
                         pass_filter_id = Some(idx);
@@ -258,15 +299,13 @@ impl BcfDataset {
                 }
             } else if let Some(rest) = line.strip_prefix("##FORMAT=") {
                 let (id, explicit) = parse_header_kv(rest);
-                let idx = explicit.unwrap_or(next_idx);
-                next_idx = next_idx.max(idx + 1);
+                let idx = register_id(id.as_deref(), explicit);
                 if id.as_deref() == Some("GT") {
                     gt_fmt_id = Some(idx);
                 }
             } else if let Some(rest) = line.strip_prefix("##INFO=") {
-                let (_, explicit) = parse_header_kv(rest);
-                let idx = explicit.unwrap_or(next_idx);
-                next_idx = next_idx.max(idx + 1);
+                let (id, explicit) = parse_header_kv(rest);
+                let _ = register_id(id.as_deref(), explicit);
             } else if line.starts_with("#CHROM\t") || line == "#CHROM" {
                 let fields: Vec<&str> = line.split('\t').collect();
                 if fields.len() > 9 {
@@ -400,7 +439,10 @@ impl BcfDataset {
                 }
                 continue;
             }
-            let pos = (pos0 as i64 + 1) as u64;
+            if pos0 < 0 {
+                return Err("negative BCF variant position".into());
+            }
+            let pos = (pos0 as u64) + 1;
             if pos < prev_pos {
                 return Err(format!("unsorted positions on contig {contig}").into());
             }

@@ -1313,6 +1313,10 @@ fn decode_blosc_bytes(
     if src[3] != typesize {
         return Err("unexpected Blosc typesize".into());
     }
+    static BLOSC_INIT: std::sync::Once = std::sync::Once::new();
+    BLOSC_INIT.call_once(|| unsafe {
+        blosc_src::blosc_init();
+    });
     // SAFETY: the validator receives a complete header, the slice's actual
     // length, and an exclusive output pointer. It validates the frame size
     // before Blosc's context API (which has no input length) sees the bytes.
@@ -1347,6 +1351,10 @@ fn decode_blosc(src: &[u8], dest: &mut [i8]) -> Result<()> {
     if src[3] != 1 {
         return Err("expected Blosc typesize 1 for int8".into());
     }
+    static BLOSC_INIT: std::sync::Once = std::sync::Once::new();
+    BLOSC_INIT.call_once(|| unsafe {
+        blosc_src::blosc_init();
+    });
     // SAFETY: the validator receives a complete header, the slice's actual
     // length, and an exclusive output pointer. It validates the frame size
     // before Blosc's context API (which has no input length) sees the bytes.

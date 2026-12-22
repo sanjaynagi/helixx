@@ -89,8 +89,8 @@ fn scale_matrix(
             let m = sum * inv_n;
             let s = match scaler {
                 Scaler::Patterson { ploidy } => {
-                    if ploidy <= 0.0 {
-                        return Err("ploidy must be positive".into());
+                    if !ploidy.is_finite() || ploidy <= 0.0 {
+                        return Err("ploidy must be finite and positive".into());
                     }
                     let p = m / ploidy;
                     let var = p * (1.0 - p);

@@ -93,10 +93,11 @@ fn read_varint(data: &[u8], pos: &mut usize) -> Result<usize> {
             .get(*pos)
             .ok_or("truncated varint in PLINK 2 .pgen difflist")?;
         *pos += 1;
-        if shift >= usize::BITS {
+        let payload = (b & 0x7f) as usize;
+        if shift >= usize::BITS || payload > (usize::MAX >> shift) {
             return Err("varint overflow in PLINK 2 .pgen difflist".into());
         }
-        val |= ((b & 0x7f) as usize) << shift;
+        val |= payload << shift;
         if b & 0x80 == 0 {
             return Ok(val);
         }
@@ -140,6 +141,10 @@ fn read_le_uint(data: &[u8], pos: &mut usize, width: usize) -> Result<usize> {
 /// 6. For each group `g` of size `g_len`: emit `(group_starts[g], exc_vals[base])`, then
 ///    read `g_len - 1` LEB128 sample-index deltas and emit `(sample, exc_vals[base + k])`.
 fn apply_difflist(data: &[u8], pos: &mut usize, out: &mut [i8]) -> Result<()> {
+    // PLINK 2 omits the difflist entirely when a record has 0 exceptions and no aux track.
+    if *pos >= data.len() {
+        return Ok(());
+    }
     let n_samples = out.len();
     let count = read_varint(data, pos)?;
     if count == 0 {
@@ -315,7 +320,7 @@ fn parse_psam(path: &Path) -> Result<PsamData> {
             continue;
         }
         if let Some(hdr) = trimmed.strip_prefix('#') {
-            if hdr.starts_with('#') {
+            if hdr.starts_with('#') || header_seen {
                 continue;
             }
             header_seen = true;
@@ -336,13 +341,31 @@ fn parse_psam(path: &Path) -> Result<PsamData> {
         }
         let cols: Vec<&str> = trimmed.split_whitespace().collect();
         if !header_seen {
-            // Headerless fallback: assume FID IID ...
+            // Detect unprefixed PLINK 2 header (`FID IID ...` or `IID ...`) on first data line.
+            if fid.is_empty()
+                && cols.iter().any(|c| c.eq_ignore_ascii_case("IID"))
+                && cols
+                    .iter()
+                    .all(|c| !c.chars().all(|ch| ch.is_ascii_digit()))
+            {
+                header_seen = true;
+                for (i, name) in cols.iter().enumerate() {
+                    match name.to_ascii_uppercase().as_str() {
+                        "FID" => fid_col = Some(i),
+                        "IID" => iid_col = Some(i),
+                        "SEX" => sex_col = Some(i),
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+            // Headerless .fam fallback: FID IID PAT MAT SEX PHENO
             if cols.len() < 2 {
                 return Err(format!("invalid .psam line {}", line_no + 1).into());
             }
             fid.push(cols[0].to_owned());
             iid.push(cols[1].to_owned());
-            sex.push(0);
+            sex.push(cols.get(4).and_then(|s| s.parse::<i8>().ok()).unwrap_or(0));
             continue;
         }
         let ic = iid_col.unwrap();
@@ -373,12 +396,14 @@ struct PvarData {
 
 fn parse_pvar(path: &Path) -> Result<PvarData> {
     let reader = BufReader::new(File::open(path)?);
+    // PLINK 2 headerless .pvar defaults to .bim column order: CHROM ID CM POS ALT REF.
+    let mut header_seen = false;
     let mut chrom_col = 0usize;
-    let mut pos_col = 1usize;
-    let mut id_col = Some(2usize);
-    let mut ref_col = Some(3usize);
+    let mut pos_col = 3usize;
+    let mut id_col = Some(1usize);
+    let mut ref_col = Some(5usize);
     let mut alt_col = Some(4usize);
-    let mut min_cols = 5usize;
+    let mut min_cols = 4usize;
 
     let mut contigs = Vec::new();
     let mut contig_lookup: HashMap<String, usize> = HashMap::new();
@@ -395,9 +420,10 @@ fn parse_pvar(path: &Path) -> Result<PvarData> {
             continue;
         }
         if let Some(hdr) = trimmed.strip_prefix('#') {
-            if hdr.starts_with('#') {
+            if hdr.starts_with('#') || header_seen {
                 continue;
             }
+            header_seen = true;
             let cols: Vec<&str> = hdr.split_whitespace().collect();
             let mut found_chrom = None;
             let mut found_pos = None;
@@ -506,12 +532,13 @@ fn parse_var_layout(
     n_samples: usize,
     hdr_ctl: u8,
 ) -> Result<PgenLayout> {
-    // Verified layout: `hdr_ctl` in `0x40..=0x47`:
+    // Allow `hdr_ctl` provisional-ref encodings (bits 6..7: 0x00, 0x40, 0x80, 0xc0)
+    // as long as unsupported allele-count/reserved bits (0x38) are zero.
     //   bits 0..2: vrec_len bytes = (hdr_ctl & 3) + 1
     //   bit 2 (0x04): 0 -> 4-bit vrtype, 1 -> 8-bit vrtype (with phase/aux flags)
-    if hdr_ctl & 0xf8 != 0x40 {
+    if hdr_ctl & 0x38 != 0 {
         return Err(format!(
-            "unsupported PLINK 2 .pgen header control byte {hdr_ctl:#x} (expected 0x40..=0x47)"
+            "unsupported PLINK 2 .pgen header control byte {hdr_ctl:#x} (unsupported allele-count/reserved bits)"
         )
         .into());
     }

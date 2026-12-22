@@ -209,6 +209,11 @@ fn py_weir_cockerham_fst<'py>(
     Bound<'py, PyArray2<f64>>,
 )> {
     let s = g.shape();
+    if s[2] != 2 {
+        return Err(PyValueError::new_err(
+            "weir_cockerham_fst requires diploid calls (last dim == 2)",
+        ));
+    }
     let refs: Vec<&[usize]> = subpops.iter().map(Vec::as_slice).collect();
     let wc = genotype::weir_cockerham_fst(g.as_slice()?, s[0], s[1], &refs, max_allele)
         .map_err(py_err)?;
@@ -1168,6 +1173,11 @@ fn py_pc_relate<'py>(
 )> {
     let ds = dosages.shape();
     let ps = pcs.shape();
+    if ps[0] != ds[1] {
+        return Err(PyValueError::new_err(
+            "pcs row count must match dosages sample count",
+        ));
+    }
     let res = pc_relate::pc_relate(
         dosages.as_slice()?,
         ds[0],
@@ -2047,10 +2057,22 @@ fn py_gwas_linear<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let gs = dosages.shape();
     let ys = y.shape();
+    if ys[0] != gs[1] {
+        return Err(PyValueError::new_err(
+            "y row count must match dosages sample count",
+        ));
+    }
     let g_data = dosages.as_slice()?.to_vec();
     let y_data = y.as_slice()?.to_vec();
     let c_pair = match &covars {
-        Some(c) => Some((c.as_slice()?.to_vec(), c.shape()[1])),
+        Some(c) => {
+            if c.shape()[0] != gs[1] {
+                return Err(PyValueError::new_err(
+                    "covars row count must match dosages sample count",
+                ));
+            }
+            Some((c.as_slice()?.to_vec(), c.shape()[1]))
+        }
         None => None,
     };
     let res = py
@@ -2096,10 +2118,22 @@ fn py_gwas_logistic<'py>(
     always_firth: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let gs = dosages.shape();
+    if y.len() != gs[1] {
+        return Err(PyValueError::new_err(
+            "y length must match dosages sample count",
+        ));
+    }
     let g_data = dosages.as_slice()?.to_vec();
     let y_data = y.as_slice()?.to_vec();
     let c_pair = match &covars {
-        Some(c) => Some((c.as_slice()?.to_vec(), c.shape()[1])),
+        Some(c) => {
+            if c.shape()[0] != gs[1] {
+                return Err(PyValueError::new_err(
+                    "covars row count must match dosages sample count",
+                ));
+            }
+            Some((c.as_slice()?.to_vec(), c.shape()[1]))
+        }
         None => None,
     };
     let res = py

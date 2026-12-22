@@ -489,7 +489,8 @@ pub fn fay_wu_h(dac: &[u64], n: usize, normed: bool) -> Result<f64> {
     if var <= 0.0 || !var.is_finite() {
         Ok(f64::NAN)
     } else {
-        Ok(h / var.sqrt())
+        // `var` is Zeng et al. (2006) Eq. (5) for `theta_pi - theta_L = 0.5 * (theta_pi - theta_H)`.
+        Ok((0.5 * h) / var.sqrt())
     }
 }
 
@@ -562,12 +563,11 @@ pub fn fu_li_f(dac: &[u64], n: usize) -> Result<f64> {
     let (a_n, b_n) = harmonic_ab(n);
     let a_np1 = a_n + 1.0 / nf;
     let c_n = 2.0 * (nf * a_n - 2.0 * (nf - 1.0)) / ((nf - 1.0) * (nf - 2.0));
-    let v_f = (c_n + 2.0 * (nf * nf + nf + 3.0) / (9.0 * nf * (nf - 1.0)) - 2.0 / (nf - 1.0))
+    let v_f = (c_n + 2.0 * (nf * nf + nf + 3.0) / (9.0 * nf * (nf - 1.0)) - 2.0 / (nf - 1.0)
+        + 4.0 * (nf + 1.0) / ((nf - 1.0) * (nf - 1.0)) * (a_np1 - 2.0 * nf / (nf + 1.0))
+        - 4.0 / nf)
         / (a_n * a_n + b_n);
-    let u_f = (1.0 + (nf + 1.0) / (3.0 * (nf - 1.0))
-        - 4.0 * (nf + 1.0) / ((nf - 1.0) * (nf - 1.0)) * (a_np1 - 2.0 * nf / (nf + 1.0)))
-        / a_n
-        - v_f;
+    let u_f = (1.0 + (nf + 1.0) / (3.0 * (nf - 1.0)) - 4.0 / nf) / a_n - v_f;
     let s = seg as f64;
     let var = u_f * s + v_f * s * s;
     if var <= 0.0 || !var.is_finite() {
@@ -589,6 +589,9 @@ pub fn windowed_watterson_theta(
     callable.validate()?;
     if positions.len() != counts.len() || start == 0 || end < start || width == 0 {
         return Err("invalid windowed_watterson_theta arguments".into());
+    }
+    if positions.windows(2).any(|w| w[1] < w[0]) {
+        return Err("positions must be sorted ascending".into());
     }
     let mut out = Vec::new();
     let mut w_start = start;

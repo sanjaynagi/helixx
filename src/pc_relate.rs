@@ -249,7 +249,11 @@ pub fn pc_relate(
     let m = n_pcs + 1;
     let mut design = vec![1.0f64; n_samples * m];
     for s in 0..n_samples {
-        design[s * m + 1..s * m + m].copy_from_slice(&pcs[s * n_pcs..(s + 1) * n_pcs]);
+        let pc_row = &pcs[s * n_pcs..(s + 1) * n_pcs];
+        if pc_row.iter().any(|x| !x.is_finite()) {
+            return Err("PCA covariates contain non-finite value".into());
+        }
+        design[s * m + 1..s * m + m].copy_from_slice(pc_row);
     }
     // Precompute full `X^T X + 1e-10 * I` once; variants with missing data just subtract missing rows.
     let mut ata_full = vec![0.0f64; m * m];
@@ -281,7 +285,7 @@ pub fn pc_relate(
                     sum -= chol_l[i * m + k] * chol_l[j * m + k];
                 }
                 if i == j {
-                    if sum <= 1e-12 {
+                    if !sum.is_finite() || sum <= 1e-12 {
                         ok = false;
                         break;
                     }

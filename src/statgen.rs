@@ -38,26 +38,34 @@ pub fn unrelated_from_pairs(n_samples: usize, pairs: &[(usize, usize)]) -> Resul
     }
     let mut degree: Vec<usize> = adj.iter().map(Vec::len).collect();
     let mut removed = vec![false; n_samples];
-    loop {
-        let mut best: Option<(usize, usize)> = None;
-        for i in 0..n_samples {
-            if !removed[i] && degree[i] > 0 {
-                match best {
-                    None => best = Some((degree[i], i)),
-                    Some((bd, _)) if degree[i] > bd => best = Some((degree[i], i)),
-                    _ => {}
+    let mut removal_order = Vec::new();
+    // O((N + E) log N) max-degree removal with deterministic lowest-index tie-breaking.
+    let mut heap = std::collections::BinaryHeap::with_capacity(n_samples);
+    for (i, &d) in degree.iter().enumerate() {
+        if d > 0 {
+            heap.push((d, std::cmp::Reverse(i)));
+        }
+    }
+    while let Some((d, std::cmp::Reverse(target))) = heap.pop() {
+        if removed[target] || d == 0 || degree[target] != d {
+            continue;
+        }
+        removed[target] = true;
+        degree[target] = 0;
+        removal_order.push(target);
+        for &nbr in &adj[target] {
+            if !removed[nbr] && degree[nbr] > 0 {
+                degree[nbr] -= 1;
+                if degree[nbr] > 0 {
+                    heap.push((degree[nbr], std::cmp::Reverse(nbr)));
                 }
             }
         }
-        let Some((_, target)) = best else {
-            break;
-        };
-        removed[target] = true;
-        degree[target] = 0;
-        for &nbr in &adj[target] {
-            if !removed[nbr] {
-                degree[nbr] = degree[nbr].saturating_sub(1);
-            }
+    }
+    // Restoration pass guarantees true maximality (no removed node has zero retained neighbors).
+    for target in removal_order.into_iter().rev() {
+        if adj[target].iter().all(|&nbr| removed[nbr]) {
+            removed[target] = false;
         }
     }
     Ok((0..n_samples).filter(|&i| !removed[i]).collect())
@@ -113,7 +121,10 @@ pub fn prs_score(
     }
     let mut scores = vec![0.0f64; n_samples];
     for (v, &w) in weights.iter().enumerate() {
-        if !w.is_finite() || w == 0.0 {
+        if !w.is_finite() {
+            return Err("prs_score weights must be finite".into());
+        }
+        if w == 0.0 {
             continue;
         }
         let row = &dosages[v * n_samples..(v + 1) * n_samples];
@@ -161,6 +172,15 @@ pub fn ld_clump(
 ) -> Result<Vec<Clump>> {
     if !p1_thresh.is_finite() || !p2_thresh.is_finite() || !r2_thresh.is_finite() {
         return Err("clumping thresholds must be finite".into());
+    }
+    if p1_thresh < 0.0 || p2_thresh < 0.0 || p1_thresh > p2_thresh {
+        return Err("clumping requires 0 <= p1_thresh <= p2_thresh".into());
+    }
+    if p_values
+        .iter()
+        .any(|&p| p.is_finite() && !(0.0..=1.0).contains(&p))
+    {
+        return Err("clumping p-values must be in [0, 1]".into());
     }
     let m = p_values.len();
     let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); m];

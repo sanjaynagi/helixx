@@ -123,21 +123,24 @@ impl SymTransition {
         let lam = ibd_in + ibd_out;
         let e_ab = (-lam * r).exp();
         let t00 = (ibd_out + ibd_in * e_ab) / lam;
-        let t0k = 0.25 * (1.0 - t00);
         let tk0 = ibd_out * (1.0 - e_ab) / lam;
         let sum_ibd_stay = 1.0 - tk0;
-        // Exact Walsh-Hadamard eigen-decomposition of the Z2xZ2 IBD block:
-        // mean mode = sum_ibd_stay/4, single-flip modes = exp(-(b+2s)r), double-flip = exp(-(b+4s)r).
+        // Exact Walsh-Hadamard eigen-decomposition of the Z2xZ2 IBD block, using
+        // `exp_m1` and non-negative clamping to avoid cancellation at tiny `r`.
         let m = 0.25 * sum_ibd_stay;
         let e1 = (-(ibd_out + 2.0 * ibd_switch) * r).exp();
         let e2 = (-(ibd_out + 4.0 * ibd_switch) * r).exp();
+        let d_e1 = -(-(ibd_out + 2.0 * ibd_switch) * r).exp_m1();
+        let d_e2 = -(-(ibd_out + 4.0 * ibd_switch) * r).exp_m1();
+        let one_minus_e_ab = -(-lam * r).exp_m1();
+        let tk0_exact = ibd_out * one_minus_e_ab / lam;
         Self {
             t00,
-            t0k,
-            tk0,
-            p_stay: m + 0.5 * e1 + 0.25 * e2,
-            p_one: m - 0.25 * e2,
-            p_two: m - 0.5 * e1 + 0.25 * e2,
+            t0k: (0.25 * ibd_in * one_minus_e_ab / lam).max(0.0),
+            tk0: tk0_exact.max(0.0),
+            p_stay: (m + 0.5 * e1 + 0.25 * e2).max(0.0),
+            p_one: (0.25 * (d_e2 - tk0_exact)).max(0.0),
+            p_two: (0.25 * (2.0 * d_e1 - d_e2 - tk0_exact)).max(0.0),
         }
     }
 
@@ -219,21 +222,28 @@ fn stationary_prior(opts: &AncIbdOptions) -> [f64; 5] {
     [p0, pk, pk, pk, pk]
 }
 
-/// Pre-pack a single haplotype probability into `[sqrt(q)*(1-x)/m(x), sqrt(p)*x/m(x)]`
-/// (or `[sqrt(q), sqrt(p)]` for missing/non-finite inputs) so every emission ratio becomes
-/// a single branchless dot product `a0*b0 + a1*b1`.
+/// Pre-pack a single **posterior** haplotype probability `u = P(h = 1 | D)` into
+/// `[sqrt(q) * L0_e / m, sqrt(p) * L1_e / m]` (or `[sqrt(q), sqrt(p)]` for missing/non-finite
+/// inputs) where `L = [(1-u)/q, u/p]` divides out the allele-frequency prior via Bayes' rule.
+///
+/// Guarantees that uninformative posteriors (`u == p`) yield emission ratio exactly `1.0`
+/// for any `p` and any `err`, and hard calls at `err == 0` yield exact HWE ratios `1/q, 1/p, 0`.
 #[inline(always)]
 fn encode_hap(u: f64, p: f64, q: f64, sq_p: f64, sq_q: f64, err: f64) -> [f64; 2] {
-    if !u.is_finite() || !(0.0..=1.0).contains(&u) {
+    if !u.is_finite() || !(0.0..=1.0).contains(&u) || p <= 0.0 || q <= 0.0 {
         return [sq_q, sq_p];
     }
-    let x = u * (1.0 - err) + (1.0 - u) * err;
-    let m = q * (1.0 - x) + p * x;
-    if m <= 0.0 {
+    let l0 = (1.0 - u) / q;
+    let l1 = u / p;
+    let c = 1.0 - err;
+    let l0_e = c * l0 + err * l1;
+    let l1_e = err * l0 + c * l1;
+    let m = q * l0_e + p * l1_e;
+    if !m.is_finite() || m <= 0.0 {
         [sq_q, sq_p]
     } else {
         let inv = 1.0 / m;
-        [sq_q * (1.0 - x) * inv, sq_p * x * inv]
+        [sq_q * l0_e * inv, sq_p * l1_e * inv]
     }
 }
 
@@ -263,26 +273,21 @@ fn pack_hap_sample_major(
     packed
 }
 
-/// Pack `(n_variants, 3 * n_samples)` row-major diploid `GP` triples into sample-major
-/// `(n_samples, n_variants)` of `[g0, g1]` so every unphased IBD emission ratio is `g0*h0 + g1*h1`.
+/// Pack `(n_variants, 3 * n_samples)` row-major diploid posterior `GP` triples into sample-major
+/// `(n_samples, n_variants)` of `[g0, g1]` so every unphased IBD1 emission ratio is `g0*h0 + g1*h1`.
+///
+/// Under IBD1 (sharing one random allele drawn from `(q, p)`), the Bayes-rule likelihood ratio
+/// depends strictly on the marginal allele posterior `a_alt = 0.5 * gp1 + gp2`, guaranteeing
+/// emission ratio `=== 1.0` for uninformative HWE posteriors `[q^2, 2pq, p^2]`.
 fn pack_gp_sample_major(gp: &[f64], af: &[f64], n_samples: usize, err: f64) -> Vec<[f64; 2]> {
     let nv = af.len();
     let stride = 3 * n_samples;
-    let c = 1.0 - err;
-    let cc = c * c;
-    let ce = c * err;
-    let ee = err * err;
-    let two_ce = 2.0 * ce;
-    let cc_ee = cc + ee;
     let mut packed = vec![[0.0f64; 2]; n_samples * nv];
     for l in 0..nv {
         let p = af[l];
         let q = 1.0 - p;
         let sq_p = p.sqrt();
         let sq_q = q.sqrt();
-        let q2 = q * q;
-        let two_pq = 2.0 * p * q;
-        let p2 = p * p;
         let row = &gp[l * stride..(l + 1) * stride];
         for s in 0..n_samples {
             let g0 = row[3 * s];
@@ -303,21 +308,8 @@ fn pack_gp_sample_major(gp: &[f64], af: &[f64], n_samples: usize, err: f64) -> V
                 packed[s * nv + l] = [sq_q, sq_p];
                 continue;
             }
-            let inv_s = 1.0 / gs;
-            let [x0, x1, x2] = [g0 * inv_s, g1 * inv_s, g2 * inv_s];
-            let gp0 = x0 * cc + x1 * ce + x2 * ee;
-            let gp1 = x0 * two_ce + x1 * cc_ee + x2 * two_ce;
-            let gp2 = x0 * ee + x1 * ce + x2 * cc;
-            let mg = gp0 * q2 + gp1 * two_pq + gp2 * p2;
-            if mg <= 0.0 {
-                packed[s * nv + l] = [sq_q, sq_p];
-            } else {
-                let inv_m = 1.0 / mg;
-                packed[s * nv + l] = [
-                    sq_q * (gp0 * q + gp1 * p) * inv_m,
-                    sq_p * (gp1 * q + gp2 * p) * inv_m,
-                ];
-            }
+            let a_alt = (0.5 * g1 + g2) / gs;
+            packed[s * nv + l] = encode_hap(a_alt, p, q, sq_p, sq_q, err);
         }
     }
     packed

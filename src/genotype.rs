@@ -20,7 +20,7 @@ fn classify_call(call: &[i8]) -> Result<Option<bool>> {
         if a < -2 || b < -2 {
             return Err("invalid allele index".into());
         }
-        if a == -2 && b >= 0 {
+        if a == -2 && b != -2 {
             return Err("non-trailing padding".into());
         }
         if a < 0 || b < 0 {
@@ -61,6 +61,9 @@ pub fn observed_heterozygosity(
     ploidy: usize,
 ) -> Result<Vec<f64>> {
     validate_shape(calls, n_variants, n_samples, ploidy)?;
+    if n_samples == 0 {
+        return Ok(vec![f64::NAN; n_variants]);
+    }
     let stride = n_samples * ploidy;
     let row_fn = |row: &[i8]| -> Result<f64> {
         let mut het = 0u64;
@@ -68,7 +71,7 @@ pub fn observed_heterozygosity(
         if ploidy == 2 {
             let mut bad = 0u8;
             for &[a, b] in row.as_chunks::<2>().0 {
-                bad |= u8::from(a < -2 || b < -2 || (a == -2 && b >= 0));
+                bad |= u8::from(a < -2 || b < -2 || (a == -2 && b != -2));
                 let ok = a >= 0 && b >= 0;
                 called += u64::from(ok);
                 het += u64::from(ok && a != b);
@@ -108,6 +111,9 @@ pub fn observed_heterozygosity_per_sample(
     ploidy: usize,
 ) -> Result<Vec<f64>> {
     validate_shape(calls, n_variants, n_samples, ploidy)?;
+    if n_samples == 0 {
+        return Ok(Vec::new());
+    }
     let mut het = vec![0u64; n_samples];
     let mut called = vec![0u64; n_samples];
     let stride = n_samples * ploidy;
@@ -401,6 +407,9 @@ pub fn windowed_weir_cockerham_fst(
     if positions.len() != n_variants || start == 0 || end < start || width == 0 {
         return Err("invalid windowed_weir_cockerham_fst arguments".into());
     }
+    if positions.windows(2).any(|w| w[1] < w[0]) {
+        return Err("positions must be sorted ascending".into());
+    }
     let wc = weir_cockerham_fst(calls, n_variants, n_samples, subpops, max_allele)?;
     let mut out = Vec::new();
     let mut w_start = start;
@@ -454,6 +463,9 @@ pub fn inbreeding_coefficient(
     ploidy: usize,
 ) -> Result<Vec<f64>> {
     let ho = observed_heterozygosity(calls, n_variants, n_samples, ploidy)?;
+    if n_samples == 0 {
+        return Ok(ho);
+    }
     let stride = n_samples * ploidy;
     let mut out = Vec::with_capacity(n_variants);
     for (v, row) in calls.chunks_exact(stride).enumerate() {

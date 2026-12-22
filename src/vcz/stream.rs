@@ -399,6 +399,9 @@ impl Dataset {
     /// so callers can feed directly into `pca`, `ibis::find_ibd`, `king_kinship`, or `ld`.
     pub fn load_dosages(&self, q: &RegionQuery<'_>, options: Options<'_>) -> Result<DosageBlock> {
         options.callable.validate()?;
+        if q.region.start == 0 || q.region.end < q.region.start {
+            return Err("invalid region".into());
+        }
         if self.ploidy != 2 {
             return Err("load_dosages requires diploid stores (ploidy == 2)".into());
         }

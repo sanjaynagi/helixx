@@ -194,7 +194,7 @@ pub fn t_pvalue_two_sided(t: f64, df: f64) -> f64 {
 fn erfc_approx(x: f64) -> f64 {
     let ax = x.abs();
     // Exact power series near 0; continued fraction for tail -> < 1e-14 everywhere.
-    let res = if ax < 3.5 {
+    let res = if ax < 2.0 {
         // erfc(x) = 1 - erf(x), erf via Taylor series of exp(-x^2) * sum
         let x2 = ax * ax;
         let mut term = ax;
@@ -324,6 +324,16 @@ pub(crate) fn orthonormalize_covars(
 
 /// Solve symmetric positive-definite system `A x = b` via Cholesky (`m x m`).
 pub(crate) fn solve_spd(a: &[f64], b: &[f64], m: usize) -> Option<Vec<f64>> {
+    let l = cholesky_spd(a, m)?;
+    Some(solve_cholesky(&l, b, m))
+}
+
+fn cholesky_spd(a: &[f64], m: usize) -> Option<Vec<f64>> {
+    let max_diag = (0..m)
+        .map(|i| a[i * m + i])
+        .filter(|x| x.is_finite() && *x > 0.0)
+        .fold(0.0f64, f64::max);
+    let tol = (1e-30 * max_diag).max(0.0);
     let mut l = vec![0.0f64; m * m];
     for i in 0..m {
         for j in 0..=i {
@@ -332,7 +342,7 @@ pub(crate) fn solve_spd(a: &[f64], b: &[f64], m: usize) -> Option<Vec<f64>> {
                 s -= l[i * m + k] * l[j * m + k];
             }
             if i == j {
-                if !s.is_finite() || s <= 1e-14 {
+                if !s.is_finite() || s <= tol {
                     return None;
                 }
                 l[i * m + j] = s.sqrt();
@@ -341,6 +351,10 @@ pub(crate) fn solve_spd(a: &[f64], b: &[f64], m: usize) -> Option<Vec<f64>> {
             }
         }
     }
+    Some(l)
+}
+
+fn solve_cholesky(l: &[f64], b: &[f64], m: usize) -> Vec<f64> {
     let mut y = vec![0.0f64; m];
     for i in 0..m {
         let mut s = b[i];
@@ -357,16 +371,17 @@ pub(crate) fn solve_spd(a: &[f64], b: &[f64], m: usize) -> Option<Vec<f64>> {
         }
         x[i] = s / l[i * m + i];
     }
-    Some(x)
+    x
 }
 
-/// Invert symmetric positive-definite matrix `A` (`m x m`) via Cholesky.
+/// Invert symmetric positive-definite matrix `A` (`m x m`) via single Cholesky factor (`O(m^3)`).
 fn invert_spd(a: &[f64], m: usize) -> Option<Vec<f64>> {
+    let l = cholesky_spd(a, m)?;
     let mut inv = vec![0.0f64; m * m];
     let mut e = vec![0.0f64; m];
     for j in 0..m {
         e[j] = 1.0;
-        let col = solve_spd(a, &e, m)?;
+        let col = solve_cholesky(&l, &e, m);
         e[j] = 0.0;
         for i in 0..m {
             inv[i * m + j] = col[i];
@@ -635,6 +650,7 @@ fn fit_logistic(
     y: &[f64],
     init: &[f64],
     firth: bool,
+    check_sep: bool,
 ) -> Option<(Vec<f64>, Vec<f64>)> {
     let m = x_cols.len();
     let n = y.len();
@@ -712,7 +728,7 @@ fn fit_logistic(
         for r in 0..m {
             beta[r] += scale * step[r];
         }
-        if !firth && beta.last().is_some_and(|b| b.abs() > 15.0) {
+        if check_sep && !firth && beta.last().is_some_and(|b| b.abs() > 15.0) {
             return None; // signal variant separation -> trigger Firth fallback
         }
         if max_step < 1e-8 {
@@ -778,15 +794,22 @@ pub fn gwas_logistic(
     if y.iter().any(|&v| v != 0.0 && v != 1.0) {
         return Err("gwas_logistic expects binary phenotypes in {0.0, 1.0}".into());
     }
-    // Validate finiteness + shape and orthonormalise `[1, covars]` (drops collinear cols).
-    let base_cols = orthonormalize_covars(covars, n_samples, n_cov)?;
+    // Validate finiteness + shape and build unit-RMS orthogonal basis (`Q^T Q = N * I`)
+    // so intercept & covariate coefficients remain O(1) independent of cohort size N.
+    let mut base_cols = orthonormalize_covars(covars, n_samples, n_cov)?;
+    let sqrt_n = (n_samples as f64).sqrt();
+    for col in &mut base_cols {
+        for x in col.iter_mut() {
+            *x *= sqrt_n;
+        }
+    }
     let p_mean = y.iter().sum::<f64>() / n_samples as f64;
     if p_mean <= 0.0 || p_mean >= 1.0 {
         return Err("binary phenotype has no variation (all 0 or all 1)".into());
     }
     let mut null_init = vec![0.0f64; base_cols.len()];
     null_init[0] = (p_mean / (1.0 - p_mean)).ln();
-    let null_beta = fit_logistic(&base_cols, y, &null_init, false)
+    let null_beta = fit_logistic(&base_cols, y, &null_init, false, false)
         .map(|(b, _)| b)
         .unwrap_or(null_init);
 
@@ -812,24 +835,37 @@ pub fn gwas_logistic(
             return Ok((f64::NAN, f64::NAN, f64::NAN, f64::NAN, called, af, false));
         }
 
-        let (x_cols, y_sub): (Vec<Vec<f64>>, Vec<f64>) = if called as usize == n_samples {
-            let mut cols = base_cols.clone();
-            cols.push(row.iter().map(|&g| g as f64).collect());
-            (cols, y.to_vec())
-        } else {
-            let keep: Vec<usize> = row
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &g)| (g >= 0).then_some(i))
-                .collect();
-            let mut cols: Vec<Vec<f64>> = base_cols
-                .iter()
-                .map(|c| keep.iter().map(|&i| c[i]).collect())
-                .collect();
-            cols.push(keep.iter().map(|&i| row[i] as f64).collect());
-            let ys = keep.iter().map(|&i| y[i]).collect();
-            (cols, ys)
-        };
+        let (x_cols, y_sub, init): (Vec<Vec<f64>>, Vec<f64>, Vec<f64>) =
+            if called as usize == n_samples {
+                let mut cols = base_cols.clone();
+                cols.push(row.iter().map(|&g| g as f64).collect());
+                let mut ini = null_beta.clone();
+                ini.push(0.0);
+                (cols, y.to_vec(), ini)
+            } else {
+                let keep: Vec<usize> = row
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &g)| (g >= 0).then_some(i))
+                    .collect();
+                let mut cols = orthonormalize_subset(covars, n_cov, &keep);
+                let sq_k = (keep.len() as f64).sqrt();
+                for col in &mut cols {
+                    for x in col.iter_mut() {
+                        *x *= sq_k;
+                    }
+                }
+                let ys: Vec<f64> = keep.iter().map(|&i| y[i]).collect();
+                let y_sum: f64 = ys.iter().sum();
+                if y_sum <= 0.0 || y_sum >= ys.len() as f64 {
+                    return Ok((f64::NAN, f64::NAN, f64::NAN, f64::NAN, called, af, false));
+                }
+                let p_sub = y_sum / ys.len() as f64;
+                let mut ini = vec![0.0f64; cols.len() + 1];
+                ini[0] = (p_sub / (1.0 - p_sub)).ln();
+                cols.push(keep.iter().map(|&i| row[i] as f64).collect());
+                (cols, ys, ini)
+            };
         let g_col = x_cols.last().unwrap();
         let g0 = g_col[0];
         if g_col.iter().all(|&x| x == g0) {
@@ -839,15 +875,13 @@ pub fn gwas_logistic(
         if y_sum <= 0.0 || y_sum >= y_sub.len() as f64 {
             return Ok((f64::NAN, f64::NAN, f64::NAN, f64::NAN, called, af, false));
         }
-        let mut init = null_beta.clone();
-        init.push(0.0);
         let m = x_cols.len();
         let (fit, used_firth) = if always_firth {
-            (fit_logistic(&x_cols, &y_sub, &init, true), true)
-        } else if let Some(res) = fit_logistic(&x_cols, &y_sub, &init, false) {
+            (fit_logistic(&x_cols, &y_sub, &init, true, false), true)
+        } else if let Some(res) = fit_logistic(&x_cols, &y_sub, &init, false, true) {
             (Some(res), false)
         } else {
-            (fit_logistic(&x_cols, &y_sub, &init, true), true)
+            (fit_logistic(&x_cols, &y_sub, &init, true, false), true)
         };
         let Some((coef, inv)) = fit else {
             return Ok((

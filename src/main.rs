@@ -675,6 +675,9 @@ fn run_pca(input: &str, args: &Args) -> Result<()> {
         }
     };
     // Mean-impute missing calls and drop monomorphic sites so PCA runs cleanly on real cohorts.
+    if block.n_samples == 0 {
+        return Err("PCA requires at least one sample".into());
+    }
     let mut keep_vars = 0usize;
     let mut gn = Vec::with_capacity(block.n_variants * block.n_samples);
     for row in block.dosages.chunks_exact(block.n_samples) {
@@ -982,7 +985,7 @@ fn run_tskit(input: &str, args: &Args) -> Result<()> {
         "diversity" => {
             let owned = match args.get("pops") {
                 Some(spec) => parse_pop_sets(spec)?,
-                None => vec![(0..ts.num_samples()).collect()],
+                None => vec![ts.samples.clone()],
             };
             let refs: Vec<&[usize]> = owned.iter().map(Vec::as_slice).collect();
             let vals = ts.diversity(&refs, mode, None, true)?;
@@ -998,7 +1001,7 @@ fn run_tskit(input: &str, args: &Args) -> Result<()> {
         "afs" => {
             let owned = match args.get("pops") {
                 Some(spec) => parse_pop_sets(spec)?,
-                None => vec![(0..ts.num_samples()).collect()],
+                None => vec![ts.samples.clone()],
             };
             if owned.is_empty() || owned[0].is_empty() {
                 return Err("--pops must specify at least one sample index".into());

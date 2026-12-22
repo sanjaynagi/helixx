@@ -72,8 +72,10 @@ pub fn patterson_f3(
         let (a, _) = alt_freq(ca);
         let (b, _) = alt_freq(cb);
         let hc = h_hat(cc);
-        num.push((c - a) * (c - b) - (hc / sc));
-        den.push(2.0 * hc);
+        let n_val = (c - a) * (c - b) - (hc / sc);
+        let d_val = if n_val.is_nan() { f64::NAN } else { 2.0 * hc };
+        num.push(n_val);
+        den.push(d_val);
     }
     Ok((num, den))
 }
@@ -134,12 +136,10 @@ pub fn moving_patterson_f3(
     let mut sb = 0.0f64;
     let mut sc = 0u64;
     for (&ti, &bi) in t.iter().zip(&b) {
-        if !ti.is_nan() {
+        if ti.is_finite() && bi.is_finite() {
             st += ti;
-            sc += 1;
-        }
-        if !bi.is_nan() {
             sb += bi;
+            sc += 1;
         }
         pt.push(st);
         pb.push(sb);
@@ -238,16 +238,28 @@ pub fn average_patterson_f3(
         return Err("need at least two full blocks for jackknife".into());
     }
     if normed {
-        let t_total: f64 = t.iter().filter(|v| !v.is_nan()).sum();
-        let b_total: f64 = b.iter().filter(|v| !v.is_nan()).sum();
+        let mut t_total = 0.0f64;
+        let mut b_total = 0.0f64;
+        for (&ti, &bi) in t.iter().zip(&b) {
+            if ti.is_finite() && bi.is_finite() {
+                t_total += ti;
+                b_total += bi;
+            }
+        }
         let overall = t_total / b_total;
         let mut t_bsum = Vec::with_capacity(n_blocks);
         let mut b_bsum = Vec::with_capacity(n_blocks);
         let mut vb = Vec::with_capacity(n_blocks);
         for blk in 0..n_blocks {
             let s = blk * blen;
-            let st: f64 = t[s..s + blen].iter().filter(|v| !v.is_nan()).sum();
-            let sb: f64 = b[s..s + blen].iter().filter(|v| !v.is_nan()).sum();
+            let mut st = 0.0f64;
+            let mut sb = 0.0f64;
+            for (&ti, &bi) in t[s..s + blen].iter().zip(&b[s..s + blen]) {
+                if ti.is_finite() && bi.is_finite() {
+                    st += ti;
+                    sb += bi;
+                }
+            }
             t_bsum.push(st);
             b_bsum.push(sb);
             vb.push(st / sb);
@@ -766,27 +778,22 @@ pub fn admixture_em(
             }
         }
     } else {
-        // Plain EM: 1 `em_step` per iteration (reuses returned `ll` of input `(q, f)`).
-        let (mut q_next, mut f_next, mut ll_prev) =
-            em_step(dosages, n_variants, n_samples, k, &q, &f);
-        q = q_next;
-        f = f_next;
+        // Plain EM: evaluate initial LL once, then run at most `max_iter` EM steps.
+        let mut ll_prev = eval_ll(dosages, n_variants, n_samples, k, &q, &f);
         final_ll = ll_prev;
         for iter in 0..options.max_iter {
             iters = iter + 1;
             let (qn, fn_, ll_cur) = em_step(dosages, n_variants, n_samples, k, &q, &f);
+            q = qn;
+            f = fn_;
             final_ll = ll_cur;
-            if iter > 0 && (ll_cur - ll_prev).abs() < options.tol {
+            if (ll_cur - ll_prev).abs() < options.tol {
                 converged = true;
                 break;
             }
-            q_next = qn;
-            f_next = fn_;
             ll_prev = ll_cur;
-            q = q_next;
-            f = f_next;
         }
-        if !converged {
+        if !converged && options.max_iter > 0 {
             final_ll = eval_ll(dosages, n_variants, n_samples, k, &q, &f);
         }
     }

@@ -45,8 +45,11 @@ fn read_u64(r: &mut impl Read) -> Result<u64> {
 }
 
 /// Compute all HTSlib bins overlapping 0-based half-open `[beg, end)`.
+/// Clamps `end` to the index's maximum coordinate so Tabix pseudo-bin `37450` is never queried.
 fn reg2bins(beg: u64, mut end: u64, min_shift: u32, depth: u32) -> Vec<u32> {
-    if end == 0 {
+    let max_pos = 1u64 << (min_shift + 3 * depth);
+    end = end.min(max_pos);
+    if beg >= end {
         return Vec::new();
     }
     end -= 1;
@@ -54,12 +57,15 @@ fn reg2bins(beg: u64, mut end: u64, min_shift: u32, depth: u32) -> Vec<u32> {
     let mut l = 0u32;
     let mut t = 0u32;
     let mut s = min_shift + 3 * depth;
-    while l <= depth {
+    loop {
         let mut b = t + (beg >> s) as u32;
         let e = t + (end >> s) as u32;
         while b <= e {
             bins.push(b);
             b += 1;
+        }
+        if l == depth {
+            break;
         }
         s -= 3;
         t += 1u32 << (3 * l);
@@ -162,6 +168,12 @@ impl RegionIndex {
     fn read_csi(r: &mut impl Read) -> Result<Self> {
         let min_shift = read_u32(r)?;
         let depth = read_u32(r)?;
+        if min_shift < 3 || depth > 10 || min_shift.saturating_add(3 * depth) > 63 {
+            return Err(format!(
+                "invalid CSI index parameters (min_shift={min_shift}, depth={depth})"
+            )
+            .into());
+        }
         let l_aux = read_u32(r)? as usize;
         let mut aux = vec![0u8; l_aux];
         r.read_exact(&mut aux)?;
