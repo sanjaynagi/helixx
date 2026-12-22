@@ -1,0 +1,733 @@
+//! Pure-Rust BCF v2.1 / v2.2 reader (`BCF\x02\x01` / `BCF\x02\x02`).
+//!
+//! Supports BGZF-compressed (via `flate2::read::MultiGzDecoder` under the `gzip` feature)
+//! and uncompressed BCF files, automatic sibling `.csi` random-access seeking when available,
+//! `load_dosages`, `qc_scan`, `multi_pop_counts`, and `scan_windows`.
+use crate::{
+    Callable, Counts, Region, Result, Window, Windows,
+    io::{
+        DosageBlock, Filter, QcAccumulator, QcSummary, Query, RegionQuery, resolve_population_map,
+        resolve_sample_indices,
+    },
+};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{BufReader, Read},
+    path::{Path, PathBuf},
+};
+
+const BCF_MAGIC_21: [u8; 5] = *b"BCF\x02\x01";
+const BCF_MAGIC_22: [u8; 5] = *b"BCF\x02\x02";
+
+/// Options controlling BCF parsing and callable-interval masking.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BcfOptions<'a> {
+    pub callable: Callable<'a>,
+    /// When `true`, skip indels, MNPs, symbolic alleles, and sites with >4 alleles.
+    pub skip_non_snps: bool,
+}
+
+/// Handle to a local BCF v2.1 / v2.2 file.
+#[derive(Debug, Clone)]
+pub struct BcfDataset {
+    path: PathBuf,
+    is_gzip: bool,
+    contigs: Vec<String>,
+    contig_lookup: HashMap<String, usize>,
+    samples: Vec<String>,
+    filter_ids: HashMap<u32, String>,
+    pass_filter_id: Option<u32>,
+    gt_fmt_id: Option<u32>,
+    data_offset: u64,
+    #[cfg(feature = "gzip")]
+    csi_path: Option<PathBuf>,
+}
+
+fn read_u32(r: &mut impl Read) -> Result<u32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn detect_gzip(path: &Path) -> Result<bool> {
+    let mut f = File::open(path)?;
+    let mut m = [0u8; 2];
+    Ok(f.read(&mut m)? == 2 && m == [0x1f, 0x8b])
+}
+
+fn open_bcf_stream(path: &Path, is_gzip: bool, offset: u64) -> Result<Box<dyn Read>> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = File::open(path)?;
+    if is_gzip {
+        #[cfg(feature = "gzip")]
+        {
+            Ok(Box::new(BufReader::with_capacity(
+                256 * 1024,
+                flate2::read::MultiGzDecoder::new(f),
+            )))
+        }
+        #[cfg(not(feature = "gzip"))]
+        {
+            let _ = (&mut f, offset);
+            Err("BGZF BCF support requires compiling with the `gzip` feature".into())
+        }
+    } else {
+        if offset > 0 {
+            f.seek(SeekFrom::Start(offset))?;
+        }
+        Ok(Box::new(BufReader::with_capacity(256 * 1024, f)))
+    }
+}
+
+/// Extract `ID=<name>` and optional `IDX=<n>` from a BCF/VCF `##contig` / `##FILTER` / `##FORMAT` line.
+fn parse_header_kv(line: &str) -> (Option<String>, Option<u32>) {
+    let mut id = None;
+    let mut idx = None;
+    if let Some(start) = line.find('<')
+        && let Some(end) = line.rfind('>')
+    {
+        for item in line[start + 1..end].split(',') {
+            if let Some(v) = item.strip_prefix("ID=") {
+                id = Some(v.to_owned());
+            } else if let Some(v) = item.strip_prefix("IDX=") {
+                idx = v.parse::<u32>().ok();
+            }
+        }
+    }
+    (id, idx)
+}
+
+/// Read a BCF typed-value header byte: returns `(type_id, count, bytes_consumed)`.
+fn read_typed_len(buf: &[u8], cur: &mut usize) -> Result<(u8, usize)> {
+    let td = *buf.get(*cur).ok_or("truncated BCF typed descriptor")?;
+    *cur += 1;
+    let ty = td & 0x0f;
+    let mut n = (td >> 4) as usize;
+    if n == 15 {
+        let len_td = *buf.get(*cur).ok_or("truncated BCF length descriptor")?;
+        *cur += 1;
+        n = match len_td & 0x0f {
+            1 => {
+                let v = *buf.get(*cur).ok_or("truncated BCF int8 length")? as i8 as usize;
+                *cur += 1;
+                v
+            }
+            2 => {
+                let b = buf
+                    .get(*cur..*cur + 2)
+                    .ok_or("truncated BCF int16 length")?;
+                *cur += 2;
+                i16::from_le_bytes(b.try_into().unwrap()) as usize
+            }
+            3 => {
+                let b = buf
+                    .get(*cur..*cur + 4)
+                    .ok_or("truncated BCF int32 length")?;
+                *cur += 4;
+                i32::from_le_bytes(b.try_into().unwrap()) as usize
+            }
+            _ => return Err("invalid BCF vector length type".into()),
+        };
+    }
+    Ok((ty, n))
+}
+
+fn type_elem_size(ty: u8) -> Result<usize> {
+    match ty {
+        0 => Ok(0),
+        1 | 7 => Ok(1),
+        2 => Ok(2),
+        3 | 5 => Ok(4),
+        _ => Err(format!("unsupported BCF type id {ty}").into()),
+    }
+}
+
+fn read_typed_int(buf: &[u8], cur: &mut usize) -> Result<u32> {
+    let (ty, n) = read_typed_len(buf, cur)?;
+    if n == 0 {
+        return Ok(0);
+    }
+    let val = match ty {
+        1 => {
+            let v = *buf.get(*cur).ok_or("truncated BCF int8")? as i8 as i32;
+            *cur += n;
+            v
+        }
+        2 => {
+            let b = buf.get(*cur..*cur + 2).ok_or("truncated BCF int16")?;
+            *cur += n * 2;
+            i16::from_le_bytes(b.try_into().unwrap()) as i32
+        }
+        3 => {
+            let b = buf.get(*cur..*cur + 4).ok_or("truncated BCF int32")?;
+            *cur += n * 4;
+            i32::from_le_bytes(b.try_into().unwrap())
+        }
+        _ => return Err("expected integer dictionary key in BCF".into()),
+    };
+    Ok(val.max(0) as u32)
+}
+
+fn skip_typed(buf: &[u8], cur: &mut usize) -> Result<()> {
+    let (ty, n) = read_typed_len(buf, cur)?;
+    let bytes = n
+        .checked_mul(type_elem_size(ty)?)
+        .ok_or("BCF field size overflow")?;
+    *cur = (*cur)
+        .checked_add(bytes)
+        .filter(|&e| e <= buf.len())
+        .ok_or("truncated BCF typed payload")?;
+    Ok(())
+}
+
+#[inline]
+fn base_bit(b: u8) -> Option<u8> {
+    match b {
+        b'A' => Some(1),
+        b'C' => Some(2),
+        b'G' => Some(4),
+        b'T' => Some(8),
+        _ => None,
+    }
+}
+
+fn decode_bcf_gt_elem(raw: i8) -> (bool, i8) {
+    // Returns (is_end, allele_idx) where -1 = missing.
+    let u = raw as u8;
+    if u == 0x81 {
+        return (true, -2); // BCF END_OF_VECTOR
+    }
+    let val = u >> 1;
+    if val == 0 {
+        (false, -1)
+    } else {
+        (false, (val - 1) as i8)
+    }
+}
+
+impl BcfDataset {
+    /// Open a BCF v2.1 / v2.2 file (BGZF-compressed or uncompressed) and parse its header.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let is_gzip = detect_gzip(&path)?;
+        let mut r = open_bcf_stream(&path, is_gzip, 0)?;
+
+        let mut magic = [0u8; 5];
+        r.read_exact(&mut magic)?;
+        if magic != BCF_MAGIC_21 && magic != BCF_MAGIC_22 {
+            return Err("invalid BCF magic bytes (expected BCF\\x02\\x01 or BCF\\x02\\x02)".into());
+        }
+        let l_text = read_u32(&mut r)? as usize;
+        let mut text = vec![0u8; l_text];
+        r.read_exact(&mut text)?;
+        let header_str = std::str::from_utf8(&text)
+            .map_err(|_| "non-UTF-8 BCF header text")?
+            .trim_end_matches('\0');
+
+        let mut contigs = Vec::new();
+        let mut contig_lookup = HashMap::new();
+        let mut samples = Vec::new();
+        let mut filter_ids = HashMap::new();
+        let mut pass_filter_id = None;
+        let mut gt_fmt_id = None;
+        // HTSlib assigns dictionary indices in order of first appearance (PASS is 0 if not explicit).
+        let mut next_idx = 0u32;
+
+        for line in header_str.lines() {
+            if let Some(rest) = line.strip_prefix("##contig=") {
+                let (id, _) = parse_header_kv(rest);
+                if let Some(name) = id {
+                    let cid = contigs.len();
+                    contig_lookup.insert(name.clone(), cid);
+                    contigs.push(name);
+                }
+            } else if let Some(rest) = line.strip_prefix("##FILTER=") {
+                let (id, explicit) = parse_header_kv(rest);
+                let idx = explicit.unwrap_or(next_idx);
+                next_idx = next_idx.max(idx + 1);
+                if let Some(name) = id {
+                    if name == "PASS" {
+                        pass_filter_id = Some(idx);
+                    }
+                    filter_ids.insert(idx, name);
+                }
+            } else if let Some(rest) = line.strip_prefix("##FORMAT=") {
+                let (id, explicit) = parse_header_kv(rest);
+                let idx = explicit.unwrap_or(next_idx);
+                next_idx = next_idx.max(idx + 1);
+                if id.as_deref() == Some("GT") {
+                    gt_fmt_id = Some(idx);
+                }
+            } else if let Some(rest) = line.strip_prefix("##INFO=") {
+                let (_, explicit) = parse_header_kv(rest);
+                let idx = explicit.unwrap_or(next_idx);
+                next_idx = next_idx.max(idx + 1);
+            } else if line.starts_with("#CHROM\t") || line == "#CHROM" {
+                let fields: Vec<&str> = line.split('\t').collect();
+                if fields.len() > 9 {
+                    samples.extend(fields[9..].iter().map(|&s| s.to_owned()));
+                }
+            }
+        }
+
+        #[cfg(feature = "gzip")]
+        let csi_path = {
+            let mut p = path.as_os_str().to_os_string();
+            p.push(".csi");
+            let c = PathBuf::from(p);
+            (is_gzip && c.try_exists().unwrap_or(false)).then_some(c)
+        };
+
+        Ok(Self {
+            path,
+            is_gzip,
+            contigs,
+            contig_lookup,
+            samples,
+            filter_ids,
+            pass_filter_id,
+            gt_fmt_id,
+            data_offset: 9 + l_text as u64,
+            #[cfg(feature = "gzip")]
+            csi_path,
+        })
+    }
+
+    pub fn samples(&self) -> &[String] {
+        &self.samples
+    }
+    pub fn contigs(&self) -> &[String] {
+        &self.contigs
+    }
+    pub fn has_index(&self) -> bool {
+        #[cfg(feature = "gzip")]
+        {
+            self.csi_path.is_some()
+        }
+        #[cfg(not(feature = "gzip"))]
+        {
+            false
+        }
+    }
+
+    fn scan_records(
+        &self,
+        contig: &str,
+        region: Region,
+        filter: Filter,
+        options: BcfOptions<'_>,
+        mut on_site: impl FnMut(u64, usize, u8, u8, &[i8], usize) -> Result<()>,
+    ) -> Result<(usize, usize)> {
+        options.callable.validate()?;
+        if region.start == 0 || region.end < region.start {
+            return Err("invalid region".into());
+        }
+        let Some(&target_rid) = self.contig_lookup.get(contig) else {
+            return Err(format!("unknown contig {contig}").into());
+        };
+        let gt_key = self
+            .gt_fmt_id
+            .ok_or("BCF header is missing FORMAT/GT definition")?;
+
+        let mut reader = open_bcf_stream(&self.path, self.is_gzip, self.data_offset)?;
+        #[cfg(feature = "gzip")]
+        let mut used_index = false;
+        #[cfg(not(feature = "gzip"))]
+        let used_index = false;
+        #[cfg(feature = "gzip")]
+        if let Some(ref csi) = self.csi_path
+            && let Ok(index) = crate::vcf::index::RegionIndex::open(csi)
+        {
+            let ranges = index.query_tid(target_rid, region.start, region.end);
+            if ranges.is_empty() {
+                return Ok((0, 0));
+            }
+            reader = Box::new(crate::vcf::index::open_bgzf_at(&self.path, ranges[0].0)?);
+            used_index = true;
+        }
+        if self.is_gzip && !used_index {
+            // Skip BCF magic (5) + l_text (4) + header text when streaming unindexed BGZF BCF.
+            std::io::copy(
+                &mut (&mut reader).take(self.data_offset),
+                &mut std::io::sink(),
+            )?;
+        }
+
+        let mut shared = Vec::new();
+        let mut indiv = Vec::new();
+        let mut calls = Vec::new();
+        let mut excluded = 0usize;
+        let mut masked = 0usize;
+        let mut prev_pos = 0u64;
+        let mut prev_kept = 0u64;
+
+        loop {
+            let l_shared = match read_u32(&mut reader) {
+                Ok(v) => v as usize,
+                Err(e) => {
+                    if e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::UnexpectedEof)
+                    {
+                        break;
+                    }
+                    return Err(e);
+                }
+            };
+            let l_indiv = read_u32(&mut reader)? as usize;
+            shared.resize(l_shared, 0);
+            indiv.resize(l_indiv, 0);
+            reader.read_exact(&mut shared)?;
+            reader.read_exact(&mut indiv)?;
+
+            if l_shared < 24 {
+                return Err("truncated BCF shared record header".into());
+            }
+            let rid = i32::from_le_bytes(shared[0..4].try_into().unwrap());
+            let pos0 = i32::from_le_bytes(shared[4..8].try_into().unwrap());
+            let n_info = u16::from_le_bytes(shared[16..18].try_into().unwrap()) as usize;
+            let n_allele = u16::from_le_bytes(shared[18..20].try_into().unwrap()) as usize;
+            let n_sample_raw = u32::from_le_bytes([shared[20], shared[21], shared[22], 0]) as usize;
+            let n_fmt = shared[23] as usize;
+
+            if rid < 0 || rid as usize != target_rid {
+                continue;
+            }
+            let pos = (pos0 as i64 + 1) as u64;
+            if pos < prev_pos {
+                return Err(format!("unsorted positions on contig {contig}").into());
+            }
+            prev_pos = pos;
+            if pos > region.end {
+                break;
+            }
+            if pos < region.start {
+                continue;
+            }
+            if n_sample_raw != self.samples.len() {
+                return Err("BCF record sample count does not match header".into());
+            }
+            if !options.callable.contains(pos) {
+                masked += 1;
+                continue;
+            }
+
+            // Parse ID + alleles + FILTER inside `shared`.
+            let mut cur = 24usize;
+            skip_typed(&shared, &mut cur)?; // ID
+            let mut seen_mask = 0u8;
+            let mut is_snp = (1..=4).contains(&n_allele);
+            let mut ref_b = 0u8;
+            let mut alt_b = 0u8;
+            for ai in 0..n_allele {
+                let (ty, len) = read_typed_len(&shared, &mut cur)?;
+                if ty != 7 {
+                    return Err("expected string allele in BCF".into());
+                }
+                let allele = shared.get(cur..cur + len).ok_or("truncated BCF allele")?;
+                cur += len;
+                if len != 1 {
+                    is_snp = false;
+                } else if let Some(bit) = base_bit(allele[0]) {
+                    if seen_mask & bit != 0 {
+                        is_snp = false;
+                    }
+                    seen_mask |= bit;
+                    if ai == 0 {
+                        ref_b = allele[0];
+                    } else if ai == 1 {
+                        alt_b = allele[0];
+                    }
+                } else {
+                    is_snp = false;
+                }
+            }
+            // FILTER
+            let (f_ty, f_n) = read_typed_len(&shared, &mut cur)?;
+            let mut passed = matches!(filter, Filter::All);
+            if matches!(filter, Filter::Pass) {
+                let pass_id = self
+                    .pass_filter_id
+                    .ok_or("BCF PASS filtering requires PASS in header")?;
+                let mut f_ok = f_n == 1;
+                if f_n == 1 {
+                    let fid = match f_ty {
+                        1 => *shared.get(cur).ok_or("truncated BCF filter")? as u32,
+                        2 => {
+                            let b = shared.get(cur..cur + 2).ok_or("truncated BCF filter")?;
+                            u16::from_le_bytes(b.try_into().unwrap()) as u32
+                        }
+                        3 => {
+                            let b = shared.get(cur..cur + 4).ok_or("truncated BCF filter")?;
+                            u32::from_le_bytes(b.try_into().unwrap())
+                        }
+                        _ => {
+                            f_ok = false;
+                            u32::MAX
+                        }
+                    };
+                    passed = f_ok
+                        && (fid == pass_id
+                            || self.filter_ids.get(&fid).map(String::as_str) == Some("PASS"));
+                }
+            }
+            if !passed {
+                excluded += 1;
+                continue;
+            }
+            if !is_snp {
+                if options.skip_non_snps {
+                    excluded += 1;
+                    continue;
+                }
+                return Err("expected biallelic/multiallelic uppercase A/C/G/T SNP in BCF".into());
+            }
+            if pos <= prev_kept {
+                return Err("duplicate retained positions".into());
+            }
+            prev_kept = pos;
+
+            // Skip INFO (unused in GT scan).
+            let _ = n_info;
+
+            // Locate GT inside `indiv`.
+            let mut icur = 0usize;
+            let mut found_gt = false;
+            let mut ploidy = 0usize;
+            for _ in 0..n_fmt {
+                let fmt_id = read_typed_int(&indiv, &mut icur)?;
+                let (ty, n_per_sample) = read_typed_len(&indiv, &mut icur)?;
+                let esz = type_elem_size(ty)?;
+                let total = n_per_sample
+                    .checked_mul(n_sample_raw)
+                    .and_then(|x| x.checked_mul(esz))
+                    .ok_or("BCF FORMAT field size overflow")?;
+                let payload = indiv
+                    .get(icur..icur + total)
+                    .ok_or("truncated BCF FORMAT payload")?;
+                icur += total;
+                if fmt_id == gt_key {
+                    if ty != 1 {
+                        return Err("expected int8 GT encoding in BCF".into());
+                    }
+                    found_gt = true;
+                    ploidy = n_per_sample;
+                    calls.resize(n_sample_raw * ploidy, -1);
+                    for s in 0..n_sample_raw {
+                        let mut ended = false;
+                        for p in 0..ploidy {
+                            let raw = payload[s * ploidy + p] as i8;
+                            if ended {
+                                calls[s * ploidy + p] = -2;
+                            } else {
+                                let (is_end, a) = decode_bcf_gt_elem(raw);
+                                if is_end {
+                                    ended = true;
+                                    calls[s * ploidy + p] = -2;
+                                } else {
+                                    calls[s * ploidy + p] = a;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+            if !found_gt {
+                return Err("BCF record is missing GT in FORMAT".into());
+            }
+            on_site(pos, n_allele, ref_b, alt_b, &calls, ploidy)?;
+        }
+        Ok((excluded, masked))
+    }
+
+    /// Load diploid biallelic dosages (`0, 1, 2`, `-1` missing) from a BCF region.
+    pub fn load_dosages(
+        &self,
+        q: &RegionQuery<'_>,
+        options: BcfOptions<'_>,
+    ) -> Result<DosageBlock> {
+        let selected = resolve_sample_indices(&self.samples, q.samples)?;
+        let n_sel = selected.len();
+        let sample_ids: Vec<String> = selected.iter().map(|&i| self.samples[i].clone()).collect();
+        let mut positions = Vec::new();
+        let mut dosages = Vec::new();
+        self.scan_records(
+            q.contig,
+            q.region,
+            q.filter,
+            options,
+            |pos, _n_alleles, _rb, _ab, calls, ploidy| {
+                if ploidy != 2 {
+                    return Err("load_dosages requires diploid BCF records (ploidy == 2)".into());
+                }
+                let base = dosages.len();
+                dosages.resize(base + n_sel, -1);
+                for (out_s, &src_s) in selected.iter().enumerate() {
+                    let a = calls[src_s * 2];
+                    let b = calls[src_s * 2 + 1];
+                    if (a == 0 || a == 1) && (b == 0 || b == 1) {
+                        dosages[base + out_s] = a + b;
+                    }
+                }
+                positions.push(pos);
+                Ok(())
+            },
+        )?;
+        let n_variants = positions.len();
+        Ok(DosageBlock {
+            sample_ids,
+            positions,
+            n_variants,
+            n_samples: n_sel,
+            dosages,
+        })
+    }
+
+    /// Single-pass sample and variant QC scan over a BCF region.
+    pub fn qc_scan(&self, q: &RegionQuery<'_>, options: BcfOptions<'_>) -> Result<QcSummary> {
+        let selected = resolve_sample_indices(&self.samples, q.samples)?;
+        let sample_ids: Vec<String> = selected.iter().map(|&i| self.samples[i].clone()).collect();
+        let mut acc = QcAccumulator::new(sample_ids);
+        let mut n_records = 0usize;
+        let (excluded, masked) = self.scan_records(
+            q.contig,
+            q.region,
+            q.filter,
+            options,
+            |pos, n_alleles, rb, ab, calls, ploidy| {
+                let mut ac = [0u64; 4];
+                let mut site_called = 0u64;
+                let mut site_het = 0u64;
+                let mut site_hr = 0u64;
+                let mut site_ha = 0u64;
+                for (out_s, &src_s) in selected.iter().enumerate() {
+                    let call = &calls[src_s * ploidy..(src_s + 1) * ploidy];
+                    let mut first = None;
+                    let mut het = false;
+                    let mut missing = false;
+                    for &a in call {
+                        if a == -2 {
+                            continue;
+                        }
+                        if a < 0 {
+                            missing = true;
+                        } else if (a as usize) < n_alleles {
+                            ac[a as usize] += 1;
+                            match first {
+                                None => first = Some(a),
+                                Some(f) if f != a => het = true,
+                                Some(_) => {}
+                            }
+                        }
+                    }
+                    if missing || first.is_none() {
+                        acc.samples.n_missing[out_s] += 1;
+                    } else {
+                        acc.samples.n_called[out_s] += 1;
+                        site_called += 1;
+                        if het {
+                            acc.samples.n_het[out_s] += 1;
+                            site_het += 1;
+                        } else if first == Some(0) {
+                            acc.samples.n_hom_ref[out_s] += 1;
+                            site_hr += 1;
+                        } else {
+                            acc.samples.n_hom_alt[out_s] += 1;
+                            site_ha += 1;
+                        }
+                    }
+                }
+                acc.push_site(
+                    pos,
+                    n_alleles,
+                    rb,
+                    ab,
+                    ac,
+                    site_called,
+                    site_het,
+                    site_hr,
+                    site_ha,
+                );
+                n_records += 1;
+                Ok(())
+            },
+        )?;
+        acc.finish(
+            q.region.start,
+            q.region.end,
+            options.callable,
+            excluded,
+            masked,
+            n_records,
+        )
+    }
+
+    /// Stream per-site allele counts for `K >= 2` disjoint populations in one pass.
+    pub fn multi_pop_counts(
+        &self,
+        contig: &str,
+        region: Region,
+        populations: &[&[&str]],
+        filter: Filter,
+        options: BcfOptions<'_>,
+        mut emit: impl FnMut(u64, &[Counts]),
+    ) -> Result<usize> {
+        let pop_map = resolve_population_map(&self.samples, populations)?;
+        let n_pops = populations.len();
+        let mut counts = vec![Counts::default(); n_pops];
+        let mut emitted = 0usize;
+        self.scan_records(
+            contig,
+            region,
+            filter,
+            options,
+            |pos, n_alleles, _rb, _ab, calls, ploidy| {
+                counts.fill(Counts::default());
+                for (s, &p_idx) in pop_map.iter().enumerate() {
+                    if p_idx != usize::MAX {
+                        counts[p_idx].add_scalar(
+                            &calls[s * ploidy..(s + 1) * ploidy],
+                            ploidy,
+                            n_alleles,
+                        )?;
+                    }
+                }
+                emit(pos, &counts);
+                emitted += 1;
+                Ok(())
+            },
+        )?;
+        Ok(emitted)
+    }
+
+    /// Compute windowed π, Dxy, and Hudson's FST for two disjoint populations in one pass.
+    pub fn scan_windows(
+        &self,
+        q: &Query<'_>,
+        options: BcfOptions<'_>,
+        emit: impl FnMut(Window),
+    ) -> Result<usize> {
+        let mut windows = Windows::with_mask(q.region, options.callable, emit)?;
+        let mut push_err = None;
+        let emitted = self.multi_pop_counts(
+            q.contig,
+            q.region,
+            &[q.populations[0], q.populations[1]],
+            q.filter,
+            options,
+            |pos, counts| {
+                if push_err.is_none()
+                    && let Err(e) = windows.push(pos, [counts[0], counts[1]])
+                {
+                    push_err = Some(e);
+                }
+            },
+        )?;
+        if let Some(e) = push_err {
+            return Err(e);
+        }
+        windows.finish();
+        Ok(emitted)
+    }
+}

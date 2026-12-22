@@ -1,0 +1,433 @@
+//! Linkage disequilibrium (Rogers & Huff 2008) over diploid genotype dosages.
+use crate::{Result, dot_f64};
+
+fn validate_dosages(dosages: &[i8], n_variants: usize, n_samples: usize) -> Result<()> {
+    let expected = n_variants
+        .checked_mul(n_samples)
+        .ok_or("dosage shape overflow")?;
+    if dosages.len() != expected {
+        return Err("invalid dosage matrix shape".into());
+    }
+    Ok(())
+}
+
+/// Pre-center and L2-normalize complete rows so pairwise correlations reduce to dot products.
+fn normalize_complete_rows(
+    dosages: &[i8],
+    n_variants: usize,
+    n_samples: usize,
+) -> (Vec<bool>, Vec<f64>, Vec<bool>) {
+    let complete: Vec<bool> = dosages
+        .chunks_exact(n_samples)
+        .map(|row| row.iter().all(|&x| x >= 0))
+        .collect();
+    let mut normalized = vec![0.0f64; n_variants * n_samples];
+    let mut valid_norm = vec![false; n_variants];
+    let inv_n = if n_samples > 0 {
+        1.0 / (n_samples as f64)
+    } else {
+        0.0
+    };
+    for i in 0..n_variants {
+        if !complete[i] || n_samples < 2 {
+            continue;
+        }
+        let src = &dosages[i * n_samples..(i + 1) * n_samples];
+        let dst = &mut normalized[i * n_samples..(i + 1) * n_samples];
+        let mean: f64 = src.iter().map(|&x| x as f64).sum::<f64>() * inv_n;
+        let mut ss = 0.0f64;
+        for (d, &x) in dst.iter_mut().zip(src) {
+            let v = x as f64 - mean;
+            *d = v;
+            ss += v * v;
+        }
+        if ss > 0.0 {
+            let inv_norm = 1.0 / ss.sqrt();
+            for d in dst.iter_mut() {
+                *d *= inv_norm;
+            }
+            valid_norm[i] = true;
+        }
+    }
+    (complete, normalized, valid_norm)
+}
+
+#[inline]
+fn pair_corrcoef(a: &[i8], b: &[i8], a_complete: bool, b_complete: bool) -> f64 {
+    // Branchless i32 accumulation over 8-byte chunks for exact NEON/SSE2 vectorization.
+    let mut n = 0i64;
+    let mut sx = 0i64;
+    let mut sy = 0i64;
+    let mut sxx = 0i64;
+    let mut syy = 0i64;
+    let mut sxy = 0i64;
+    if a_complete && b_complete {
+        n = a.len() as i64;
+        let (ac, at) = a.as_chunks::<8>();
+        let (bc, bt) = b.as_chunks::<8>();
+        let mut sxv = [0i32; 8];
+        let mut syv = [0i32; 8];
+        let mut sxxv = [0i32; 8];
+        let mut syyv = [0i32; 8];
+        let mut sxyv = [0i32; 8];
+        for (x, y) in ac.iter().zip(bc) {
+            for k in 0..8 {
+                let xi = i32::from(x[k]);
+                let yi = i32::from(y[k]);
+                sxv[k] += xi;
+                syv[k] += yi;
+                sxxv[k] += xi * xi;
+                syyv[k] += yi * yi;
+                sxyv[k] += xi * yi;
+            }
+        }
+        for k in 0..8 {
+            sx += i64::from(sxv[k]);
+            sy += i64::from(syv[k]);
+            sxx += i64::from(sxxv[k]);
+            syy += i64::from(syyv[k]);
+            sxy += i64::from(sxyv[k]);
+        }
+        for (&x, &y) in at.iter().zip(bt) {
+            let xi = i64::from(x);
+            let yi = i64::from(y);
+            sx += xi;
+            sy += yi;
+            sxx += xi * xi;
+            syy += yi * yi;
+            sxy += xi * yi;
+        }
+    } else {
+        let (ac, at) = a.as_chunks::<8>();
+        let (bc, bt) = b.as_chunks::<8>();
+        let mut nv = [0i32; 8];
+        let mut sxv = [0i32; 8];
+        let mut syv = [0i32; 8];
+        let mut sxxv = [0i32; 8];
+        let mut syyv = [0i32; 8];
+        let mut sxyv = [0i32; 8];
+        for (x, y) in ac.iter().zip(bc) {
+            for k in 0..8 {
+                let ok = i32::from((x[k] | y[k]) >= 0);
+                let xi = i32::from(x[k]) * ok;
+                let yi = i32::from(y[k]) * ok;
+                nv[k] += ok;
+                sxv[k] += xi;
+                syv[k] += yi;
+                sxxv[k] += xi * xi;
+                syyv[k] += yi * yi;
+                sxyv[k] += xi * yi;
+            }
+        }
+        for k in 0..8 {
+            n += i64::from(nv[k]);
+            sx += i64::from(sxv[k]);
+            sy += i64::from(syv[k]);
+            sxx += i64::from(sxxv[k]);
+            syy += i64::from(syyv[k]);
+            sxy += i64::from(sxyv[k]);
+        }
+        for (&x, &y) in at.iter().zip(bt) {
+            if x >= 0 && y >= 0 {
+                let xi = i64::from(x);
+                let yi = i64::from(y);
+                n += 1;
+                sx += xi;
+                sy += yi;
+                sxx += xi * xi;
+                syy += yi * yi;
+                sxy += xi * yi;
+            }
+        }
+    }
+    if n < 2 {
+        return f64::NAN;
+    }
+    let cov = (n * sxy - sx * sy) as f64;
+    let vx = (n * sxx - sx * sx) as f64;
+    let vy = (n * syy - sy * sy) as f64;
+    if vx <= 0.0 || vy <= 0.0 {
+        return f64::NAN;
+    }
+    (cov / (vx * vy).sqrt()).clamp(-1.0, 1.0)
+}
+
+/// Optional 64-sample bitboard per variant row (`[valid, het, hom2]`) for exact,
+/// branchless missing-aware Rogers & Huff `r` over diploid dosages (`0, 1, 2, <0`).
+struct DosageBitboards {
+    words: usize,
+    /// Row-major `(n_variants, words)` triples `[valid, het, hom2]`.
+    data: Vec<[u64; 3]>,
+}
+
+impl DosageBitboards {
+    fn try_pack(dosages: &[i8], n_variants: usize, n_samples: usize) -> Option<Self> {
+        let words = n_samples.div_ceil(64);
+        let mut data = vec![[0u64; 3]; n_variants * words];
+        for v in 0..n_variants {
+            let row = &dosages[v * n_samples..(v + 1) * n_samples];
+            let dst = &mut data[v * words..(v + 1) * words];
+            for (wi, chunk) in row.chunks(64).enumerate() {
+                let mut valid = 0u64;
+                let mut het = 0u64;
+                let mut hom2 = 0u64;
+                for (bit_i, &g) in chunk.iter().enumerate() {
+                    if g > 2 {
+                        return None;
+                    }
+                    let bit = 1u64 << bit_i;
+                    if g >= 0 {
+                        valid |= bit;
+                        if g == 1 {
+                            het |= bit;
+                        } else if g == 2 {
+                            hom2 |= bit;
+                        }
+                    }
+                }
+                dst[wi] = [valid, het, hom2];
+            }
+        }
+        Some(Self { words, data })
+    }
+
+    #[inline]
+    fn row(&self, v: usize) -> &[[u64; 3]] {
+        let start = v * self.words;
+        &self.data[start..start + self.words]
+    }
+
+    #[inline]
+    fn pair_r(&self, i: usize, j: usize) -> f64 {
+        let mut n = 0i64;
+        let mut sx = 0i64;
+        let mut sy = 0i64;
+        let mut sxx = 0i64;
+        let mut syy = 0i64;
+        let mut sxy = 0i64;
+        for (&[vi, h1i, h2i], &[vj, h1j, h2j]) in self.row(i).iter().zip(self.row(j)) {
+            let both = vi & vj;
+            let a1 = h1i & both;
+            let a2 = h2i & both;
+            let b1 = h1j & both;
+            let b2 = h2j & both;
+            let c_a1 = a1.count_ones() as i64;
+            let c_a2 = a2.count_ones() as i64;
+            let c_b1 = b1.count_ones() as i64;
+            let c_b2 = b2.count_ones() as i64;
+            n += both.count_ones() as i64;
+            sx += c_a1 + 2 * c_a2;
+            sy += c_b1 + 2 * c_b2;
+            sxx += c_a1 + 4 * c_a2;
+            syy += c_b1 + 4 * c_b2;
+            sxy += (a1 & b1).count_ones() as i64
+                + 2 * ((a1 & b2).count_ones() as i64 + (a2 & b1).count_ones() as i64)
+                + 4 * (a2 & b2).count_ones() as i64;
+        }
+        if n < 2 {
+            return f64::NAN;
+        }
+        let cov = (n * sxy - sx * sy) as f64;
+        let vx = (n * sxx - sx * sx) as f64;
+        let vy = (n * syy - sy * sy) as f64;
+        if vx <= 0.0 || vy <= 0.0 {
+            return f64::NAN;
+        }
+        (cov / (vx * vy).sqrt()).clamp(-1.0, 1.0)
+    }
+}
+
+/// Pairwise Rogers & Huff `r` in condensed upper-triangle order (`i < j`).
+/// Dosages are `0, 1, 2` with negative values treated as missing.
+pub fn rogers_huff_r(dosages: &[i8], n_variants: usize, n_samples: usize) -> Result<Vec<f64>> {
+    validate_dosages(dosages, n_variants, n_samples)?;
+    let (complete, normalized, valid_norm) =
+        normalize_complete_rows(dosages, n_variants, n_samples);
+    let pairs = n_variants.saturating_mul(n_variants.saturating_sub(1)) / 2;
+    if pairs == 0 {
+        return Ok(Vec::new());
+    }
+    let has_missing = complete.iter().any(|&c| !c);
+    let bitboards = if has_missing && n_variants >= 16 {
+        DosageBitboards::try_pack(dosages, n_variants, n_samples)
+    } else {
+        None
+    };
+    let row_fn = |i: usize| -> Vec<f64> {
+        let ri = &dosages[i * n_samples..(i + 1) * n_samples];
+        let ni = &normalized[i * n_samples..(i + 1) * n_samples];
+        let mut row = Vec::with_capacity(n_variants - i - 1);
+        for j in (i + 1)..n_variants {
+            if complete[i] && complete[j] {
+                if valid_norm[i] && valid_norm[j] {
+                    let nj = &normalized[j * n_samples..(j + 1) * n_samples];
+                    row.push(dot_f64(ni, nj).clamp(-1.0, 1.0));
+                } else {
+                    row.push(f64::NAN);
+                }
+            } else if let Some(ref bb) = bitboards {
+                row.push(bb.pair_r(i, j));
+            } else {
+                let rj = &dosages[j * n_samples..(j + 1) * n_samples];
+                row.push(pair_corrcoef(ri, rj, complete[i], complete[j]));
+            }
+        }
+        row
+    };
+    #[cfg(feature = "vcz")]
+    if n_variants >= 128 {
+        use rayon::prelude::*;
+        let rows: Vec<Vec<f64>> = (0..n_variants - 1).into_par_iter().map(row_fn).collect();
+        return Ok(rows.into_iter().flatten().collect());
+    }
+    let mut out = Vec::with_capacity(pairs);
+    for i in 0..n_variants - 1 {
+        out.extend(row_fn(i));
+    }
+    Ok(out)
+}
+
+/// Cross-matrix Rogers & Huff `r` of shape `(n_a, n_b)` in row-major order.
+pub fn rogers_huff_r_between(
+    a: &[i8],
+    b: &[i8],
+    n_a: usize,
+    n_b: usize,
+    n_samples: usize,
+) -> Result<Vec<f64>> {
+    validate_dosages(a, n_a, n_samples)?;
+    validate_dosages(b, n_b, n_samples)?;
+    let (ca, na, va) = normalize_complete_rows(a, n_a, n_samples);
+    let (cb, nb, vb) = normalize_complete_rows(b, n_b, n_samples);
+    let mut out = vec![0.0f64; n_a * n_b];
+    let fill_row = |i: usize, dst: &mut [f64]| {
+        let ri = &a[i * n_samples..(i + 1) * n_samples];
+        let ni = &na[i * n_samples..(i + 1) * n_samples];
+        for (j, slot) in dst.iter_mut().enumerate() {
+            if ca[i] && cb[j] {
+                *slot = if va[i] && vb[j] {
+                    let nj = &nb[j * n_samples..(j + 1) * n_samples];
+                    dot_f64(ni, nj).clamp(-1.0, 1.0)
+                } else {
+                    f64::NAN
+                };
+            } else {
+                let rj = &b[j * n_samples..(j + 1) * n_samples];
+                *slot = pair_corrcoef(ri, rj, ca[i], cb[j]);
+            }
+        }
+    };
+    #[cfg(feature = "vcz")]
+    if n_a * n_b >= 4096 {
+        use rayon::prelude::*;
+        out.par_chunks_mut(n_b)
+            .enumerate()
+            .for_each(|(i, row)| fill_row(i, row));
+        return Ok(out);
+    }
+    for (i, row) in out.chunks_mut(n_b).enumerate() {
+        fill_row(i, row);
+    }
+    Ok(out)
+}
+
+/// A variant pair within the bounded physical distance window passing `min_r2`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LdPair {
+    pub i: usize,
+    pub j: usize,
+    pub distance: u64,
+    pub r: f64,
+}
+
+/// Compute Rogers & Huff `r` for all pairs `(i, j)` with `positions[j] - positions[i] <= max_distance`
+/// and `r * r >= min_r2`. Positions must be sorted ascending.
+pub fn bounded_ld(
+    dosages: &[i8],
+    positions: &[u64],
+    n_samples: usize,
+    max_distance: u64,
+    min_r2: f64,
+) -> Result<Vec<LdPair>> {
+    let n_variants = positions.len();
+    validate_dosages(dosages, n_variants, n_samples)?;
+    if positions.windows(2).any(|w| w[1] < w[0]) {
+        return Err("positions must be sorted ascending".into());
+    }
+    let complete: Vec<bool> = dosages
+        .chunks_exact(n_samples)
+        .map(|row| row.iter().all(|&x| x >= 0))
+        .collect();
+    let mut out = Vec::new();
+    for i in 0..n_variants {
+        let ri = &dosages[i * n_samples..(i + 1) * n_samples];
+        let pi = positions[i];
+        for j in (i + 1)..n_variants {
+            let distance = positions[j] - pi;
+            if distance > max_distance {
+                break;
+            }
+            let rj = &dosages[j * n_samples..(j + 1) * n_samples];
+            let r = pair_corrcoef(ri, rj, complete[i], complete[j]);
+            if r.is_finite() && r * r >= min_r2 {
+                out.push(LdPair { i, j, distance, r });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Greedy windowed LD pruning matching `scikit-allel.locate_unlinked`.
+/// Returns a boolean mask where `true` marks retained variants in approximate
+/// linkage equilibrium (`r^2 <= threshold`).
+pub fn locate_unlinked(
+    dosages: &[i8],
+    n_variants: usize,
+    n_samples: usize,
+    size: usize,
+    step: usize,
+    threshold: f64,
+) -> Result<Vec<bool>> {
+    validate_dosages(dosages, n_variants, n_samples)?;
+    if size == 0 || step == 0 {
+        return Err("window size and step must be positive".into());
+    }
+    let (complete, normalized, valid_norm) =
+        normalize_complete_rows(dosages, n_variants, n_samples);
+    let mut keep = vec![true; n_variants];
+    let mut start = 0usize;
+    while start < n_variants {
+        let stop = (start + size).min(n_variants);
+        for i in start..stop {
+            if !keep[i] {
+                continue;
+            }
+            let ri = &dosages[i * n_samples..(i + 1) * n_samples];
+            let ni = &normalized[i * n_samples..(i + 1) * n_samples];
+            for j in (i + 1)..stop {
+                if !keep[j] {
+                    continue;
+                }
+                let r = if complete[i] && complete[j] {
+                    if valid_norm[i] && valid_norm[j] {
+                        let nj = &normalized[j * n_samples..(j + 1) * n_samples];
+                        dot_f64(ni, nj)
+                    } else {
+                        f64::NAN
+                    }
+                } else {
+                    let rj = &dosages[j * n_samples..(j + 1) * n_samples];
+                    pair_corrcoef(ri, rj, complete[i], complete[j])
+                };
+                if r.is_finite() && r * r > threshold {
+                    keep[j] = false;
+                }
+            }
+        }
+        if stop == n_variants {
+            break;
+        }
+        start += step;
+    }
+    Ok(keep)
+}

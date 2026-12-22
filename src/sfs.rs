@@ -1,0 +1,614 @@
+//! Site frequency spectra, Watterson's theta, Tajima's D, and block jackknife.
+use crate::{Callable, Counts, Result};
+
+/// Unfolded site frequency spectrum from derived allele counts.
+/// Entry `k` is the number of sites with `k` derived alleles.
+pub fn sfs(dac: &[u64], n: Option<usize>) -> Result<Vec<u64>> {
+    let n = match n {
+        Some(n) => n,
+        None => dac.iter().copied().max().unwrap_or(0) as usize,
+    };
+    let mut out = vec![0u64; n + 1];
+    for &d in dac {
+        let k = usize::try_from(d).map_err(|_| "derived allele count overflow")?;
+        if k > n {
+            return Err("derived allele count exceeds n".into());
+        }
+        out[k] += 1;
+    }
+    Ok(out)
+}
+
+/// Folded site frequency spectrum from biallelic `[ref, alt]` allele counts.
+/// Entry `k` is the number of sites with minor allele count `k`.
+pub fn sfs_folded(ac: &[[u64; 2]], n: Option<usize>) -> Result<Vec<u64>> {
+    let n = match n {
+        Some(n) => n,
+        None => ac
+            .iter()
+            .map(|&[r, a]| r.saturating_add(a))
+            .max()
+            .unwrap_or(0) as usize,
+    };
+    let mut out = vec![0u64; n / 2 + 1];
+    for &[r, a] in ac {
+        if r.saturating_add(a) > n as u64 {
+            return Err("allele count sum exceeds n".into());
+        }
+        let mac = r.min(a) as usize;
+        out[mac] += 1;
+    }
+    Ok(out)
+}
+
+/// Scaled unfolded site frequency spectrum (`sfs[k] * k`).
+pub fn sfs_scaled(dac: &[u64], n: Option<usize>) -> Result<Vec<f64>> {
+    Ok(sfs(dac, n)?
+        .into_iter()
+        .enumerate()
+        .map(|(k, v)| (v as f64) * (k as f64))
+        .collect())
+}
+
+/// Scaled folded site frequency spectrum matching `scikit-allel.sfs_folded_scaled`
+/// (`sfs_folded[k] * k * (n - k) / n`).
+pub fn sfs_folded_scaled(ac: &[[u64; 2]], n: Option<usize>) -> Result<Vec<f64>> {
+    let n = match n {
+        Some(n) => n,
+        None => ac
+            .iter()
+            .map(|&[r, a]| r.saturating_add(a))
+            .max()
+            .unwrap_or(0) as usize,
+    };
+    let folded = sfs_folded(ac, Some(n))?;
+    let nf = n as f64;
+    Ok(folded
+        .into_iter()
+        .enumerate()
+        .map(|(k, v)| {
+            if n == 0 {
+                0.0
+            } else {
+                let kf = k as f64;
+                (v as f64) * (kf * (nf - kf) / nf)
+            }
+        })
+        .collect())
+}
+
+/// Harmonic sums `a1 = sum_{i=1}^{n-1} 1/i` and `a2 = sum_{i=1}^{n-1} 1/i^2`.
+pub(crate) fn harmonic_sums(n: u64) -> (f64, f64) {
+    let mut a1 = 0.0f64;
+    let mut a2 = 0.0f64;
+    for i in 1..n {
+        let inv = 1.0 / (i as f64);
+        a1 += inv;
+        a2 += inv * inv;
+    }
+    (a1, a2)
+}
+
+/// True if at least two distinct alleles have non-zero count.
+#[inline]
+pub fn is_segregating(c: &Counts) -> bool {
+    let mut nonzero = 0u8;
+    for &x in &c.alleles {
+        nonzero += u8::from(x > 0);
+    }
+    nonzero >= 2
+}
+
+/// Watterson's theta per base over the inclusive interval `[start, stop]`.
+/// Positions must be sorted ascending and aligned with `counts`.
+pub fn watterson_theta(
+    positions: &[u64],
+    counts: &[Counts],
+    start: u64,
+    stop: u64,
+    callable: Callable<'_>,
+) -> Result<f64> {
+    callable.validate()?;
+    if positions.len() != counts.len() || start == 0 || stop < start {
+        return Err("invalid positions, counts, or interval".into());
+    }
+    let mut seg = 0u64;
+    let mut max_n = 0u64;
+    let mut prev = 0u64;
+    for (&pos, c) in positions.iter().zip(counts) {
+        if pos < prev {
+            return Err("positions must be sorted ascending".into());
+        }
+        prev = pos;
+        if pos < start || pos > stop || !callable.contains(pos) {
+            continue;
+        }
+        if is_segregating(c) {
+            seg += 1;
+        }
+        max_n = max_n.max(c.called());
+    }
+    let accessible = match callable {
+        Callable::All => stop - start + 1,
+        Callable::Intervals(ranges) => ranges[ranges.partition_point(|&(_, b)| b < start)..]
+            .iter()
+            .take_while(|&&(a, _)| a <= stop)
+            .map(|&(a, b)| b.min(stop) - a.max(start) + 1)
+            .sum(),
+    };
+    if max_n < 2 || accessible == 0 {
+        return Ok(f64::NAN);
+    }
+    let (a1, _) = harmonic_sums(max_n);
+    Ok((seg as f64 / a1) / (accessible as f64))
+}
+
+#[inline]
+fn tajima_from_sums(seg: u64, pi_sum: f64, n: u64, min_sites: usize) -> f64 {
+    if (seg as usize) < min_sites || n < 2 {
+        return f64::NAN;
+    }
+    let (a1, a2) = harmonic_sums(n);
+    let nf = n as f64;
+    let sf = seg as f64;
+    let theta_w = sf / a1;
+    let d = pi_sum - theta_w;
+    let b1 = (nf + 1.0) / (3.0 * (nf - 1.0));
+    let b2 = 2.0 * (nf * nf + nf + 3.0) / (9.0 * nf * (nf - 1.0));
+    let c1 = b1 - (1.0 / a1);
+    let c2 = b2 - ((nf + 2.0) / (a1 * nf)) + (a2 / (a1 * a1));
+    let e1 = c1 / a1;
+    let e2 = c2 / (a1 * a1 + a2);
+    let denom = (e1 * sf + e2 * sf * (sf - 1.0)).sqrt();
+    if denom == 0.0 { f64::NAN } else { d / denom }
+}
+
+/// Tajima's D over a slice of per-site allele counts (matching `scikit-allel.tajima_d`).
+pub fn tajima_d(counts: &[Counts], min_sites: usize) -> f64 {
+    let mut seg = 0u64;
+    let mut pi_sum = 0.0f64;
+    let mut max_n = 0u64;
+    for c in counts {
+        if is_segregating(c) {
+            seg += 1;
+        }
+        if let Some(p) = c.within() {
+            pi_sum += p;
+        }
+        max_n = max_n.max(c.called());
+    }
+    tajima_from_sums(seg, pi_sum, max_n, min_sites)
+}
+
+/// Moving-window Tajima's D using prefix sums and cached harmonic constants.
+pub fn moving_tajima_d(
+    counts: &[Counts],
+    size: usize,
+    step: usize,
+    min_sites: usize,
+) -> Result<Vec<f64>> {
+    if size == 0 || step == 0 {
+        return Err("window size and step must be positive".into());
+    }
+    let m = counts.len();
+    if m < size {
+        return Ok(Vec::new());
+    }
+    let mut pref_seg = Vec::with_capacity(m + 1);
+    let mut pref_pi = Vec::with_capacity(m + 1);
+    let mut ns = Vec::with_capacity(m);
+    pref_seg.push(0u64);
+    pref_pi.push(0.0f64);
+    let mut s_acc = 0u64;
+    let mut p_acc = 0.0f64;
+    for c in counts {
+        if is_segregating(c) {
+            s_acc += 1;
+        }
+        if let Some(p) = c.within() {
+            p_acc += p;
+        }
+        pref_seg.push(s_acc);
+        pref_pi.push(p_acc);
+        ns.push(c.called());
+    }
+    let mut out = Vec::with_capacity((m - size) / step + 1);
+    let mut cache: std::collections::HashMap<u64, (f64, f64)> = std::collections::HashMap::new();
+    let mut start = 0usize;
+    while start + size <= m {
+        let stop = start + size;
+        let seg = pref_seg[stop] - pref_seg[start];
+        let pi_sum = pref_pi[stop] - pref_pi[start];
+        let max_n = ns[start..stop].iter().copied().max().unwrap_or(0);
+        if (seg as usize) < min_sites || max_n < 2 {
+            out.push(f64::NAN);
+        } else {
+            let (a1, a2) = *cache.entry(max_n).or_insert_with(|| harmonic_sums(max_n));
+            let nf = max_n as f64;
+            let sf = seg as f64;
+            let d = pi_sum - sf / a1;
+            let b1 = (nf + 1.0) / (3.0 * (nf - 1.0));
+            let b2 = 2.0 * (nf * nf + nf + 3.0) / (9.0 * nf * (nf - 1.0));
+            let c1 = b1 - (1.0 / a1);
+            let c2 = b2 - ((nf + 2.0) / (a1 * nf)) + (a2 / (a1 * a1));
+            let e1 = c1 / a1;
+            let e2 = c2 / (a1 * a1 + a2);
+            let denom = (e1 * sf + e2 * sf * (sf - 1.0)).sqrt();
+            out.push(if denom == 0.0 { f64::NAN } else { d / denom });
+        }
+        start += step;
+    }
+    Ok(out)
+}
+
+/// Summary of a delete-one block jackknife.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Jackknife {
+    pub estimate: f64,
+    pub mean: f64,
+    pub standard_error: f64,
+    pub bias: f64,
+    pub values: Vec<f64>,
+}
+
+fn summarize_jackknife(estimate: f64, values: Vec<f64>) -> Jackknife {
+    let g = values.len() as f64;
+    let mean = values.iter().sum::<f64>() / g;
+    let var = values.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>() * ((g - 1.0) / g);
+    let standard_error = var.sqrt();
+    let bias = (g - 1.0) * (mean - estimate);
+    Jackknife {
+        estimate,
+        mean,
+        standard_error,
+        bias,
+        values,
+    }
+}
+
+/// Delete-one jackknife on equal-weight block estimates.
+pub fn block_jackknife(block_values: &[f64]) -> Result<Jackknife> {
+    let g = block_values.len();
+    if g < 2 {
+        return Err("jackknife requires at least two blocks".into());
+    }
+    if block_values.iter().any(|v| !v.is_finite()) {
+        return Err("block estimates must be finite".into());
+    }
+    let total: f64 = block_values.iter().sum();
+    let estimate = total / g as f64;
+    let denom = (g - 1) as f64;
+    let values: Vec<f64> = block_values.iter().map(|&v| (total - v) / denom).collect();
+    let jk = summarize_jackknife(estimate, values);
+    Ok(jk)
+}
+
+/// Delete-one jackknife on a ratio of sums (e.g. Hudson's FST or Weir-Cockerham FST).
+pub fn block_jackknife_ratio(num: &[f64], den: &[f64]) -> Result<Jackknife> {
+    let g = num.len();
+    if g < 2 || den.len() != g {
+        return Err("ratio jackknife requires at least two aligned blocks".into());
+    }
+    let total_num: f64 = num.iter().sum();
+    let total_den: f64 = den.iter().sum();
+    if !total_num.is_finite() || !total_den.is_finite() || total_den == 0.0 {
+        return Err("invalid jackknife numerator or denominator sum".into());
+    }
+    let estimate = total_num / total_den;
+    let mut values = Vec::with_capacity(g);
+    for (&n, &d) in num.iter().zip(den) {
+        let ld = total_den - d;
+        if ld == 0.0 {
+            return Err("leave-one-out denominator is zero".into());
+        }
+        values.push((total_num - n) / ld);
+    }
+    let jk = summarize_jackknife(estimate, values);
+    Ok(jk)
+}
+
+/// 2D unfolded joint site frequency spectrum of shape `(n1 + 1, n2 + 1)` row-major.
+pub fn joint_sfs(
+    dac1: &[u64],
+    dac2: &[u64],
+    n1: Option<usize>,
+    n2: Option<usize>,
+) -> Result<(Vec<u64>, usize, usize)> {
+    if dac1.len() != dac2.len() {
+        return Err("derived allele count arrays must have equal length".into());
+    }
+    let n1 = match n1 {
+        Some(n) => n,
+        None => dac1.iter().copied().max().unwrap_or(0) as usize,
+    };
+    let n2 = match n2 {
+        Some(n) => n,
+        None => dac2.iter().copied().max().unwrap_or(0) as usize,
+    };
+    let cols = n2 + 1;
+    let mut out = vec![0u64; (n1 + 1) * cols];
+    for (&a, &b) in dac1.iter().zip(dac2) {
+        let i = a as usize;
+        let j = b as usize;
+        if i > n1 || j > n2 {
+            return Err("derived allele count exceeds n".into());
+        }
+        out[i * cols + j] += 1;
+    }
+    Ok((out, n1 + 1, cols))
+}
+
+/// 2D folded joint site frequency spectrum matching `scikit-allel.joint_sfs_folded`.
+/// Entry `(i, j)` is the count of sites with minor allele count `i` in population 1
+/// and `j` in population 2. Shape is `(n1 / 2 + 1, n2 / 2 + 1)` row-major.
+pub fn joint_sfs_folded(
+    ac1: &[[u64; 2]],
+    ac2: &[[u64; 2]],
+    n1: Option<usize>,
+    n2: Option<usize>,
+) -> Result<(Vec<u64>, usize, usize)> {
+    if ac1.len() != ac2.len() {
+        return Err("allele count arrays must have equal length".into());
+    }
+    let n1 = match n1 {
+        Some(n) => n,
+        None => ac1
+            .iter()
+            .map(|&[r, a]| r.saturating_add(a))
+            .max()
+            .unwrap_or(0) as usize,
+    };
+    let n2 = match n2 {
+        Some(n) => n,
+        None => ac2
+            .iter()
+            .map(|&[r, a]| r.saturating_add(a))
+            .max()
+            .unwrap_or(0) as usize,
+    };
+    let rows = n1 / 2 + 1;
+    let cols = n2 / 2 + 1;
+    let mut out = vec![0u64; rows * cols];
+    for (&[r1, a1], &[r2, a2]) in ac1.iter().zip(ac2) {
+        if r1.saturating_add(a1) > n1 as u64 || r2.saturating_add(a2) > n2 as u64 {
+            return Err("allele count sum exceeds n".into());
+        }
+        let mac1 = r1.min(a1) as usize;
+        let mac2 = r2.min(a2) as usize;
+        out[mac1 * cols + mac2] += 1;
+    }
+    Ok((out, rows, cols))
+}
+
+/// Scaled 2D unfolded joint SFS (`s[i, j] * i * j`).
+pub fn joint_sfs_scaled(
+    dac1: &[u64],
+    dac2: &[u64],
+    n1: Option<usize>,
+    n2: Option<usize>,
+) -> Result<(Vec<u64>, usize, usize)> {
+    let (mut s, rows, cols) = joint_sfs(dac1, dac2, n1, n2)?;
+    for i in 0..rows {
+        for j in 0..cols {
+            s[i * cols + j] = s[i * cols + j].saturating_mul((i * j) as u64);
+        }
+    }
+    Ok((s, rows, cols))
+}
+
+/// Scaled 2D folded joint SFS (`s[i, j] * i * j * (n1 - i) * (n2 - j)`).
+pub fn joint_sfs_folded_scaled(
+    ac1: &[[u64; 2]],
+    ac2: &[[u64; 2]],
+    n1: Option<usize>,
+    n2: Option<usize>,
+) -> Result<(Vec<u64>, usize, usize)> {
+    let n1 = match n1 {
+        Some(n) => n,
+        None => ac1
+            .iter()
+            .map(|&[r, a]| r.saturating_add(a))
+            .max()
+            .unwrap_or(0) as usize,
+    };
+    let n2 = match n2 {
+        Some(n) => n,
+        None => ac2
+            .iter()
+            .map(|&[r, a]| r.saturating_add(a))
+            .max()
+            .unwrap_or(0) as usize,
+    };
+    let (mut s, rows, cols) = joint_sfs_folded(ac1, ac2, Some(n1), Some(n2))?;
+    for i in 0..rows {
+        for j in 0..cols {
+            let scale = (i * j * (n1 - i) * (n2 - j)) as u64;
+            s[i * cols + j] = s[i * cols + j].saturating_mul(scale);
+        }
+    }
+    Ok((s, rows, cols))
+}
+
+/// Helper computing harmonic sums `(a_n, b_n)` up to `k = 1..=n-1`.
+#[inline]
+pub(crate) fn harmonic_ab(n: usize) -> (f64, f64) {
+    let mut a = 0.0f64;
+    let mut b = 0.0f64;
+    for k in 1..n {
+        let inv = 1.0 / (k as f64);
+        a += inv;
+        b += inv * inv;
+    }
+    (a, b)
+}
+
+/// Fay & Wu's `H` (2000) and Zeng et al. (2006) normalized `H` from unfolded derived allele counts.
+///
+/// Returns `NaN` when `n < 2` or there are no segregating sites (`0 < dac < n`).
+/// When `normed == true`, divides by the square root of the Zeng et al. (2006) Eq. (5) variance.
+pub fn fay_wu_h(dac: &[u64], n: usize, normed: bool) -> Result<f64> {
+    if n < 2 {
+        return Ok(f64::NAN);
+    }
+    let nf = n as f64;
+    let denom = nf * (nf - 1.0);
+    let mut theta_pi = 0.0f64;
+    let mut theta_h = 0.0f64;
+    let mut seg = 0u64;
+    for &c in dac {
+        let ci = c as usize;
+        if ci > n {
+            return Err("derived allele count exceeds n".into());
+        }
+        if ci > 0 && ci < n {
+            let cf = ci as f64;
+            theta_pi += 2.0 * cf * (nf - cf);
+            theta_h += 2.0 * cf * cf;
+            seg += 1;
+        }
+    }
+    if seg == 0 {
+        return Ok(f64::NAN);
+    }
+    theta_pi /= denom;
+    theta_h /= denom;
+    let h = theta_pi - theta_h;
+    if !normed {
+        return Ok(h);
+    }
+    let (a_n, b_n) = harmonic_ab(n);
+    let b_np1 = b_n + 1.0 / (nf * nf);
+    let s = seg as f64;
+    let theta_w = s / a_n;
+    let theta_2 = s * (s - 1.0) / (a_n * a_n + b_n);
+    let var = ((nf - 2.0) / (6.0 * (nf - 1.0))) * theta_w
+        + (18.0 * nf * nf * (3.0 * nf + 2.0) * b_np1
+            - (88.0 * nf * nf * nf + 9.0 * nf * nf - 13.0 * nf + 6.0))
+            / (9.0 * nf * (nf - 1.0) * (nf - 1.0))
+            * theta_2;
+    if var <= 0.0 || !var.is_finite() {
+        Ok(f64::NAN)
+    } else {
+        Ok(h / var.sqrt())
+    }
+}
+
+/// Fu & Li's `D` (1993, with outgroup / unfolded derived singletons `dac == 1`).
+///
+/// Returns `NaN` when `n < 3` or there are no segregating sites.
+pub fn fu_li_d(dac: &[u64], n: usize) -> Result<f64> {
+    if n < 3 {
+        return Ok(f64::NAN);
+    }
+    let mut seg = 0u64;
+    let mut singletons = 0u64;
+    for &c in dac {
+        let ci = c as usize;
+        if ci > n {
+            return Err("derived allele count exceeds n".into());
+        }
+        if ci > 0 && ci < n {
+            seg += 1;
+            if ci == 1 {
+                singletons += 1;
+            }
+        }
+    }
+    if seg == 0 {
+        return Ok(f64::NAN);
+    }
+    let nf = n as f64;
+    let (a_n, b_n) = harmonic_ab(n);
+    let c_n = 2.0 * (nf * a_n - 2.0 * (nf - 1.0)) / ((nf - 1.0) * (nf - 2.0));
+    let v_d = 1.0 + (a_n * a_n / (b_n + a_n * a_n)) * (c_n - (nf + 1.0) / (nf - 1.0));
+    let u_d = a_n - 1.0 - v_d;
+    let s = seg as f64;
+    let var = u_d * s + v_d * s * s;
+    if var <= 0.0 || !var.is_finite() {
+        return Ok(f64::NAN);
+    }
+    Ok((s - a_n * (singletons as f64)) / var.sqrt())
+}
+
+/// Fu & Li's `F` (1993, with outgroup / unfolded derived singletons `dac == 1`).
+///
+/// Returns `NaN` when `n < 3` or there are no segregating sites.
+pub fn fu_li_f(dac: &[u64], n: usize) -> Result<f64> {
+    if n < 3 {
+        return Ok(f64::NAN);
+    }
+    let nf = n as f64;
+    let mut seg = 0u64;
+    let mut singletons = 0u64;
+    let mut pi_num = 0.0f64;
+    for &c in dac {
+        let ci = c as usize;
+        if ci > n {
+            return Err("derived allele count exceeds n".into());
+        }
+        if ci > 0 && ci < n {
+            seg += 1;
+            if ci == 1 {
+                singletons += 1;
+            }
+            let cf = ci as f64;
+            pi_num += 2.0 * cf * (nf - cf);
+        }
+    }
+    if seg == 0 {
+        return Ok(f64::NAN);
+    }
+    let pi = pi_num / (nf * (nf - 1.0));
+    let (a_n, b_n) = harmonic_ab(n);
+    let a_np1 = a_n + 1.0 / nf;
+    let c_n = 2.0 * (nf * a_n - 2.0 * (nf - 1.0)) / ((nf - 1.0) * (nf - 2.0));
+    let v_f = (c_n + 2.0 * (nf * nf + nf + 3.0) / (9.0 * nf * (nf - 1.0)) - 2.0 / (nf - 1.0))
+        / (a_n * a_n + b_n);
+    let u_f = (1.0 + (nf + 1.0) / (3.0 * (nf - 1.0))
+        - 4.0 * (nf + 1.0) / ((nf - 1.0) * (nf - 1.0)) * (a_np1 - 2.0 * nf / (nf + 1.0)))
+        / a_n
+        - v_f;
+    let s = seg as f64;
+    let var = u_f * s + v_f * s * s;
+    if var <= 0.0 || !var.is_finite() {
+        return Ok(f64::NAN);
+    }
+    Ok((pi - (singletons as f64)) / var.sqrt())
+}
+
+/// Physical-coordinate windowed Watterson's θ across `[start, end]` inclusive.
+/// Returns `(win_start, win_end, theta_w)` for each non-overlapping window.
+pub fn windowed_watterson_theta(
+    positions: &[u64],
+    counts: &[Counts],
+    start: u64,
+    end: u64,
+    width: u64,
+    callable: Callable<'_>,
+) -> Result<Vec<(u64, u64, f64)>> {
+    callable.validate()?;
+    if positions.len() != counts.len() || start == 0 || end < start || width == 0 {
+        return Err("invalid windowed_watterson_theta arguments".into());
+    }
+    let mut out = Vec::new();
+    let mut w_start = start;
+    let mut lo = positions.partition_point(|&p| p < start);
+    while w_start <= end {
+        let w_end = w_start.saturating_add(width - 1).min(end);
+        let hi = lo + positions[lo..].partition_point(|&p| p <= w_end);
+        let theta = watterson_theta(
+            &positions[lo..hi],
+            &counts[lo..hi],
+            w_start,
+            w_end,
+            callable,
+        )?;
+        out.push((w_start, w_end, theta));
+        lo = hi;
+        if w_end == end {
+            break;
+        }
+        w_start = w_end + 1;
+    }
+    Ok(out)
+}

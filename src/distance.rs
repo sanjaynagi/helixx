@@ -1,0 +1,522 @@
+//! Pairwise distance calculations between samples, haplotypes, or populations.
+use crate::{Counts, Result, bitboard::DiploidBitboards, symmetric_gram};
+
+/// Distance metric for `pairwise_distance`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Metric {
+    /// Manhattan / L1 distance (`sum |x_i - y_i|`).
+    Cityblock,
+    /// Euclidean / L2 distance (`sqrt(sum (x_i - y_i)^2)`).
+    Euclidean,
+    /// Squared Euclidean distance (`sum (x_i - y_i)^2`).
+    SqEuclidean,
+    /// Fraction of differing coordinates (`count(x_i != y_i) / n_variants`).
+    Hamming,
+    /// Missing-aware mean allelic difference across jointly non-negative sites,
+    /// normalized by `ploidy` (`sum |x_i - y_i| / (ploidy * n_called)`).
+    GeneticDistance { ploidy: u8 },
+}
+
+/// Cache-blocked `(32x32)` transpose from `(n_variants, n_samples)` to `(n_samples, n_variants)`.
+fn transpose_samples(x: &[i8], n_variants: usize, n_samples: usize) -> Vec<i8> {
+    let mut out = vec![0i8; n_samples * n_variants];
+    const T: usize = 32;
+    let mut v0 = 0usize;
+    while v0 < n_variants {
+        let v1 = (v0 + T).min(n_variants);
+        let mut s0 = 0usize;
+        while s0 < n_samples {
+            let s1 = (s0 + T).min(n_samples);
+            for v in v0..v1 {
+                let row = &x[v * n_samples..];
+                for s in s0..s1 {
+                    out[s * n_variants + v] = row[s];
+                }
+            }
+            s0 = s1;
+        }
+        v0 = v1;
+    }
+    out
+}
+
+#[inline]
+fn dist_pair(a: &[i8], b: &[i8], metric: Metric) -> f64 {
+    match metric {
+        Metric::Cityblock => {
+            // Each element diff is at most 255; batch 255 chunks of 16 bytes into u16 lanes
+            // (max 255*255 = 65025 <= u16::MAX) for exact NEON/SSE2 auto-vectorization.
+            let (ac, at) = a.as_chunks::<16>();
+            let (bc, bt) = b.as_chunks::<16>();
+            let mut total = 0u64;
+            for (ab, bb) in ac.chunks(255).zip(bc.chunks(255)) {
+                let mut lanes = [0u16; 16];
+                for (x, y) in ab.iter().zip(bb) {
+                    for k in 0..16 {
+                        lanes[k] += (i16::from(x[k]) - i16::from(y[k])).unsigned_abs();
+                    }
+                }
+                total += lanes.into_iter().map(u64::from).sum::<u64>();
+            }
+            for (&x, &y) in at.iter().zip(bt) {
+                total += (i16::from(x) - i16::from(y)).unsigned_abs() as u64;
+            }
+            total as f64
+        }
+        Metric::SqEuclidean => {
+            // (-128 - 127)^2 = 65025 <= u32::MAX / 65536; batch 65535 elements per lane safely.
+            let (ac, at) = a.as_chunks::<8>();
+            let (bc, bt) = b.as_chunks::<8>();
+            let mut total = 0u64;
+            for (ab, bb) in ac.chunks(65_535).zip(bc.chunks(65_535)) {
+                let mut lanes = [0u32; 8];
+                for (x, y) in ab.iter().zip(bb) {
+                    for k in 0..8 {
+                        let d = i32::from(x[k]) - i32::from(y[k]);
+                        lanes[k] += (d * d) as u32;
+                    }
+                }
+                total += lanes.into_iter().map(u64::from).sum::<u64>();
+            }
+            for (&x, &y) in at.iter().zip(bt) {
+                let d = i64::from(x) - i64::from(y);
+                total += (d * d) as u64;
+            }
+            total as f64
+        }
+        Metric::Euclidean => dist_pair(a, b, Metric::SqEuclidean).sqrt(),
+        Metric::Hamming => {
+            if a.is_empty() {
+                return f64::NAN;
+            }
+            let (ac, at) = a.as_chunks::<16>();
+            let (bc, bt) = b.as_chunks::<16>();
+            let mut diff = 0u64;
+            for (ab, bb) in ac.chunks(255).zip(bc.chunks(255)) {
+                let mut lanes = [0u8; 16];
+                for (x, y) in ab.iter().zip(bb) {
+                    for k in 0..16 {
+                        lanes[k] += u8::from(x[k] != y[k]);
+                    }
+                }
+                diff += lanes.into_iter().map(u64::from).sum::<u64>();
+            }
+            for (&x, &y) in at.iter().zip(bt) {
+                diff += u64::from(x != y);
+            }
+            diff as f64 / a.len() as f64
+        }
+        Metric::GeneticDistance { ploidy } => {
+            let (ac, at) = a.as_chunks::<16>();
+            let (bc, bt) = b.as_chunks::<16>();
+            let mut diff = 0u64;
+            let mut called = 0u64;
+            for (ab, bb) in ac.chunks(255).zip(bc.chunks(255)) {
+                let mut dlanes = [0u16; 16];
+                let mut clanes = [0u8; 16];
+                for (x, y) in ab.iter().zip(bb) {
+                    for k in 0..16 {
+                        let ok = x[k] >= 0 && y[k] >= 0;
+                        clanes[k] += u8::from(ok);
+                        if ok {
+                            dlanes[k] += (i16::from(x[k]) - i16::from(y[k])).unsigned_abs();
+                        }
+                    }
+                }
+                diff += dlanes.into_iter().map(u64::from).sum::<u64>();
+                called += clanes.into_iter().map(u64::from).sum::<u64>();
+            }
+            for (&x, &y) in at.iter().zip(bt) {
+                if x >= 0 && y >= 0 {
+                    called += 1;
+                    diff += (i16::from(x) - i16::from(y)).unsigned_abs() as u64;
+                }
+            }
+            if called == 0 || ploidy == 0 {
+                f64::NAN
+            } else {
+                diff as f64 / (called as f64 * ploidy as f64)
+            }
+        }
+    }
+}
+
+/// Pairwise distance in condensed upper-triangle order (`i < j`), matching
+/// `scikit-allel.pairwise_distance`.
+///
+/// `x` has shape `(n_variants, n_samples)` in row-major order.
+pub fn pairwise_distance(
+    x: &[i8],
+    n_variants: usize,
+    n_samples: usize,
+    metric: Metric,
+) -> Result<Vec<f64>> {
+    let expected = n_variants
+        .checked_mul(n_samples)
+        .ok_or("distance matrix shape overflow")?;
+    if x.len() != expected {
+        return Err("invalid input matrix shape".into());
+    }
+    if matches!(metric, Metric::GeneticDistance { ploidy: 0 }) {
+        return Err("ploidy must be positive".into());
+    }
+    let pairs = n_samples.saturating_mul(n_samples.saturating_sub(1)) / 2;
+    if pairs == 0 {
+        return Ok(Vec::new());
+    }
+    let t = transpose_samples(x, n_variants, n_samples);
+
+    #[cfg(feature = "vcz")]
+    if n_samples >= 32 {
+        use rayon::prelude::*;
+        let rows: Vec<Vec<f64>> = (0..n_samples.saturating_sub(1))
+            .into_par_iter()
+            .map(|i| {
+                let a = &t[i * n_variants..(i + 1) * n_variants];
+                ((i + 1)..n_samples)
+                    .map(|j| {
+                        let b = &t[j * n_variants..(j + 1) * n_variants];
+                        dist_pair(a, b, metric)
+                    })
+                    .collect()
+            })
+            .collect();
+        return Ok(rows.into_iter().flatten().collect());
+    }
+
+    let mut out = Vec::with_capacity(pairs);
+    for i in 0..n_samples {
+        let a = &t[i * n_variants..(i + 1) * n_variants];
+        for j in (i + 1)..n_samples {
+            let b = &t[j * n_variants..(j + 1) * n_variants];
+            out.push(dist_pair(a, b, metric));
+        }
+    }
+    Ok(out)
+}
+
+/// Pairwise absolute sequence divergence (`Dxy`) across populations in condensed
+/// upper-triangle order (`i < j`).
+///
+/// Each entry in `populations` must have the same length (`n_variants`).
+pub fn pairwise_dxy(populations: &[&[Counts]], accessible: u64) -> Result<Vec<f64>> {
+    let k = populations.len();
+    if k < 2 || accessible == 0 {
+        return Err("pairwise_dxy requires at least two populations and accessible > 0".into());
+    }
+    let n = populations[0].len();
+    if populations.iter().any(|p| p.len() != n) {
+        return Err("population allele count arrays must share length".into());
+    }
+    let inv = 1.0 / (accessible as f64);
+    let mut out = Vec::with_capacity(k * (k - 1) / 2);
+    for i in 0..k {
+        for j in (i + 1)..k {
+            let sum: f64 = populations[i]
+                .iter()
+                .zip(populations[j])
+                .filter_map(|(a, b)| a.between(b))
+                .sum();
+            out.push(sum * inv);
+        }
+    }
+    Ok(out)
+}
+
+/// Expand a condensed upper-triangle distance vector into a symmetric
+/// row-major `(n, n)` matrix with zero diagonal.
+pub fn to_square(condensed: &[f64], n: usize) -> Result<Vec<f64>> {
+    let expected = n.saturating_mul(n.saturating_sub(1)) / 2;
+    if condensed.len() != expected {
+        return Err("condensed vector length does not match n".into());
+    }
+    let mut mat = vec![0.0f64; n * n];
+    let mut idx = 0usize;
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let d = condensed[idx];
+            mat[i * n + j] = d;
+            mat[j * n + i] = d;
+            idx += 1;
+        }
+    }
+    Ok(mat)
+}
+
+/// Genomic Relationship Matrix estimator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum GrmMethod {
+    /// VanRaden (2008) Method 1: `(Z^T Z) / sum_v 2 p_v (1 - p_v)`, where `Z_vs = G_vs - 2 p_v`
+    /// and missing genotypes are imputed to the variant mean (`0.0`).
+    #[default]
+    VanRaden,
+    /// Yang et al. (2010, GCTA): `(W^T W) / M`, where `W_vs = (G_vs - 2 p_v) / sqrt(2 p_v (1 - p_v))`
+    /// over `M` polymorphic variants and missing genotypes are imputed to `0.0`.
+    Yang,
+}
+
+/// Compute the symmetric `(n_samples, n_samples)` row-major Genomic Relationship Matrix (GRM)
+/// from diploid biallelic dosages of shape `(n_variants, n_samples)` (`0, 1, 2`, negative = missing).
+///
+/// Monomorphic variants (`p == 0` or `p == 1`) are skipped. Returns an error if no polymorphic
+/// variants remain.
+pub fn grm(
+    dosages: &[i8],
+    n_variants: usize,
+    n_samples: usize,
+    method: GrmMethod,
+) -> Result<Vec<f64>> {
+    let expected = n_variants
+        .checked_mul(n_samples)
+        .ok_or("dosage matrix shape overflow")?;
+    if dosages.len() != expected || n_samples == 0 || n_variants == 0 {
+        return Err("invalid dosage matrix shape for GRM".into());
+    }
+    // Compute per-variant mean/variance (parallelized under `vcz` for large matrices).
+    let scan_row = |v: usize| -> Result<Option<(usize, f64, f64, f64)>> {
+        let row = &dosages[v * n_samples..(v + 1) * n_samples];
+        let mut sum = 0i64;
+        let mut called = 0usize;
+        let mut invalid = 0u8;
+        for &g in row {
+            let gu = g as u8;
+            invalid |= u8::from(g > 2);
+            let ok = u8::from(gu <= 2);
+            called += ok as usize;
+            sum += i64::from(gu & 3) * i64::from(ok);
+        }
+        if invalid != 0 {
+            return Err("GRM expects diploid dosages in 0, 1, 2, or <0".into());
+        }
+        if called == 0 {
+            return Ok(None);
+        }
+        let mean = (sum as f64) / (called as f64);
+        let p = 0.5 * mean;
+        let var = 2.0 * p * (1.0 - p);
+        if var <= 0.0 {
+            return Ok(None);
+        }
+        Ok(Some(match method {
+            GrmMethod::VanRaden => (v, mean, 1.0, var),
+            GrmMethod::Yang => (v, mean, 1.0 / var.sqrt(), 1.0),
+        }))
+    };
+
+    #[cfg(feature = "vcz")]
+    let scanned: Vec<Option<(usize, f64, f64, f64)>> = if n_variants >= 256 {
+        use rayon::prelude::*;
+        (0..n_variants)
+            .into_par_iter()
+            .map(scan_row)
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        (0..n_variants).map(scan_row).collect::<Result<Vec<_>>>()?
+    };
+    #[cfg(not(feature = "vcz"))]
+    let scanned: Vec<Option<(usize, f64, f64, f64)>> =
+        (0..n_variants).map(scan_row).collect::<Result<Vec<_>>>()?;
+
+    let mut poly_rows: Vec<(usize, [f64; 4])> = Vec::with_capacity(n_variants);
+    let mut denom = 0.0f64;
+    for item in scanned.into_iter().flatten() {
+        let (v, mean, scale, d_contrib) = item;
+        denom += d_contrib;
+        // Branchless 4-entry LUT indexed by `(g as u8) & 3`: 0, 1, 2 -> centered*scale, -1 -> 0.0.
+        poly_rows.push((
+            v,
+            [
+                (0.0 - mean) * scale,
+                (1.0 - mean) * scale,
+                (2.0 - mean) * scale,
+                0.0,
+            ],
+        ));
+    }
+    if poly_rows.is_empty() || denom <= 0.0 {
+        return Err("no polymorphic variants available for GRM".into());
+    }
+
+    // Parallel sample-strip cache-blocked transpose with branchless LUT into `(n_samples, m)`.
+    let inv_denom = 1.0 / denom;
+    let m = poly_rows.len();
+    let mut w = vec![0.0f64; n_samples * m];
+    let fill_strip = |s0: usize, out_slice: &mut [f64]| {
+        let slen = out_slice.len() / m;
+        for (strip_idx, strip) in poly_rows.chunks(64).enumerate() {
+            let base_col = strip_idx * 64;
+            for (offset, &(v, lut)) in strip.iter().enumerate() {
+                let col = base_col + offset;
+                let row = &dosages[v * n_samples + s0..v * n_samples + s0 + slen];
+                for (k, &g) in row.iter().enumerate() {
+                    let gu = g as u8;
+                    let idx = if gu <= 2 { gu as usize } else { 3 };
+                    out_slice[k * m + col] = lut[idx];
+                }
+            }
+        }
+    };
+    const S_STRIP: usize = 16;
+    #[cfg(feature = "vcz")]
+    if n_samples >= 32 {
+        use rayon::prelude::*;
+        w.par_chunks_mut(S_STRIP * m)
+            .enumerate()
+            .for_each(|(si, slice)| fill_strip(si * S_STRIP, slice));
+    } else {
+        for (si, slice) in w.chunks_mut(S_STRIP * m).enumerate() {
+            fill_strip(si * S_STRIP, slice);
+        }
+    }
+    #[cfg(not(feature = "vcz"))]
+    for (si, slice) in w.chunks_mut(S_STRIP * m).enumerate() {
+        fill_strip(si * S_STRIP, slice);
+    }
+    Ok(symmetric_gram(&w, n_samples, m, inv_denom))
+}
+
+/// Bit-parallel KING-robust kinship coefficient (Manichaikul et al. 2010, Eq. 9):
+/// `phi_ij = (N_AaAa - 2 * N_AAaa) / (N_Aa,i + N_Aa,j)` across jointly called diploid
+/// biallelic dosages (`0, 1, 2`, negative = missing).
+///
+/// Returns condensed upper-triangle values (`i < j`).
+pub fn king_kinship(dosages: &[i8], n_variants: usize, n_samples: usize) -> Result<Vec<f64>> {
+    let cohort = DiploidBitboards::pack(dosages, n_variants, n_samples, "KING kinship")?;
+    let pairs = n_samples.saturating_mul(n_samples.saturating_sub(1)) / 2;
+    if pairs == 0 {
+        return Ok(Vec::new());
+    }
+    let compute_pair = |i: usize, j: usize| -> f64 {
+        let mut n_het_i = 0u64;
+        let mut n_het_j = 0u64;
+        let mut n_het_both = 0u64;
+        let mut n_opp_hom = 0u64;
+        for (&[h0i, h1i, h2i], &[h0j, h1j, h2j]) in cohort.sample(i).iter().zip(cohort.sample(j)) {
+            let both = (h0i | h1i | h2i) & (h0j | h1j | h2j);
+            n_het_i += (h1i & both).count_ones() as u64;
+            n_het_j += (h1j & both).count_ones() as u64;
+            n_het_both += (h1i & h1j).count_ones() as u64;
+            n_opp_hom += ((h0i & h2j) | (h2i & h0j)).count_ones() as u64;
+        }
+        let den = n_het_i + n_het_j;
+        if den == 0 {
+            f64::NAN
+        } else {
+            (n_het_both as f64 - 2.0 * n_opp_hom as f64) / den as f64
+        }
+    };
+
+    #[cfg(feature = "vcz")]
+    if n_samples >= 32 {
+        use rayon::prelude::*;
+        let rows: Vec<Vec<f64>> = (0..n_samples.saturating_sub(1))
+            .into_par_iter()
+            .map(|i| ((i + 1)..n_samples).map(|j| compute_pair(i, j)).collect())
+            .collect();
+        return Ok(rows.into_iter().flatten().collect());
+    }
+
+    let mut out = Vec::with_capacity(pairs);
+    for i in 0..n_samples {
+        for j in (i + 1)..n_samples {
+            out.push(compute_pair(i, j));
+        }
+    }
+    Ok(out)
+}
+
+/// All-pairs Hudson's FST across `K >= 2` populations in condensed upper-triangle order (`i < j`).
+///
+/// Each entry in `populations` must have the same length (`n_variants`). Uses a branchless
+/// auto-vectorizable allele-frequency fast path when all sites are biallelic with `complete >= 2`.
+pub fn all_pairs_fst(populations: &[&[Counts]]) -> Result<Vec<f64>> {
+    let k = populations.len();
+    if k < 2 {
+        return Err("all_pairs_fst requires at least two populations".into());
+    }
+    let n = populations[0].len();
+    if populations.iter().any(|p| p.len() != n) {
+        return Err("population allele count arrays must share length".into());
+    }
+
+    // Check fast path: every site in every population is biallelic with >= 2 called chromosomes.
+    let all_biallelic_complete = populations.iter().all(|pop| {
+        pop.iter()
+            .all(|c| c.alleles[0] + c.alleles[1] >= 2 && c.alleles[2] == 0 && c.alleles[3] == 0)
+    });
+
+    let mut pairs = Vec::with_capacity(k * (k - 1) / 2);
+    for i in 0..k {
+        for j in (i + 1)..k {
+            pairs.push((i, j));
+        }
+    }
+
+    if all_biallelic_complete {
+        // Precompute `p[i][v]` and `0.5 * pi[i][v]` once so each pair is pure branchless FMAs.
+        let mut p_mat = vec![0.0f64; k * n];
+        let mut hpi_mat = vec![0.0f64; k * n];
+        for (pi, pop) in populations.iter().enumerate() {
+            let p_row = &mut p_mat[pi * n..(pi + 1) * n];
+            let h_row = &mut hpi_mat[pi * n..(pi + 1) * n];
+            for (v, c) in pop.iter().enumerate() {
+                let a0 = c.alleles[0] as f64;
+                let a1 = c.alleles[1] as f64;
+                let nf = a0 + a1;
+                p_row[v] = a1 / nf;
+                h_row[v] = (a0 * a1) / (nf * (nf - 1.0));
+            }
+        }
+        let eval_fast = |(i, j): (usize, usize)| -> f64 {
+            let pi = &p_mat[i * n..(i + 1) * n];
+            let pj = &p_mat[j * n..(j + 1) * n];
+            let hi = &hpi_mat[i * n..(i + 1) * n];
+            let hj = &hpi_mat[j * n..(j + 1) * n];
+            let mut d_sum = 0.0f64;
+            let mut h_sum = 0.0f64;
+            for v in 0..n {
+                let a = pi[v];
+                let b = pj[v];
+                d_sum += a + b - 2.0 * a * b;
+                h_sum += hi[v] + hj[v];
+            }
+            if d_sum == 0.0 {
+                f64::NAN
+            } else {
+                (d_sum - h_sum) / d_sum
+            }
+        };
+        #[cfg(feature = "vcz")]
+        if pairs.len() >= 16 {
+            use rayon::prelude::*;
+            return Ok(pairs.into_par_iter().map(eval_fast).collect());
+        }
+        return Ok(pairs.into_iter().map(eval_fast).collect());
+    }
+
+    let within: Vec<Vec<Option<f64>>> = populations
+        .iter()
+        .map(|pop| pop.iter().map(Counts::within).collect())
+        .collect();
+    let eval = |(i, j): (usize, usize)| -> f64 {
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        for v in 0..n {
+            if let (Some(pa), Some(pb), Some(d)) = (
+                within[i][v],
+                within[j][v],
+                populations[i][v].between(&populations[j][v]),
+            ) {
+                num += d - 0.5 * (pa + pb);
+                den += d;
+            }
+        }
+        if den == 0.0 { f64::NAN } else { num / den }
+    };
+    #[cfg(feature = "vcz")]
+    if pairs.len() >= 16 {
+        use rayon::prelude::*;
+        return Ok(pairs.into_par_iter().map(eval).collect());
+    }
+    Ok(pairs.into_iter().map(eval).collect())
+}

@@ -1,0 +1,1686 @@
+//! Coarse-grained Python bindings via PyO3 + zero-copy NumPy arrays.
+use crate::{
+    Callable, Counts, Region, Window, admixture,
+    bcf::{BcfDataset, BcfOptions},
+    distance::{self, GrmMethod, Metric},
+    genotype,
+    ibis::{self, IbdKind, IbisOptions},
+    io::{DosageBlock, Filter, QcSummary, Query, RegionQuery},
+    ld, pc_relate,
+    pca::{self, Scaler},
+    plink::{PlinkDataset, PlinkOptions, PlinkOrder},
+    roh::{self, RohOptions},
+    selection::{self, XpehhOptions},
+    sfs,
+    tskit::{StatMode, TreeSequence},
+    vcf::{VcfDataset, VcfOptions},
+    vcz::{Dataset, Options},
+};
+use numpy::{
+    IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
+    PyReadonlyArray3, PyUntypedArrayMethods,
+};
+use pyo3::{
+    exceptions::PyValueError,
+    prelude::*,
+    types::{PyDict, PyList},
+};
+
+fn py_err(e: Box<dyn std::error::Error + Send + Sync>) -> PyErr {
+    PyValueError::new_err(e.to_string())
+}
+
+fn counts_from_2d(arr: &PyReadonlyArray2<'_, u64>) -> PyResult<Vec<Counts>> {
+    let shape = arr.shape();
+    if shape[1] < 2 || shape[1] > 4 {
+        return Err(PyValueError::new_err(
+            "allele counts must have 2 to 4 columns",
+        ));
+    }
+    let slice = arr
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("array must be contiguous"))?;
+    let w = shape[1];
+    let mut out = Vec::with_capacity(shape[0]);
+    for row in slice.chunks_exact(w) {
+        let mut alleles = [0u64; 4];
+        alleles[..w].copy_from_slice(row);
+        let complete = alleles.iter().sum();
+        out.push(Counts {
+            alleles,
+            complete,
+            incomplete: 0,
+        });
+    }
+    Ok(out)
+}
+
+fn ac2_from_2d(arr: &PyReadonlyArray2<'_, u64>) -> PyResult<Vec<[u64; 2]>> {
+    let shape = arr.shape();
+    if shape[1] != 2 {
+        return Err(PyValueError::new_err("expected biallelic (n, 2) array"));
+    }
+    let slice = arr
+        .as_slice()
+        .map_err(|_| PyValueError::new_err("array must be contiguous"))?;
+    Ok(slice.as_chunks::<2>().0.to_vec())
+}
+
+fn to_py_arr2<'py, T: numpy::Element>(
+    py: Python<'py>,
+    data: Vec<T>,
+    rows: usize,
+    cols: usize,
+) -> PyResult<Bound<'py, PyArray2<T>>> {
+    PyArray1::from_vec(py, data)
+        .reshape([rows, cols])
+        .map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+// === SFS, Watterson, Tajima, Jackknife ===
+
+#[pyfunction]
+#[pyo3(name = "sfs", signature = (dac, n=None))]
+fn py_sfs<'py>(
+    py: Python<'py>,
+    dac: PyReadonlyArray1<'py, u64>,
+    n: Option<usize>,
+) -> PyResult<Bound<'py, PyArray1<u64>>> {
+    let out = sfs::sfs(dac.as_slice()?, n).map_err(py_err)?;
+    Ok(out.into_pyarray(py))
+}
+
+#[pyfunction]
+#[pyo3(name = "sfs_folded", signature = (ac, n=None))]
+fn py_sfs_folded<'py>(
+    py: Python<'py>,
+    ac: PyReadonlyArray2<'py, u64>,
+    n: Option<usize>,
+) -> PyResult<Bound<'py, PyArray1<u64>>> {
+    let out = sfs::sfs_folded(&ac2_from_2d(&ac)?, n).map_err(py_err)?;
+    Ok(out.into_pyarray(py))
+}
+
+#[pyfunction]
+#[pyo3(name = "joint_sfs_folded", signature = (ac1, ac2, n1=None, n2=None))]
+fn py_joint_sfs_folded<'py>(
+    py: Python<'py>,
+    ac1: PyReadonlyArray2<'py, u64>,
+    ac2: PyReadonlyArray2<'py, u64>,
+    n1: Option<usize>,
+    n2: Option<usize>,
+) -> PyResult<Bound<'py, PyArray2<u64>>> {
+    let (data, r, c) =
+        sfs::joint_sfs_folded(&ac2_from_2d(&ac1)?, &ac2_from_2d(&ac2)?, n1, n2).map_err(py_err)?;
+    to_py_arr2(py, data, r, c)
+}
+
+#[pyfunction]
+#[pyo3(name = "watterson_theta")]
+fn py_watterson_theta(
+    pos: PyReadonlyArray1<'_, u64>,
+    ac: PyReadonlyArray2<'_, u64>,
+    start: u64,
+    stop: u64,
+) -> PyResult<f64> {
+    sfs::watterson_theta(
+        pos.as_slice()?,
+        &counts_from_2d(&ac)?,
+        start,
+        stop,
+        Callable::All,
+    )
+    .map_err(py_err)
+}
+
+#[pyfunction]
+#[pyo3(name = "tajima_d", signature = (ac, min_sites=3))]
+fn py_tajima_d(ac: PyReadonlyArray2<'_, u64>, min_sites: usize) -> PyResult<f64> {
+    Ok(sfs::tajima_d(&counts_from_2d(&ac)?, min_sites))
+}
+
+#[pyfunction]
+#[pyo3(name = "moving_tajima_d", signature = (ac, size, step, min_sites=3))]
+fn py_moving_tajima_d<'py>(
+    py: Python<'py>,
+    ac: PyReadonlyArray2<'py, u64>,
+    size: usize,
+    step: usize,
+    min_sites: usize,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let out = sfs::moving_tajima_d(&counts_from_2d(&ac)?, size, step, min_sites).map_err(py_err)?;
+    Ok(out.into_pyarray(py))
+}
+
+// === Genotype / HW / FST ===
+
+#[pyfunction]
+#[pyo3(name = "observed_heterozygosity")]
+fn py_observed_heterozygosity<'py>(
+    py: Python<'py>,
+    g: PyReadonlyArray3<'py, i8>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let s = g.shape();
+    let out = genotype::observed_heterozygosity(g.as_slice()?, s[0], s[1], s[2]).map_err(py_err)?;
+    Ok(out.into_pyarray(py))
+}
+
+#[pyfunction]
+#[pyo3(name = "inbreeding_coefficient")]
+fn py_inbreeding_coefficient<'py>(
+    py: Python<'py>,
+    g: PyReadonlyArray3<'py, i8>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let s = g.shape();
+    let out = genotype::inbreeding_coefficient(g.as_slice()?, s[0], s[1], s[2]).map_err(py_err)?;
+    Ok(out.into_pyarray(py))
+}
+
+#[pyfunction]
+#[pyo3(name = "hwe_exact_test")]
+fn py_hwe_exact_test(obs_hets: u64, obs_hom1: u64, obs_hom2: u64) -> f64 {
+    genotype::hwe_exact_test(obs_hets, obs_hom1, obs_hom2)
+}
+
+#[pyfunction]
+#[pyo3(name = "weir_cockerham_fst")]
+fn py_weir_cockerham_fst<'py>(
+    py: Python<'py>,
+    g: PyReadonlyArray3<'py, i8>,
+    subpops: Vec<Vec<usize>>,
+    max_allele: usize,
+) -> PyResult<(
+    Bound<'py, PyArray2<f64>>,
+    Bound<'py, PyArray2<f64>>,
+    Bound<'py, PyArray2<f64>>,
+)> {
+    let s = g.shape();
+    let refs: Vec<&[usize]> = subpops.iter().map(Vec::as_slice).collect();
+    let wc = genotype::weir_cockerham_fst(g.as_slice()?, s[0], s[1], &refs, max_allele)
+        .map_err(py_err)?;
+    let cols = max_allele + 1;
+    let a: Vec<f64> = wc.a.into_iter().flatten().collect();
+    let b: Vec<f64> = wc.b.into_iter().flatten().collect();
+    let c: Vec<f64> = wc.c.into_iter().flatten().collect();
+    Ok((
+        to_py_arr2(py, a, s[0], cols)?,
+        to_py_arr2(py, b, s[0], cols)?,
+        to_py_arr2(py, c, s[0], cols)?,
+    ))
+}
+
+// === LD ===
+
+#[pyfunction]
+#[pyo3(name = "rogers_huff_r")]
+fn py_rogers_huff_r<'py>(
+    py: Python<'py>,
+    gn: PyReadonlyArray2<'py, i8>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let s = gn.shape();
+    let out = ld::rogers_huff_r(gn.as_slice()?, s[0], s[1]).map_err(py_err)?;
+    Ok(out.into_pyarray(py))
+}
+
+#[pyfunction]
+#[pyo3(name = "locate_unlinked", signature = (gn, size=100, step=20, threshold=0.1))]
+fn py_locate_unlinked<'py>(
+    py: Python<'py>,
+    gn: PyReadonlyArray2<'py, i8>,
+    size: usize,
+    step: usize,
+    threshold: f64,
+) -> PyResult<Bound<'py, PyArray1<bool>>> {
+    let s = gn.shape();
+    let out =
+        ld::locate_unlinked(gn.as_slice()?, s[0], s[1], size, step, threshold).map_err(py_err)?;
+    Ok(out.into_pyarray(py))
+}
+
+// === Selection ===
+
+#[pyfunction]
+#[pyo3(name = "moving_garud_h")]
+fn py_moving_garud_h<'py>(
+    py: Python<'py>,
+    h: PyReadonlyArray2<'py, i8>,
+    size: usize,
+    step: usize,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let s = h.shape();
+    let res = selection::moving_garud_h(h.as_slice()?, s[0], s[1], size, step).map_err(py_err)?;
+    let rows = res.len();
+    let flat: Vec<f64> = res
+        .into_iter()
+        .flat_map(|g| [g.h1, g.h12, g.h123, g.h2_h1])
+        .collect();
+    to_py_arr2(py, flat, rows, 4)
+}
+
+#[pyfunction]
+#[pyo3(name = "moving_garud_g")]
+fn py_moving_garud_g<'py>(
+    py: Python<'py>,
+    gn: PyReadonlyArray2<'py, i8>,
+    size: usize,
+    step: usize,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let s = gn.shape();
+    let res = selection::moving_garud_g(gn.as_slice()?, s[0], s[1], size, step).map_err(py_err)?;
+    let rows = res.len();
+    let flat: Vec<f64> = res
+        .into_iter()
+        .flat_map(|g| [g.g1, g.g12, g.g123, g.g2_g1])
+        .collect();
+    to_py_arr2(py, flat, rows, 4)
+}
+
+#[pyfunction]
+#[pyo3(name = "pbs", signature = (ac1, ac2, ac3, window_size, step, normed=true))]
+fn py_pbs<'py>(
+    py: Python<'py>,
+    ac1: PyReadonlyArray2<'py, u64>,
+    ac2: PyReadonlyArray2<'py, u64>,
+    ac3: PyReadonlyArray2<'py, u64>,
+    window_size: usize,
+    step: usize,
+    normed: bool,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let out = selection::pbs(
+        &counts_from_2d(&ac1)?,
+        &counts_from_2d(&ac2)?,
+        &counts_from_2d(&ac3)?,
+        window_size,
+        step,
+        normed,
+    )
+    .map_err(py_err)?;
+    Ok(out.into_pyarray(py))
+}
+
+#[pyfunction]
+#[pyo3(name = "ehh_decay", signature = (h, truncate=false))]
+fn py_ehh_decay<'py>(
+    py: Python<'py>,
+    h: PyReadonlyArray2<'py, i8>,
+    truncate: bool,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let s = h.shape();
+    let out = selection::ehh_decay(h.as_slice()?, s[0], s[1], truncate).map_err(py_err)?;
+    Ok(out.into_pyarray(py))
+}
+
+#[pyfunction]
+#[pyo3(name = "xpehh", signature = (h1, h2, pos, min_ehh=0.05, include_edges=false, gap_scale=20000.0, max_gap=200000.0))]
+fn py_xpehh<'py>(
+    py: Python<'py>,
+    h1: PyReadonlyArray2<'py, i8>,
+    h2: PyReadonlyArray2<'py, i8>,
+    pos: PyReadonlyArray1<'py, u64>,
+    min_ehh: f64,
+    include_edges: bool,
+    gap_scale: Option<f64>,
+    max_gap: Option<f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let s1 = h1.shape();
+    let s2 = h2.shape();
+    let opts = XpehhOptions {
+        map_pos: None,
+        min_ehh,
+        include_edges,
+        gap_scale,
+        max_gap,
+        callable: Callable::All,
+    };
+    let out = selection::xpehh(
+        h1.as_slice()?,
+        h2.as_slice()?,
+        s1[1],
+        s2[1],
+        pos.as_slice()?,
+        opts,
+    )
+    .map_err(py_err)?;
+    Ok(out.into_pyarray(py))
+}
+
+#[pyfunction]
+#[pyo3(name = "ihs", signature = (h, pos, min_maf=0.05, min_ehh=0.05, include_edges=false, gap_scale=20000.0, max_gap=200000.0))]
+fn py_ihs<'py>(
+    py: Python<'py>,
+    h: PyReadonlyArray2<'py, i8>,
+    pos: PyReadonlyArray1<'py, u64>,
+    min_maf: f64,
+    min_ehh: f64,
+    include_edges: bool,
+    gap_scale: Option<f64>,
+    max_gap: Option<f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let s = h.shape();
+    let opts = XpehhOptions {
+        map_pos: None,
+        min_ehh,
+        include_edges,
+        gap_scale,
+        max_gap,
+        callable: Callable::All,
+    };
+    let out = selection::ihs(h.as_slice()?, s[0], s[1], pos.as_slice()?, min_maf, opts)
+        .map_err(py_err)?;
+    Ok(out.into_pyarray(py))
+}
+
+#[pyfunction]
+#[pyo3(name = "nsl")]
+fn py_nsl<'py>(
+    py: Python<'py>,
+    h: PyReadonlyArray2<'py, i8>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let s = h.shape();
+    let out = selection::nsl(h.as_slice()?, s[0], s[1]).map_err(py_err)?;
+    Ok(out.into_pyarray(py))
+}
+
+#[pyfunction]
+#[pyo3(name = "xpnsl")]
+fn py_xpnsl<'py>(
+    py: Python<'py>,
+    h1: PyReadonlyArray2<'py, i8>,
+    h2: PyReadonlyArray2<'py, i8>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let s1 = h1.shape();
+    let s2 = h2.shape();
+    if s1[0] != s2[0] {
+        return Err(PyValueError::new_err("h1 and h2 row counts must match"));
+    }
+    let out =
+        selection::xpnsl(h1.as_slice()?, h2.as_slice()?, s1[0], s1[1], s2[1]).map_err(py_err)?;
+    Ok(out.into_pyarray(py))
+}
+
+// === PCA ===
+
+#[pyfunction]
+#[pyo3(name = "pca", signature = (gn, n_components=10, ploidy=2.0))]
+fn py_pca<'py>(
+    py: Python<'py>,
+    gn: PyReadonlyArray2<'py, f64>,
+    n_components: usize,
+    ploidy: f64,
+) -> PyResult<(
+    Bound<'py, PyArray2<f64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray2<f64>>,
+)> {
+    let s = gn.shape();
+    let res = pca::pca(
+        gn.as_slice()?,
+        s[0],
+        s[1],
+        n_components,
+        Scaler::Patterson { ploidy },
+    )
+    .map_err(py_err)?;
+    Ok((
+        to_py_arr2(py, res.coords, res.n_samples, res.n_components)?,
+        res.explained_variance_ratio.into_pyarray(py),
+        to_py_arr2(py, res.components, res.n_components, res.n_features)?,
+    ))
+}
+
+// === Distance, KING, IBIS ===
+
+#[pyfunction]
+#[pyo3(name = "pairwise_distance", signature = (x, metric="cityblock"))]
+fn py_pairwise_distance<'py>(
+    py: Python<'py>,
+    x: PyReadonlyArray2<'py, i8>,
+    metric: &str,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let m = match metric {
+        "cityblock" => Metric::Cityblock,
+        "euclidean" => Metric::Euclidean,
+        "sqeuclidean" => Metric::SqEuclidean,
+        "hamming" => Metric::Hamming,
+        _ => return Err(PyValueError::new_err(format!("unknown metric {metric}"))),
+    };
+    let s = x.shape();
+    let out = distance::pairwise_distance(x.as_slice()?, s[0], s[1], m).map_err(py_err)?;
+    Ok(out.into_pyarray(py))
+}
+
+#[pyfunction]
+#[pyo3(name = "grm", signature = (gn, method="vanraden"))]
+fn py_grm<'py>(
+    py: Python<'py>,
+    gn: PyReadonlyArray2<'py, i8>,
+    method: &str,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let m = match method {
+        "vanraden" => GrmMethod::VanRaden,
+        "yang" => GrmMethod::Yang,
+        _ => {
+            return Err(PyValueError::new_err(format!(
+                "unknown GRM method {method}"
+            )));
+        }
+    };
+    let s = gn.shape();
+    let out = distance::grm(gn.as_slice()?, s[0], s[1], m).map_err(py_err)?;
+    to_py_arr2(py, out, s[1], s[1])
+}
+
+#[pyfunction]
+#[pyo3(name = "king_kinship")]
+fn py_king_kinship<'py>(
+    py: Python<'py>,
+    gn: PyReadonlyArray2<'py, i8>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let s = gn.shape();
+    let out = distance::king_kinship(gn.as_slice()?, s[0], s[1]).map_err(py_err)?;
+    Ok(out.into_pyarray(py))
+}
+
+#[pyfunction]
+#[pyo3(name = "find_ibd", signature = (gn, pos, min_len_bp=2000000, min_snps=256, error_rate_ibd1=0.004, error_rate_ibd2=0.008, max_block_errors=1, call_ibd2=true))]
+#[allow(clippy::too_many_arguments)]
+fn py_find_ibd<'py>(
+    py: Python<'py>,
+    gn: PyReadonlyArray2<'py, i8>,
+    pos: PyReadonlyArray1<'py, u64>,
+    min_len_bp: u64,
+    min_snps: usize,
+    error_rate_ibd1: f64,
+    error_rate_ibd2: f64,
+    max_block_errors: u32,
+    call_ibd2: bool,
+) -> PyResult<Bound<'py, PyList>> {
+    let s = gn.shape();
+    let segs = ibis::find_ibd(
+        gn.as_slice()?,
+        pos.as_slice()?,
+        s[1],
+        IbisOptions {
+            min_len_bp,
+            min_snps,
+            error_rate_ibd1,
+            error_rate_ibd2,
+            max_block_errors,
+            call_ibd2,
+            ..Default::default()
+        },
+    )
+    .map_err(py_err)?;
+    let list = PyList::empty(py);
+    for seg in segs {
+        let d = PyDict::new(py);
+        d.set_item("sample_a", seg.sample_a)?;
+        d.set_item("sample_b", seg.sample_b)?;
+        d.set_item(
+            "kind",
+            if seg.kind == IbdKind::Ibd2 {
+                "IBD2"
+            } else {
+                "IBD1"
+            },
+        )?;
+        d.set_item("start_idx", seg.start_idx)?;
+        d.set_item("end_idx", seg.end_idx)?;
+        d.set_item("start_pos", seg.start_pos)?;
+        d.set_item("end_pos", seg.end_pos)?;
+        d.set_item("n_snps", seg.n_snps)?;
+        d.set_item("n_called", seg.n_called)?;
+        d.set_item("n_errors", seg.n_errors)?;
+        list.append(d)?;
+    }
+    Ok(list)
+}
+
+// === Admixture ===
+
+#[pyfunction]
+#[pyo3(name = "patterson_f2")]
+fn py_patterson_f2<'py>(
+    py: Python<'py>,
+    aca: PyReadonlyArray2<'py, u64>,
+    acb: PyReadonlyArray2<'py, u64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let out =
+        admixture::patterson_f2(&counts_from_2d(&aca)?, &counts_from_2d(&acb)?).map_err(py_err)?;
+    Ok(out.into_pyarray(py))
+}
+
+#[pyfunction]
+#[pyo3(name = "average_patterson_f3", signature = (acc, aca, acb, blen, normed=true))]
+fn py_average_patterson_f3(
+    acc: PyReadonlyArray2<'_, u64>,
+    aca: PyReadonlyArray2<'_, u64>,
+    acb: PyReadonlyArray2<'_, u64>,
+    blen: usize,
+    normed: bool,
+) -> PyResult<(f64, f64, f64)> {
+    let s = admixture::average_patterson_f3(
+        &counts_from_2d(&acc)?,
+        &counts_from_2d(&aca)?,
+        &counts_from_2d(&acb)?,
+        blen,
+        normed,
+    )
+    .map_err(py_err)?;
+    Ok((s.estimate, s.standard_error, s.z_score))
+}
+
+#[pyfunction]
+#[pyo3(name = "average_patterson_d")]
+fn py_average_patterson_d(
+    aca: PyReadonlyArray2<'_, u64>,
+    acb: PyReadonlyArray2<'_, u64>,
+    acc: PyReadonlyArray2<'_, u64>,
+    acd: PyReadonlyArray2<'_, u64>,
+    blen: usize,
+) -> PyResult<(f64, f64, f64)> {
+    let s = admixture::average_patterson_d(
+        &counts_from_2d(&aca)?,
+        &counts_from_2d(&acb)?,
+        &counts_from_2d(&acc)?,
+        &counts_from_2d(&acd)?,
+        blen,
+    )
+    .map_err(py_err)?;
+    Ok((s.estimate, s.standard_error, s.z_score))
+}
+
+// === Streaming I/O helpers & bindings ===
+
+fn windows_to_pylist<'py>(py: Python<'py>, windows: Vec<Window>) -> PyResult<Bound<'py, PyList>> {
+    let list = PyList::empty(py);
+    for w in windows {
+        let d = PyDict::new(py);
+        d.set_item("start", w.start)?;
+        d.set_item("end", w.end)?;
+        d.set_item("accessible", w.accessible)?;
+        d.set_item("sites", w.sites)?;
+        d.set_item("pi_a", w.pi[0])?;
+        d.set_item("pi_b", w.pi[1])?;
+        d.set_item("dxy", w.dxy)?;
+        d.set_item("fst", w.fst())?;
+        list.append(d)?;
+    }
+    Ok(list)
+}
+
+fn qc_to_pydict<'py>(py: Python<'py>, qc: QcSummary) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("sample_ids", qc.sample_ids)?;
+    d.set_item("positions", qc.positions.into_pyarray(py))?;
+    d.set_item("maf", qc.maf.into_pyarray(py))?;
+    d.set_item("observed_het", qc.observed_het.into_pyarray(py))?;
+    d.set_item("hwe_p", qc.hwe_p.into_pyarray(py))?;
+    d.set_item("sample_called", qc.samples.n_called.into_pyarray(py))?;
+    d.set_item("sample_missing", qc.samples.n_missing.into_pyarray(py))?;
+    d.set_item("sfs_folded", qc.sfs_folded.into_pyarray(py))?;
+    d.set_item("watterson_theta", qc.watterson_theta)?;
+    d.set_item("tajima_d", qc.tajima_d)?;
+    d.set_item("transitions", qc.transitions)?;
+    d.set_item("transversions", qc.transversions)?;
+    Ok(d)
+}
+
+#[allow(clippy::type_complexity)]
+fn dosages_to_pytuple<'py>(
+    py: Python<'py>,
+    blk: DosageBlock,
+) -> PyResult<(
+    Vec<String>,
+    Bound<'py, PyArray1<u64>>,
+    Bound<'py, PyArray2<i8>>,
+)> {
+    Ok((
+        blk.sample_ids,
+        blk.positions.into_pyarray(py),
+        to_py_arr2(py, blk.dosages, blk.n_variants, blk.n_samples)?,
+    ))
+}
+
+#[pyfunction]
+#[pyo3(name = "scan_windows", signature = (path, contig, start, end, width, pop_a, pop_b, pass_only=true, workers=4))]
+#[allow(clippy::too_many_arguments)]
+fn py_scan_windows<'py>(
+    py: Python<'py>,
+    path: &str,
+    contig: &str,
+    start: u64,
+    end: u64,
+    width: u64,
+    pop_a: Vec<String>,
+    pop_b: Vec<String>,
+    pass_only: bool,
+    workers: usize,
+) -> PyResult<Bound<'py, PyList>> {
+    let windows = py
+        .detach(|| {
+            let ds = Dataset::open(path)?;
+            let a: Vec<&str> = pop_a.iter().map(String::as_str).collect();
+            let b: Vec<&str> = pop_b.iter().map(String::as_str).collect();
+            let q = Query {
+                contig,
+                region: Region { start, end, width },
+                populations: [&a, &b],
+                filter: if pass_only { Filter::Pass } else { Filter::All },
+            };
+            let mut windows = Vec::new();
+            ds.scan(
+                &q,
+                Options {
+                    workers,
+                    ..Default::default()
+                },
+                |w| windows.push(w),
+            )?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(windows)
+        })
+        .map_err(py_err)?;
+    windows_to_pylist(py, windows)
+}
+
+#[pyfunction]
+#[pyo3(name = "qc_scan", signature = (path, contig, start, end, samples=None, pass_only=true))]
+fn py_qc_scan<'py>(
+    py: Python<'py>,
+    path: &str,
+    contig: &str,
+    start: u64,
+    end: u64,
+    samples: Option<Vec<String>>,
+    pass_only: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let qc = py
+        .detach(|| {
+            let ds = Dataset::open(path)?;
+            let srefs: Option<Vec<&str>> = samples
+                .as_ref()
+                .map(|v| v.iter().map(String::as_str).collect());
+            let q = RegionQuery {
+                contig,
+                region: Region {
+                    start,
+                    end,
+                    width: end - start + 1,
+                },
+                samples: srefs.as_deref(),
+                filter: if pass_only { Filter::Pass } else { Filter::All },
+            };
+            ds.qc_scan(&q, Options::default())
+        })
+        .map_err(py_err)?;
+    qc_to_pydict(py, qc)
+}
+
+#[pyfunction]
+#[pyo3(name = "load_dosages", signature = (path, contig, start, end, samples=None, pass_only=true))]
+#[allow(clippy::type_complexity)]
+fn py_load_dosages<'py>(
+    py: Python<'py>,
+    path: &str,
+    contig: &str,
+    start: u64,
+    end: u64,
+    samples: Option<Vec<String>>,
+    pass_only: bool,
+) -> PyResult<(
+    Vec<String>,
+    Bound<'py, PyArray1<u64>>,
+    Bound<'py, PyArray2<i8>>,
+)> {
+    let blk = py
+        .detach(|| {
+            let ds = Dataset::open(path)?;
+            let srefs: Option<Vec<&str>> = samples
+                .as_ref()
+                .map(|v| v.iter().map(String::as_str).collect());
+            let q = RegionQuery {
+                contig,
+                region: Region {
+                    start,
+                    end,
+                    width: end - start + 1,
+                },
+                samples: srefs.as_deref(),
+                filter: if pass_only { Filter::Pass } else { Filter::All },
+            };
+            ds.load_dosages(&q, Options::default())
+        })
+        .map_err(py_err)?;
+    dosages_to_pytuple(py, blk)
+}
+
+// === PLINK 1 (.bed/.bim/.fam) ===
+
+#[pyfunction]
+#[pyo3(name = "read_plink_dosages", signature = (path, contig, start, end, samples=None, count_a1=true))]
+#[allow(clippy::type_complexity)]
+fn py_read_plink_dosages<'py>(
+    py: Python<'py>,
+    path: &str,
+    contig: &str,
+    start: u64,
+    end: u64,
+    samples: Option<Vec<String>>,
+    count_a1: bool,
+) -> PyResult<(
+    Vec<String>,
+    Bound<'py, PyArray1<u64>>,
+    Bound<'py, PyArray2<i8>>,
+)> {
+    let ds = PlinkDataset::open(path).map_err(py_err)?;
+    let srefs: Option<Vec<&str>> = samples
+        .as_ref()
+        .map(|v| v.iter().map(String::as_str).collect());
+    let region = Region {
+        start,
+        end,
+        width: end - start + 1,
+    };
+    let opts = PlinkOptions {
+        order: if count_a1 {
+            PlinkOrder::CountA1
+        } else {
+            PlinkOrder::CountA2
+        },
+        callable: Callable::All,
+    };
+    let blk = ds
+        .load_dosages(contig, region, srefs.as_deref(), opts)
+        .map_err(py_err)?;
+    dosages_to_pytuple(py, blk)
+}
+
+#[pyfunction]
+#[pyo3(name = "plink_qc_scan", signature = (path, contig, start, end, samples=None, count_a1=true))]
+fn py_plink_qc_scan<'py>(
+    py: Python<'py>,
+    path: &str,
+    contig: &str,
+    start: u64,
+    end: u64,
+    samples: Option<Vec<String>>,
+    count_a1: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let ds = PlinkDataset::open(path).map_err(py_err)?;
+    let srefs: Option<Vec<&str>> = samples
+        .as_ref()
+        .map(|v| v.iter().map(String::as_str).collect());
+    let region = Region {
+        start,
+        end,
+        width: end - start + 1,
+    };
+    let opts = PlinkOptions {
+        order: if count_a1 {
+            PlinkOrder::CountA1
+        } else {
+            PlinkOrder::CountA2
+        },
+        callable: Callable::All,
+    };
+    let qc = ds
+        .qc_scan(contig, region, srefs.as_deref(), opts)
+        .map_err(py_err)?;
+    qc_to_pydict(py, qc)
+}
+
+#[pyfunction]
+#[pyo3(name = "plink_scan_windows", signature = (path, contig, start, end, width, pop_a, pop_b, count_a1=true))]
+#[allow(clippy::too_many_arguments)]
+fn py_plink_scan_windows<'py>(
+    py: Python<'py>,
+    path: &str,
+    contig: &str,
+    start: u64,
+    end: u64,
+    width: u64,
+    pop_a: Vec<String>,
+    pop_b: Vec<String>,
+    count_a1: bool,
+) -> PyResult<Bound<'py, PyList>> {
+    let ds = PlinkDataset::open(path).map_err(py_err)?;
+    let a: Vec<&str> = pop_a.iter().map(String::as_str).collect();
+    let b: Vec<&str> = pop_b.iter().map(String::as_str).collect();
+    let region = Region { start, end, width };
+    let opts = PlinkOptions {
+        order: if count_a1 {
+            PlinkOrder::CountA1
+        } else {
+            PlinkOrder::CountA2
+        },
+        callable: Callable::All,
+    };
+    let mut windows = Vec::new();
+    ds.scan_windows(contig, region, [&a, &b], opts, |w| windows.push(w))
+        .map_err(py_err)?;
+    windows_to_pylist(py, windows)
+}
+
+// === Streaming VCF / VCF.GZ ===
+
+#[pyfunction]
+#[pyo3(name = "read_vcf_dosages", signature = (path, contig, start, end, samples=None, pass_only=true, skip_non_snps=false))]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn py_read_vcf_dosages<'py>(
+    py: Python<'py>,
+    path: &str,
+    contig: &str,
+    start: u64,
+    end: u64,
+    samples: Option<Vec<String>>,
+    pass_only: bool,
+    skip_non_snps: bool,
+) -> PyResult<(
+    Vec<String>,
+    Bound<'py, PyArray1<u64>>,
+    Bound<'py, PyArray2<i8>>,
+)> {
+    let ds = VcfDataset::open(path).map_err(py_err)?;
+    let srefs: Option<Vec<&str>> = samples
+        .as_ref()
+        .map(|v| v.iter().map(String::as_str).collect());
+    let q = RegionQuery {
+        contig,
+        region: Region {
+            start,
+            end,
+            width: end - start + 1,
+        },
+        samples: srefs.as_deref(),
+        filter: if pass_only { Filter::Pass } else { Filter::All },
+    };
+    let opts = VcfOptions {
+        callable: Callable::All,
+        skip_non_snps,
+    };
+    let blk = ds.load_dosages(&q, opts).map_err(py_err)?;
+    dosages_to_pytuple(py, blk)
+}
+
+#[pyfunction]
+#[pyo3(name = "vcf_qc_scan", signature = (path, contig, start, end, samples=None, pass_only=true, skip_non_snps=false))]
+#[allow(clippy::too_many_arguments)]
+fn py_vcf_qc_scan<'py>(
+    py: Python<'py>,
+    path: &str,
+    contig: &str,
+    start: u64,
+    end: u64,
+    samples: Option<Vec<String>>,
+    pass_only: bool,
+    skip_non_snps: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let ds = VcfDataset::open(path).map_err(py_err)?;
+    let srefs: Option<Vec<&str>> = samples
+        .as_ref()
+        .map(|v| v.iter().map(String::as_str).collect());
+    let q = RegionQuery {
+        contig,
+        region: Region {
+            start,
+            end,
+            width: end - start + 1,
+        },
+        samples: srefs.as_deref(),
+        filter: if pass_only { Filter::Pass } else { Filter::All },
+    };
+    let opts = VcfOptions {
+        callable: Callable::All,
+        skip_non_snps,
+    };
+    let qc = ds.qc_scan(&q, opts).map_err(py_err)?;
+    qc_to_pydict(py, qc)
+}
+
+#[pyfunction]
+#[pyo3(name = "vcf_scan_windows", signature = (path, contig, start, end, width, pop_a, pop_b, pass_only=true, skip_non_snps=false))]
+#[allow(clippy::too_many_arguments)]
+fn py_vcf_scan_windows<'py>(
+    py: Python<'py>,
+    path: &str,
+    contig: &str,
+    start: u64,
+    end: u64,
+    width: u64,
+    pop_a: Vec<String>,
+    pop_b: Vec<String>,
+    pass_only: bool,
+    skip_non_snps: bool,
+) -> PyResult<Bound<'py, PyList>> {
+    let ds = VcfDataset::open(path).map_err(py_err)?;
+    let a: Vec<&str> = pop_a.iter().map(String::as_str).collect();
+    let b: Vec<&str> = pop_b.iter().map(String::as_str).collect();
+    let q = Query {
+        contig,
+        region: Region { start, end, width },
+        populations: [&a, &b],
+        filter: if pass_only { Filter::Pass } else { Filter::All },
+    };
+    let opts = VcfOptions {
+        callable: Callable::All,
+        skip_non_snps,
+    };
+    let mut windows = Vec::new();
+    ds.scan_windows(&q, opts, |w| windows.push(w))
+        .map_err(py_err)?;
+    windows_to_pylist(py, windows)
+}
+
+// === Phase 5 additions ===
+
+#[pyfunction]
+#[pyo3(name = "fay_wu_h", signature = (dac, n, normed=false))]
+fn py_fay_wu_h(dac: PyReadonlyArray1<'_, u64>, n: usize, normed: bool) -> PyResult<f64> {
+    sfs::fay_wu_h(dac.as_slice()?, n, normed).map_err(py_err)
+}
+
+#[pyfunction]
+#[pyo3(name = "fu_li_d")]
+fn py_fu_li_d(dac: PyReadonlyArray1<'_, u64>, n: usize) -> PyResult<f64> {
+    sfs::fu_li_d(dac.as_slice()?, n).map_err(py_err)
+}
+
+#[pyfunction]
+#[pyo3(name = "fu_li_f")]
+fn py_fu_li_f(dac: PyReadonlyArray1<'_, u64>, n: usize) -> PyResult<f64> {
+    sfs::fu_li_f(dac.as_slice()?, n).map_err(py_err)
+}
+
+#[pyfunction]
+#[pyo3(name = "windowed_watterson_theta")]
+fn py_windowed_watterson_theta<'py>(
+    py: Python<'py>,
+    pos: PyReadonlyArray1<'py, u64>,
+    ac: PyReadonlyArray2<'py, u64>,
+    start: u64,
+    end: u64,
+    width: u64,
+) -> PyResult<Bound<'py, PyList>> {
+    let counts = counts_from_2d(&ac)?;
+    let wins =
+        sfs::windowed_watterson_theta(pos.as_slice()?, &counts, start, end, width, Callable::All)
+            .map_err(py_err)?;
+    let list = PyList::empty(py);
+    for (s, e, val) in wins {
+        list.append((s, e, val))?;
+    }
+    Ok(list)
+}
+
+#[pyfunction]
+#[pyo3(name = "windowed_weir_cockerham_fst", signature = (calls, subpops, max_allele, pos, start, end, width))]
+#[allow(clippy::too_many_arguments)]
+fn py_windowed_weir_cockerham_fst<'py>(
+    py: Python<'py>,
+    calls: PyReadonlyArray3<'py, i8>,
+    subpops: Vec<Vec<usize>>,
+    max_allele: usize,
+    pos: PyReadonlyArray1<'py, u64>,
+    start: u64,
+    end: u64,
+    width: u64,
+) -> PyResult<Bound<'py, PyList>> {
+    let shape = calls.shape();
+    if shape[2] != 2 {
+        return Err(PyValueError::new_err(
+            "weir_cockerham_fst requires diploid calls",
+        ));
+    }
+    let refs: Vec<&[usize]> = subpops.iter().map(Vec::as_slice).collect();
+    let wins = genotype::windowed_weir_cockerham_fst(
+        calls.as_slice()?,
+        shape[0],
+        shape[1],
+        &refs,
+        max_allele,
+        pos.as_slice()?,
+        start,
+        end,
+        width,
+    )
+    .map_err(py_err)?;
+    let list = PyList::empty(py);
+    for (s, e, val) in wins {
+        list.append((s, e, val))?;
+    }
+    Ok(list)
+}
+
+#[pyfunction]
+#[pyo3(name = "all_pairs_fst")]
+fn py_all_pairs_fst<'py>(
+    py: Python<'py>,
+    populations: Vec<PyReadonlyArray2<'py, u64>>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let owned: Vec<Vec<Counts>> = populations
+        .iter()
+        .map(counts_from_2d)
+        .collect::<PyResult<_>>()?;
+    let refs: Vec<&[Counts]> = owned.iter().map(Vec::as_slice).collect();
+    let out = distance::all_pairs_fst(&refs).map_err(py_err)?;
+    Ok(out.into_pyarray(py))
+}
+
+#[pyfunction]
+#[pyo3(name = "roh_mhmm", signature = (dosages, pos, phet_roh=0.001, phet_nonroh=None, transition=1e-6, min_roh=0, contig_size=None))]
+#[allow(clippy::too_many_arguments)]
+fn py_roh_mhmm<'py>(
+    py: Python<'py>,
+    dosages: PyReadonlyArray1<'py, i8>,
+    pos: PyReadonlyArray1<'py, u64>,
+    phet_roh: f64,
+    phet_nonroh: Option<Vec<f64>>,
+    transition: f64,
+    min_roh: u64,
+    contig_size: Option<u64>,
+) -> PyResult<(Bound<'py, PyList>, f64)> {
+    let nonroh = phet_nonroh.unwrap_or_else(|| vec![0.0025, 0.01]);
+    let res = roh::roh_mhmm(
+        dosages.as_slice()?,
+        pos.as_slice()?,
+        RohOptions {
+            phet_roh,
+            phet_nonroh: &nonroh,
+            transition,
+            min_roh,
+            contig_size,
+        },
+    )
+    .map_err(py_err)?;
+    let list = PyList::empty(py);
+    for seg in res.segments {
+        let d = PyDict::new(py);
+        d.set_item("start", seg.start)?;
+        d.set_item("stop", seg.stop)?;
+        d.set_item("length", seg.length)?;
+        d.set_item("is_marginal", seg.is_marginal)?;
+        list.append(d)?;
+    }
+    Ok((list, res.froh))
+}
+
+#[pyfunction]
+#[pyo3(name = "pc_relate", signature = (dosages, pcs, maf_thresh=0.01))]
+#[allow(clippy::type_complexity)]
+fn py_pc_relate<'py>(
+    py: Python<'py>,
+    dosages: PyReadonlyArray2<'py, i8>,
+    pcs: PyReadonlyArray2<'py, f64>,
+    maf_thresh: f64,
+) -> PyResult<(
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+)> {
+    let ds = dosages.shape();
+    let ps = pcs.shape();
+    let res = pc_relate::pc_relate(
+        dosages.as_slice()?,
+        ds[0],
+        ds[1],
+        pcs.as_slice()?,
+        ps[1],
+        maf_thresh,
+    )
+    .map_err(py_err)?;
+    Ok((
+        res.phi.into_pyarray(py),
+        res.k0.into_pyarray(py),
+        res.k2.into_pyarray(py),
+    ))
+}
+
+#[pyfunction]
+#[pyo3(name = "read_bcf_dosages", signature = (path, contig, start, end, samples=None, pass_only=true, skip_non_snps=false))]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn py_read_bcf_dosages<'py>(
+    py: Python<'py>,
+    path: &str,
+    contig: &str,
+    start: u64,
+    end: u64,
+    samples: Option<Vec<String>>,
+    pass_only: bool,
+    skip_non_snps: bool,
+) -> PyResult<(
+    Vec<String>,
+    Bound<'py, PyArray1<u64>>,
+    Bound<'py, PyArray2<i8>>,
+)> {
+    let blk = py
+        .detach(|| {
+            let ds = BcfDataset::open(path)?;
+            let srefs: Option<Vec<&str>> = samples
+                .as_ref()
+                .map(|v| v.iter().map(String::as_str).collect());
+            let q = RegionQuery {
+                contig,
+                region: Region {
+                    start,
+                    end,
+                    width: end - start + 1,
+                },
+                samples: srefs.as_deref(),
+                filter: if pass_only { Filter::Pass } else { Filter::All },
+            };
+            ds.load_dosages(
+                &q,
+                BcfOptions {
+                    callable: Callable::All,
+                    skip_non_snps,
+                },
+            )
+        })
+        .map_err(py_err)?;
+    dosages_to_pytuple(py, blk)
+}
+
+#[pyfunction]
+#[pyo3(name = "bcf_qc_scan", signature = (path, contig, start, end, samples=None, pass_only=true, skip_non_snps=false))]
+#[allow(clippy::too_many_arguments)]
+fn py_bcf_qc_scan<'py>(
+    py: Python<'py>,
+    path: &str,
+    contig: &str,
+    start: u64,
+    end: u64,
+    samples: Option<Vec<String>>,
+    pass_only: bool,
+    skip_non_snps: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let qc = py
+        .detach(|| {
+            let ds = BcfDataset::open(path)?;
+            let srefs: Option<Vec<&str>> = samples
+                .as_ref()
+                .map(|v| v.iter().map(String::as_str).collect());
+            let q = RegionQuery {
+                contig,
+                region: Region {
+                    start,
+                    end,
+                    width: end - start + 1,
+                },
+                samples: srefs.as_deref(),
+                filter: if pass_only { Filter::Pass } else { Filter::All },
+            };
+            ds.qc_scan(
+                &q,
+                BcfOptions {
+                    callable: Callable::All,
+                    skip_non_snps,
+                },
+            )
+        })
+        .map_err(py_err)?;
+    qc_to_pydict(py, qc)
+}
+
+#[pyfunction]
+#[pyo3(name = "bcf_scan_windows", signature = (path, contig, start, end, width, pop_a, pop_b, pass_only=true, skip_non_snps=false))]
+#[allow(clippy::too_many_arguments)]
+fn py_bcf_scan_windows<'py>(
+    py: Python<'py>,
+    path: &str,
+    contig: &str,
+    start: u64,
+    end: u64,
+    width: u64,
+    pop_a: Vec<String>,
+    pop_b: Vec<String>,
+    pass_only: bool,
+    skip_non_snps: bool,
+) -> PyResult<Bound<'py, PyList>> {
+    let windows = py
+        .detach(|| {
+            let ds = BcfDataset::open(path)?;
+            let a: Vec<&str> = pop_a.iter().map(String::as_str).collect();
+            let b: Vec<&str> = pop_b.iter().map(String::as_str).collect();
+            let q = Query {
+                contig,
+                region: Region { start, end, width },
+                populations: [&a, &b],
+                filter: if pass_only { Filter::Pass } else { Filter::All },
+            };
+            let mut windows = Vec::new();
+            ds.scan_windows(
+                &q,
+                BcfOptions {
+                    callable: Callable::All,
+                    skip_non_snps,
+                },
+                |w| windows.push(w),
+            )?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(windows)
+        })
+        .map_err(py_err)?;
+    windows_to_pylist(py, windows)
+}
+
+// === Phase 6: tskit .trees kastore loader & branch/site statistics ===
+
+fn parse_stat_mode(mode: &str) -> PyResult<StatMode> {
+    match mode {
+        "branch" => Ok(StatMode::Branch),
+        "site" => Ok(StatMode::Site),
+        other => Err(PyValueError::new_err(format!(
+            "invalid mode '{other}': expected 'branch' or 'site'"
+        ))),
+    }
+}
+
+#[pyfunction]
+#[pyo3(name = "tskit_info")]
+fn py_tskit_info<'py>(py: Python<'py>, path: &str) -> PyResult<Bound<'py, PyDict>> {
+    let ts = py.detach(|| TreeSequence::open(path)).map_err(py_err)?;
+    let d = PyDict::new(py);
+    d.set_item("sequence_length", ts.sequence_length)?;
+    d.set_item("num_nodes", ts.num_nodes())?;
+    d.set_item("num_edges", ts.num_edges())?;
+    d.set_item("num_sites", ts.num_sites())?;
+    d.set_item("num_mutations", ts.num_mutations())?;
+    d.set_item("num_samples", ts.num_samples())?;
+    d.set_item("num_individuals", ts.num_individuals)?;
+    d.set_item("num_populations", ts.num_populations)?;
+    d.set_item("num_migrations", ts.num_migrations)?;
+    d.set_item("time_units", ts.time_units)?;
+    d.set_item("uuid", ts.uuid)?;
+    d.set_item(
+        "samples",
+        ts.samples.into_iter().map(|x| x as u64).collect::<Vec<_>>(),
+    )?;
+    Ok(d)
+}
+
+#[pyfunction]
+#[pyo3(name = "tskit_diversity", signature = (path, sample_sets, mode="site", windows=None, span_normalise=true))]
+fn py_tskit_diversity<'py>(
+    py: Python<'py>,
+    path: &str,
+    sample_sets: Vec<Vec<usize>>,
+    mode: &str,
+    windows: Option<Vec<f64>>,
+    span_normalise: bool,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let st = parse_stat_mode(mode)?;
+    let k = sample_sets.len();
+    let (data, n_win) = py
+        .detach(|| {
+            let ts = TreeSequence::open(path)?;
+            let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
+            let v = ts.diversity(&refs, st, windows.as_deref(), span_normalise)?;
+            let n_win = v.len() / k.max(1);
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
+        })
+        .map_err(py_err)?;
+    to_py_arr2(py, data, n_win, k)
+}
+
+#[pyfunction]
+#[pyo3(name = "tskit_divergence", signature = (path, sample_sets, indexes, mode="site", windows=None, span_normalise=true))]
+fn py_tskit_divergence<'py>(
+    py: Python<'py>,
+    path: &str,
+    sample_sets: Vec<Vec<usize>>,
+    indexes: Vec<(usize, usize)>,
+    mode: &str,
+    windows: Option<Vec<f64>>,
+    span_normalise: bool,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let st = parse_stat_mode(mode)?;
+    let m = indexes.len();
+    let (data, n_win) = py
+        .detach(|| {
+            let ts = TreeSequence::open(path)?;
+            let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
+            let v = ts.divergence(&refs, &indexes, st, windows.as_deref(), span_normalise)?;
+            let n_win = v.len() / m.max(1);
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
+        })
+        .map_err(py_err)?;
+    to_py_arr2(py, data, n_win, m)
+}
+
+#[pyfunction]
+#[pyo3(name = "tskit_fst", signature = (path, sample_sets, indexes, mode="site", windows=None))]
+fn py_tskit_fst<'py>(
+    py: Python<'py>,
+    path: &str,
+    sample_sets: Vec<Vec<usize>>,
+    indexes: Vec<(usize, usize)>,
+    mode: &str,
+    windows: Option<Vec<f64>>,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let st = parse_stat_mode(mode)?;
+    let m = indexes.len();
+    let (data, n_win) = py
+        .detach(|| {
+            let ts = TreeSequence::open(path)?;
+            let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
+            let v = ts.fst(&refs, &indexes, st, windows.as_deref())?;
+            let n_win = v.len() / m.max(1);
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
+        })
+        .map_err(py_err)?;
+    to_py_arr2(py, data, n_win, m)
+}
+
+#[pyfunction]
+#[pyo3(name = "tskit_segregating_sites", signature = (path, sample_sets, mode="site", windows=None, span_normalise=true))]
+fn py_tskit_segregating_sites<'py>(
+    py: Python<'py>,
+    path: &str,
+    sample_sets: Vec<Vec<usize>>,
+    mode: &str,
+    windows: Option<Vec<f64>>,
+    span_normalise: bool,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let st = parse_stat_mode(mode)?;
+    let k = sample_sets.len();
+    let (data, n_win) = py
+        .detach(|| {
+            let ts = TreeSequence::open(path)?;
+            let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
+            let v = ts.segregating_sites(&refs, st, windows.as_deref(), span_normalise)?;
+            let n_win = v.len() / k.max(1);
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
+        })
+        .map_err(py_err)?;
+    to_py_arr2(py, data, n_win, k)
+}
+
+#[pyfunction]
+#[pyo3(name = "tskit_tajimas_d", signature = (path, sample_sets, mode="site", windows=None))]
+fn py_tskit_tajimas_d<'py>(
+    py: Python<'py>,
+    path: &str,
+    sample_sets: Vec<Vec<usize>>,
+    mode: &str,
+    windows: Option<Vec<f64>>,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let st = parse_stat_mode(mode)?;
+    let k = sample_sets.len();
+    let (data, n_win) = py
+        .detach(|| {
+            let ts = TreeSequence::open(path)?;
+            let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
+            let v = ts.tajimas_d(&refs, st, windows.as_deref())?;
+            let n_win = v.len() / k.max(1);
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
+        })
+        .map_err(py_err)?;
+    to_py_arr2(py, data, n_win, k)
+}
+
+#[pyfunction]
+#[pyo3(name = "tskit_f2", signature = (path, sample_sets, indexes, mode="site", windows=None, span_normalise=true))]
+fn py_tskit_f2<'py>(
+    py: Python<'py>,
+    path: &str,
+    sample_sets: Vec<Vec<usize>>,
+    indexes: Vec<(usize, usize)>,
+    mode: &str,
+    windows: Option<Vec<f64>>,
+    span_normalise: bool,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let st = parse_stat_mode(mode)?;
+    let m = indexes.len();
+    let (data, n_win) = py
+        .detach(|| {
+            let ts = TreeSequence::open(path)?;
+            let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
+            let v = ts.f2(&refs, &indexes, st, windows.as_deref(), span_normalise)?;
+            let n_win = v.len() / m.max(1);
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
+        })
+        .map_err(py_err)?;
+    to_py_arr2(py, data, n_win, m)
+}
+
+#[pyfunction]
+#[pyo3(name = "tskit_f3", signature = (path, sample_sets, indexes, mode="site", windows=None, span_normalise=true))]
+fn py_tskit_f3<'py>(
+    py: Python<'py>,
+    path: &str,
+    sample_sets: Vec<Vec<usize>>,
+    indexes: Vec<(usize, usize, usize)>,
+    mode: &str,
+    windows: Option<Vec<f64>>,
+    span_normalise: bool,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let st = parse_stat_mode(mode)?;
+    let m = indexes.len();
+    let (data, n_win) = py
+        .detach(|| {
+            let ts = TreeSequence::open(path)?;
+            let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
+            let v = ts.f3(&refs, &indexes, st, windows.as_deref(), span_normalise)?;
+            let n_win = v.len() / m.max(1);
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
+        })
+        .map_err(py_err)?;
+    to_py_arr2(py, data, n_win, m)
+}
+
+#[pyfunction]
+#[pyo3(name = "tskit_f4", signature = (path, sample_sets, indexes, mode="site", windows=None, span_normalise=true))]
+fn py_tskit_f4<'py>(
+    py: Python<'py>,
+    path: &str,
+    sample_sets: Vec<Vec<usize>>,
+    indexes: Vec<(usize, usize, usize, usize)>,
+    mode: &str,
+    windows: Option<Vec<f64>>,
+    span_normalise: bool,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let st = parse_stat_mode(mode)?;
+    let m = indexes.len();
+    let (data, n_win) = py
+        .detach(|| {
+            let ts = TreeSequence::open(path)?;
+            let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
+            let v = ts.f4(&refs, &indexes, st, windows.as_deref(), span_normalise)?;
+            let n_win = v.len() / m.max(1);
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
+        })
+        .map_err(py_err)?;
+    to_py_arr2(py, data, n_win, m)
+}
+
+#[pyfunction]
+#[pyo3(name = "tskit_afs", signature = (path, sample_set, mode="site", polarised=true, span_normalise=true))]
+fn py_tskit_afs<'py>(
+    py: Python<'py>,
+    path: &str,
+    sample_set: Vec<usize>,
+    mode: &str,
+    polarised: bool,
+    span_normalise: bool,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let st = parse_stat_mode(mode)?;
+    let v = py
+        .detach(|| {
+            let ts = TreeSequence::open(path)?;
+            ts.allele_frequency_spectrum(&sample_set, st, polarised, span_normalise)
+        })
+        .map_err(py_err)?;
+    Ok(v.into_pyarray(py))
+}
+
+#[pyfunction]
+#[pyo3(name = "tskit_load_dosages", signature = (path, diploid=false))]
+fn py_tskit_load_dosages<'py>(
+    py: Python<'py>,
+    path: &str,
+    diploid: bool,
+) -> PyResult<(Bound<'py, PyArray1<u64>>, Bound<'py, PyArray2<i8>>)> {
+    let blk = py
+        .detach(|| {
+            let ts = TreeSequence::open(path)?;
+            ts.load_dosages(diploid)
+        })
+        .map_err(py_err)?;
+    Ok((
+        blk.positions.into_pyarray(py),
+        to_py_arr2(py, blk.dosages, blk.n_variants, blk.n_samples)?,
+    ))
+}
+
+#[pyclass(name = "PyTreeSequence")]
+struct PyTreeSequence {
+    inner: TreeSequence,
+}
+
+#[pymethods]
+impl PyTreeSequence {
+    #[new]
+    fn new(py: Python<'_>, path: &str) -> PyResult<Self> {
+        let inner = py.detach(|| TreeSequence::open(path)).map_err(py_err)?;
+        Ok(Self { inner })
+    }
+
+    #[pyo3(signature = (sample_sets, mode="site", windows=None, span_normalise=true))]
+    fn diversity<'py>(
+        &self,
+        py: Python<'py>,
+        sample_sets: Vec<Vec<usize>>,
+        mode: &str,
+        windows: Option<Vec<f64>>,
+        span_normalise: bool,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let st = parse_stat_mode(mode)?;
+        let k = sample_sets.len();
+        let (data, n_win) = py
+            .detach(|| {
+                let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
+                let v = self
+                    .inner
+                    .diversity(&refs, st, windows.as_deref(), span_normalise)?;
+                let n_win = v.len() / k.max(1);
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
+            })
+            .map_err(py_err)?;
+        to_py_arr2(py, data, n_win, k)
+    }
+
+    #[pyo3(signature = (sample_sets, indexes, mode="site", windows=None, span_normalise=true))]
+    fn f4<'py>(
+        &self,
+        py: Python<'py>,
+        sample_sets: Vec<Vec<usize>>,
+        indexes: Vec<(usize, usize, usize, usize)>,
+        mode: &str,
+        windows: Option<Vec<f64>>,
+        span_normalise: bool,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let st = parse_stat_mode(mode)?;
+        let m = indexes.len();
+        let (data, n_win) = py
+            .detach(|| {
+                let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
+                let v = self
+                    .inner
+                    .f4(&refs, &indexes, st, windows.as_deref(), span_normalise)?;
+                let n_win = v.len() / m.max(1);
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
+            })
+            .map_err(py_err)?;
+        to_py_arr2(py, data, n_win, m)
+    }
+
+    #[pyo3(signature = (sample_set, mode="site", polarised=true, span_normalise=true))]
+    fn afs<'py>(
+        &self,
+        py: Python<'py>,
+        sample_set: Vec<usize>,
+        mode: &str,
+        polarised: bool,
+        span_normalise: bool,
+    ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+        let st = parse_stat_mode(mode)?;
+        let v = py
+            .detach(|| {
+                self.inner
+                    .allele_frequency_spectrum(&sample_set, st, polarised, span_normalise)
+            })
+            .map_err(py_err)?;
+        Ok(v.into_pyarray(py))
+    }
+}
+
+#[pymodule]
+fn allel_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyTreeSequence>()?;
+    macro_rules! add {
+        ($($fn:ident),+ $(,)?) => {
+            $(m.add_function(wrap_pyfunction!($fn, m)?)?;)+
+        };
+    }
+    add!(
+        py_sfs,
+        py_sfs_folded,
+        py_joint_sfs_folded,
+        py_watterson_theta,
+        py_tajima_d,
+        py_moving_tajima_d,
+        py_observed_heterozygosity,
+        py_inbreeding_coefficient,
+        py_hwe_exact_test,
+        py_weir_cockerham_fst,
+        py_rogers_huff_r,
+        py_locate_unlinked,
+        py_moving_garud_h,
+        py_moving_garud_g,
+        py_pbs,
+        py_ehh_decay,
+        py_xpehh,
+        py_ihs,
+        py_nsl,
+        py_xpnsl,
+        py_pca,
+        py_pairwise_distance,
+        py_grm,
+        py_king_kinship,
+        py_find_ibd,
+        py_patterson_f2,
+        py_average_patterson_f3,
+        py_average_patterson_d,
+        py_scan_windows,
+        py_qc_scan,
+        py_load_dosages,
+        py_read_plink_dosages,
+        py_plink_qc_scan,
+        py_plink_scan_windows,
+        py_read_vcf_dosages,
+        py_vcf_qc_scan,
+        py_vcf_scan_windows,
+        py_fay_wu_h,
+        py_fu_li_d,
+        py_fu_li_f,
+        py_windowed_watterson_theta,
+        py_windowed_weir_cockerham_fst,
+        py_all_pairs_fst,
+        py_roh_mhmm,
+        py_pc_relate,
+        py_read_bcf_dosages,
+        py_bcf_qc_scan,
+        py_bcf_scan_windows,
+        py_tskit_info,
+        py_tskit_diversity,
+        py_tskit_divergence,
+        py_tskit_fst,
+        py_tskit_segregating_sites,
+        py_tskit_tajimas_d,
+        py_tskit_f2,
+        py_tskit_f3,
+        py_tskit_f4,
+        py_tskit_afs,
+        py_tskit_load_dosages,
+    );
+    Ok(())
+}

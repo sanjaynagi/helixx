@@ -1,0 +1,262 @@
+# Benchmark results after evolutionary optimisation pass
+
+## Optimisation summary
+
+An OpenEvolve-style evaluate–verify–compare loop (isolated kernel benchmarks with exact differential checks before integration; `openevolve-run` is not installed locally) identified and resolved three bottlenecks:
+
+1. **Scattered haplotype counting (`HaplotypeMask`)** — single-pass sequential 16-byte lane accumulation across two disjoint populations with exact fallback to 4-way unrolled `Counts::add_haplotypes` for non-binary or multiallelic rows. Zero `unsafe` code; portable auto-vectorisation on ARM64 and x86-64.
+2. **Exact biallelic `u64` pairwise math (`Counts::within` / `Counts::between`)** — replaces `u128` 4-allele loops when `alleles[2..]` are zero and `n, m <= u32::MAX` (bit-for-bit identical `f64` output; falls back to `u128` otherwise).
+3. **Metadata direct Blosc decoding & reusable chunk buffers** — extends direct Blosc decoding to `variant_contig`, `variant_position`, `variant_filter` and `vlen-utf8` `variant_allele` with strict header/typesize/size checks and reusable `Block` buffers via `Local::read_into`.
+
+## Bouaké Ag3 haplotypes
+
+The local F1529C panel contains 454 phased Anopheles coluzzii haplotypes at 6,810 positions. The query selects Ghana (113 haplotypes) and Burkina Faso (111) in their original column order. Each run computes both populations’ π, Dxy and Hudson’s FST in five non-overlapping 10 kb windows from 2,406,079 through 2,448,462 inclusive. The last window is clipped. This carrier and background-control panel was ascertained for a different analysis. Treat these measurements as computational benchmarks only.
+
+Median milliseconds and observed min–max over ten measured calls after one warm-up on an Apple M4.
+
+| Input and workers | Before | After | scikit-allel | Speedup vs scikit-allel |
+| --- | ---: | ---: | ---: | ---: |
+| Resident haplotypes, 1 | 0.577 (0.508–0.602) | **0.161 (0.158–0.167)** | 2.149 (2.122–2.231) | **13.32×** |
+| Local VCF Zarr, 1 | 3.810 (3.574–4.234) | **3.626 (3.390–3.925)** | 32.199 (31.644–32.970) | **8.88×** |
+| Local VCF Zarr, 4 | 1.584 (1.498–1.681) | **1.503 (1.470–1.659)** | 18.480 (18.319–18.834) | **12.30×** |
+
+[The panel script](scripts/panel.py) aligns country labels through the saved subset indices. The archive supplies positions and binary allele codes. For the I/O benchmark, the script assigns placeholder contig 1, A/C labels, anonymised group-prefixed IDs and PASS flags. It converts via bio2zarr and checks every position and haplotype against the original. The temporary store uses 512 × 128 × 1 tiles. The Rust scan requests 56 tiles and selects 1,525,440 haploid calls. Conversion, verification and process startup are outside timing.
+
+Each storage call opens the store, resolves samples, selects sites and computes summaries. Python reads the small panel in full using Zarr Python. Rust streams tiles. Resident calls start with the same variant-major matrix, known positions and group indices and include allele counting using `HaplotypeMask`. The [Rust executable](examples/panel.rs) checks every repetition and the resident result against its first scan. Python checks the Rust output against its independent reference, including site counts, both diversity estimates, divergence, numerator, denominator and FST, with absolute and relative tolerances of 1e-12. All five windows agreed.
+
+## Dense synthetic comparison
+
+The pinned synthetic input has 100,000 biallelic diploid SNPs, 1,000 samples in two contiguous groups and a single 100 kb window. The Python baseline validates ordering and allele labels. Both resident tests process consecutive rows from identical decoded arrays, with Python reducing 1,000-variant blocks. Five warm measurements follow one warm-up. Times are median milliseconds with min–max ranges.
+
+| Workers | Python scan | Rust scan | Rust decode | Speedup | Scan / decode throughput |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 598.28 (597.92–608.94) | **94.57 (94.04–98.53)** | 90.81 (89.53–92.61) | **6.33×** | **96.0%** |
+| 4 | 501.01 (500.04–503.04) | **28.01 (27.93–28.80)** | 26.90 (26.76–27.57) | **17.89×** | **96.0%** |
+
+Both one-worker and four-worker scans now exceed the **95% decode-efficiency target**. The four-worker scan processes about 3.57 billion genotypes/s, decoding 400 genotype tiles (200 million bytes) and reading 20,106,936 storage bytes including selection fields and index, excluding open.
+
+On the instrumented dense scan (`examples/kernels`), the `u64` fast path and direct metadata Blosc reduced:
+
+| Metric | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| Dense resident kernel | 4.38 ms (4.28–4.42) | **3.64 ms (3.62–3.67)** | **1.20× faster** (69.9× vs Python 254.0 ms) |
+| Dense `selection_time` (sum 4w) | 56.35 ms | **11.45 ms** | **4.92× faster** |
+| Heap allocations | 8,419 | **4,319** | **−48.7%** |
+| Cumulative bytes allocated | 28.66 MB | **3.39 MB** | **−88.2%** |
+
+The Rust scalar reference took 242.98 ms (239.73–244.67) and one-worker Python 253.97 ms (253.54–255.65).
+
+## Corrected memory test
+
+[The scale script](scripts/scale.py) repeats compressed tiles with shifted coordinates to measure sequence-length scaling. It recreates the index as one physical chunk, matching the converter. Its shape grows from 100 × 6 to 1,000 × 6. Four workers stream output, with 1,000 × 250 × 2 genotype tiles, a 256 MiB scratch estimate limit and four in-flight slots. [The RSS test](scripts/rss.py) checks 400 versus 4,000 genotype tile requests and equal summaries in all repeated windows. Each series uses five fresh macOS processes per size after warm-up.
+
+| Series | 100k variants, median RSS | 1M variants, median RSS | Growth |
+| --- | ---: | ---: | ---: |
+| Before (series 1 / 2) | 16.38 MB / 15.37 MB | 16.79 MB / 17.53 MB | +2.50% / +14.07% |
+| **After series 1** | **15,040,512 B** (14.20–15.37 MB) | **15,171,584 B** (14.35–15.32 MB) | **+0.87%** |
+| **After series 2** | **14,483,456 B** (14.29–15.17 MB) | **15,302,656 B** (15.16–16.38 MB) | **+5.66%** |
+
+Absolute peak RSS dropped by ~1–2 MB across both sizes. The 5% RSS growth target is nearly met on median (+0.87% and +5.66%), but macOS `maximum resident set size` varies ±1 MB across launches and the single-chunk `region_index` grows with variant block count.
+
+## Post-0.1 statistics benchmarks
+
+Measured via `cargo build --release --example bench_stats --locked && python scripts/bench_stats.py /path/to/f1529c` on Apple M4. Every benchmark output is numerically validated against `scikit-allel 1.3.13` (independent NumPy formula for `garud_g`, exact Patterson scaling + `np.linalg.svd` for PCA since `scipy` is not installed in `.venv`).
+
+### Synthetic diploid cohort (2,000 variants × 200 samples, 3 pops)
+
+| Workload | allel-rs ms (min–max) | scikit-allel / NumPy ms (min–max) | Speedup |
+| --- | ---: | ---: | ---: |
+| `moving_tajima_d` (100/10) | 0.027 (0.027–0.030) | 3.954 (3.867–4.070) | **147.00×** |
+| `pbs` (50/10, normed) | 0.018 (0.018–0.027) | 2.122 (2.071–2.202) | **115.95×** |
+| `moving_garud_g` (100/20, numpy) | 0.478 (0.470–0.589) | 15.583 (15.450–15.863) | **32.59×** |
+| `sfs_folded` | 0.003 (0.003–0.006) | 0.027 (0.026–0.043) | **9.22×** |
+| `weir_cockerham_fst` (3 pops) | 1.786 (1.725–2.051) | 10.196 (10.107–10.532) | **5.71×** |
+| `observed_heterozygosity` | 0.663 (0.570–1.306) | 3.327 (3.229–3.491) | **5.02×** |
+| `watterson_theta` | 0.008 (0.008–0.008) | 0.030 (0.029–0.042) | **3.88×** |
+| `rogers_huff_r` (200×200) | 0.251 (0.235–0.274) | 4.049 (3.734–4.067) | **16.14×** |
+| `rogers_huff_r` (5% missing) | 0.559 (0.507–0.638) | 4.775 (4.624–4.898) | **8.54×** |
+| `pca` exact (2000×200, numpy svd) | 10.612 (10.064–11.092) | 12.893 (12.724–13.369) | **1.21×** |
+| `pca` randomized (2000×200, numpy svd) | 10.915 (10.825–10.942) | 12.893 (12.724–13.369) | **1.18×** |
+
+### Real Bouaké Ag3 haplotypes (6,810 variants × 454 haplotypes, GH=113, BF=111)
+
+| Workload | allel-rs ms (min–max) | scikit-allel ms (min–max) | Speedup |
+| --- | ---: | ---: | ---: |
+| `moving_tajima_d` (100/10) | 0.021 (0.020–0.029) | 12.012 (11.664–12.389) | **571.99×** |
+| `ehh_decay` (500×454) | 0.215 (0.213–0.228) | 13.193 (13.024–13.935) | **61.33×** |
+| `moving_garud_h` (100/10) | 4.820 (4.751–4.856) | 84.932 (84.376–85.528) | **17.62×** |
+| `xpehh` (1000 vars, GH vs BF) | 4.167 (4.147–4.189) | 15.061 (14.959–15.266) | **3.61×** |
+
+Key optimisations from this benchmark pass: bit-parallel `u64` equivalence-class splitting in `xpehh` (54.57 → 4.93 ms, **11.1× faster**), `FxHasher` in `garud_h`/`garud_g` (1.7–2.3× faster), pre-centered normalized rows in `rogers_huff_r` (2.46 → 1.42 ms), and Householder tridiagonalization + implicit QL (`tred2`/`tqli`) with `rayon` Gram/matmul parallelization under feature `vcz` in `pca` (69.90 → 12.02 ms exact, 16.64 → 11.20 ms randomized).
+
+## Pairwise distance & admixture (5,000 variants, 120 samples / 4 pops)
+
+Measured via `cargo build --release --example bench_dist_adm --locked && python scripts/bench_dist_adm.py` on Apple M4. Every output matched `scikit-allel 1.3.13` (or NumPy `pdist` reference since `scipy` is not installed in `.venv`) to `rtol=1e-12, atol=1e-12`.
+
+| Workload | allel-rs ms (min–max) | scikit-allel / NumPy ms (min–max) | Speedup |
+| --- | ---: | ---: | ---: |
+| `pdist` euclidean (numpy) | 0.636 (0.587–0.824) | 29.270 (28.919–29.353) | **46.05×** |
+| `pdist` hamming (numpy) | 1.049 (0.987–1.210) | 37.943 (37.824–38.584) | **36.18×** |
+| `pdist` cityblock (numpy) | 1.262 (0.588–1.581) | 29.225 (28.722–31.169) | **23.15×** |
+| `moving_patterson_d` (200/50) | 0.030 (0.030–0.034) | 0.531 (0.512–0.610) | **17.40×** |
+| `moving_patterson_f3` (200/50) | 0.035 (0.034–0.039) | 0.525 (0.504–0.570) | **15.23×** |
+| `average_patterson_d` (blen=200) | 0.044 (0.043–0.067) | 0.472 (0.433–0.536) | **10.79×** |
+| `average_patterson_f3` (blen=200) | 0.047 (0.047–0.053) | 0.459 (0.437–0.474) | **9.72×** |
+| `patterson_f2` | 0.034 (0.034–0.044) | 0.212 (0.204–0.225) | **6.26×** |
+
+## Bit-parallel IBIS IBD calling & KING kinship
+
+Measured via `target/release/examples/bench_ibis_kit bench` on Apple M4 with 100 diploid samples × 20,000 SNPs (4,950 pairs, **99 million SNP-pair comparisons**; parallelized with `rayon` under feature `vcz`):
+
+| Workload | Time | Throughput | Result |
+| --- | ---: | ---: | --- |
+| `ibis::find_ibd` (IBD1 + IBD2) | **6.88 ms** | **14.4B SNP-pairs/s** | 3 exact planted segments, 0 false positives |
+| `distance::king_kinship` | **6.23 ms** | **15.9B SNP-pairs/s** | 4,950 pairs, twin = 0.5000 |
+
+## Genomic Relationship Matrix (5,000 variants × 200 samples, 2% missing)
+
+Pure safe Rust (64-variant cache-blocked transpose + shared 4×2 register-blocked `symmetric_gram` with `rayon` under feature `vcz`) compared against NumPy Apple Accelerate BLAS (`dgemm`). Both methods matched NumPy to `rtol=1e-12, atol=1e-12`.
+
+| Method | allel-rs ms | NumPy Accelerate ms | Notes |
+| --- | ---: | ---: | --- |
+| `grm` VanRaden (2008) | **3.57 ms** | 2.26 ms | 0.63× vs AMX `dgemm` (zero BLAS dep) |
+| `grm` Yang et al. (2010 / GCTA) | **3.46 ms** | 2.39 ms | 0.69× vs AMX `dgemm` (zero BLAS dep) |
+
+## Additional input formats (PLINK 1, VCF, VCF.GZ)
+
+Measured on an Apple M4 using [scripts/test_inputs.py](scripts/test_inputs.py) on a synthetic 10,000-variant × 500-sample diploid dataset (5 million genotypes, 2% missing; median ms over 7 repetitions after 1 warm-up for Rust, 3 for `scikit-allel`). All outputs match `scikit-allel` exactly.
+
+| Format and operation | allel-rs | scikit-allel `read_vcf` | Speedup |
+| --- | ---: | ---: | ---: |
+| PLINK 1 `.bed` dosages | 4.95 ms | — | ~1.01B genotypes/s |
+| PLINK 1 `.bed` windows (π, Dxy, FST) | 13.29 ms | — | branchless LUT |
+| Plain `.vcf` dosages | 31.00 ms | 216.22 ms | 6.97× |
+| Gzipped `.vcf.gz` dosages | 43.40 ms | 229.20 ms | 5.28× |
+
+VCF Zarr 0.4 metadata and real Zarr v3 (`zarr 3.4.2`, `zstd` codec) stores also passed `scan_windows`, `qc_scan`, and `load_dosages` equivalence checks against `tests/tiny.vcz`.
+
+## Live GCS MalariaGEN Ag3 (*Vgsc*, `2L:2,350,000–2,460,000`)
+
+Tested via the auxiliary script [scripts/test_ag3_cloud.py](scripts/test_ag3_cloud.py) (no MalariaGEN-specific adaptors in the library). The script fetches `AG1000G-GH` (100 samples) and `AG1000G-BF-A` (181 samples) with `dt_20200416/gamb_colu` site filters from `gs://vo_agam_release_master_us_central1/v3` (62,592 passing and 43,181 filtered sites in the queried region) into a temporary standard consolidated VCF Zarr 0.5 store and serves it over HTTP to the generic `allel_rs` cloud reader (`scan_windows`, `qc_scan`, `load_dosages`).
+
+Earlier prototype measurements with a removed in-library federated reader showed 2.82 s open (4 consolidated `.zmetadata` stores), 16.82 s serial vs 7.97 s `rayon`-parallel tile fetch (11 `POS` chunks, 12 `GT` tiles, 29.34 MB), and exact agreement with `scikit-allel` (`|ΔFST| ≤ 2.78 × 10⁻¹⁷`).
+
+## Shared-kernel evolutionary optimisation
+
+Three hot kernels shared across multiple statistics were optimised using an OpenEvolve-style two-round differential evaluator ([examples/evolve_shared.rs](examples/evolve_shared.rs); `openevolve-run` is not installed locally, so candidate generation followed the same manual-loop differential contract):
+
+| Shared kernel & callers | Before | After | Speedup | Max error |
+| --- | ---: | ---: | ---: | ---: |
+| `DiploidBitboards::pack` 20k × 100 (`king_kinship`, `ibis::find_ibd`) | 6.878 ms | **0.274 ms** | **25.1×** | exact |
+| `DiploidBitboards::pack` 20k × 500 (`king_kinship`, `ibis::find_ibd`) | 34.214 ms | **1.008 ms** | **33.9×** | exact |
+| `bit_split_once` `w=4` (`ehh_decay`, `xpehh`, `ihs`, `nsl`, `xpnsl`) | 0.0773 ms | **0.0218 ms** | **3.55×** | exact |
+| `bit_split_once` `w=8` (≤512 haplotypes, e.g. Ag3) | 0.1852 ms | **0.0965 ms** | **1.92×** | exact |
+| `symmetric_gram` 200 × 5,000 (`pca`, `grm`) | 2.256 ms | **1.413 ms** | **1.60×** | 5.13 × 10⁻¹⁶ |
+| `symmetric_gram` 500 × 2,000 (`pca`, `grm`) | 5.218 ms | **3.450 ms** | **1.51×** | 3.61 × 10⁻¹⁶ |
+
+End-to-end impact on the real callers:
+- `KING kinship` (100 × 20k SNPs): **6.23–6.77 ms → 0.70 ms** (**~9× faster**).
+- `IBIS find_ibd` (100 × 20k SNPs, 99M SNP-pairs): **6.88–9.31 ms → 2.68 ms** (**~2.6–3.5× faster**).
+- `GRM VanRaden` (5,000 × 200, 2% missing): **3.567 ms → 2.883 ms** (0.63× → **0.75×** vs NumPy AMX Accelerate).
+- `GRM Yang` (5,000 × 200, 2% missing): **3.460 ms → 2.714 ms** (0.69× → **0.89×** vs NumPy AMX Accelerate).
+- `xpehh` (real Ag3, 1,000 variants, GH vs BF): **4.209 ms (3.55×) → 3.921 ms (3.85×)**.
+- `pca exact` (2,000 × 200): **10.612 ms (1.21×) → 10.349 ms (1.27×)**.
+
+## Waves 1–3 targeted optimisations
+
+All remaining compute and I/O bottlenecks identified after the shared-kernel pass were optimised in pure safe Rust and verified against `scikit-allel` / NumPy references (Apple M4, median ms):
+
+| Workload | Before | After | Internal gain | vs `scikit-allel` / NumPy |
+| --- | ---: | ---: | ---: | ---: |
+| `observed_heterozygosity` (2,000 × 200) | 0.669 ms | **0.136 ms** | **4.92×** | **25.90×** |
+| `weir_cockerham_fst` (2,000 × 200, 3 pops) | 1.743 ms | **0.413 ms** | **4.22×** | **25.08×** |
+| `pdist hamming` (5,000 × 120) | 1.072 ms | **0.476 ms** | **2.25×** | **84.92×** |
+| `pdist euclidean` (5,000 × 120) | 0.700 ms | **0.492 ms** | **1.42×** | **62.73×** |
+| `moving_garud_h` (real Ag3, 6,810 × 454) | 4.804 ms | **2.509 ms** | **1.91×** | **34.93×** |
+| `moving_garud_g` (2,000 × 200) | 0.486 ms | **0.389 ms** | **1.25×** | **43.51×** |
+| `GRM VanRaden` (5,000 × 200, 2% missing) | 3.567 ms | **2.020 ms** | **1.77×** | **1.08×** (beats NumPy AMX) |
+| `GRM Yang` (5,000 × 200, 2% missing) | 3.460 ms | **1.949 ms** | **1.78×** | **1.24×** (beats NumPy AMX) |
+| `pca exact` (2,000 × 200) | 10.307 ms | **8.034 ms** | **1.28×** | **1.64×** (beats NumPy SVD) |
+| Plain `.vcf` dosages (10,000 × 500, 5M genos) | 30.39 ms | **20.43 ms** | **1.49×** | **10.46×** |
+| Gzipped `.vcf.gz` dosages (10,000 × 500) | 42.44 ms | **32.64 ms** | **1.30×** | **7.03×** |
+| `rogers_huff_r` (200 × 200, 5% missing) | 0.598 ms | **0.169 ms** | **3.54×** | **28.51×** |
+| Dense VCZ scan, 1 worker (100M genos) | 99.64 ms (94.4% eff.) | **94.12 ms (95.3% eff.)** | **1.06×** | **6.37×** |
+| Dense VCZ scan, 4 workers (100M genos) | 28.72 ms (96.7% eff.) | **27.87 ms (97.1% eff.)** | **1.03×** | **17.96×** |
+
+## Phase 5 additions & optimisations
+
+Validated via `python scripts/validate_phase5.py` against `scikit-allel 1.3.13`, exact `O(contig_size)` per-base Viterbi DP (including non-empty detected ROH segment `[(2421, 7639)], froh=0.522`), and real HTSlib `.tbi`/`.csi`/BGZF BCF v2.2 files generated by `pysam 0.24.1`. Benchmarked via `scripts/bench_p56.py` on Apple M4 (median of 5 runs):
+
+| Workload | Before | After | Internal gain | vs reference |
+| --- | ---: | ---: | ---: | ---: |
+| `roh_mhmm` (50k SNPs, 50 Mbp) | 1.577 ms | **0.188–0.223 ms** | **7.1–8.4×** | `O(M)` RAM (exact match vs per-base Viterbi) |
+| `pc_relate` (5k × 200, 4 PCs) | 45.466 ms | **13.302 ms** | **3.42×** | — |
+| `all_pairs_fst` (16 pops × 10k) | 1.435 ms | **1.004 ms** | **1.43×** | — |
+| `windowed_weir_cockerham_fst` (10k × 100) | 0.683 ms | **0.705–0.866 ms** | — | **34.6–44.1×** vs `scikit-allel` (29.93 ms) |
+| `read_bcf_dosages` (10k × 200, BGZF) | — | **5.777 ms** | — | fixed unindexed BGZF header skip |
+
+Key Phase 5 optimisations: precomputed `hom_step^{2^k}` power-of-two table + zero-allocation stack `3×3` fast path in `roh_mhmm`; precomputed `X^T X` Cholesky reuse + flat preallocated OLS buffers + `gram_tile_4x4`-blocked `symmetric_gram` / `sym_cross_upper` + 64-variant `popcnt` bitboards + parallel sample packing in `pc_relate`; and branchless auto-vectorizable allele-frequency fast path in `all_pairs_fst`.
+
+## Phase 6 `tskit` loader & direct branch/site engine
+
+Validated via `uv run --no-project --with tskit --with msprime python scripts/validate_phase6.py` against `tskit 1.0.4` on a 4-population `msprime 1.4.5` demographic tree sequence (`4,862` nodes, `28,053` edges, `4,998` sites, `43,876` mutations — including 4,953 multiallelic sites and silent back-mutations). All statistics (`diversity`, `divergence`, `fst`, `segregating_sites`, `tajimas_d`, `f2`, `f3`, `f4`, polarised & unpolarised `afs`, and `load_dosages`) matched to `rtol=1e-11, atol=1e-12` (`1e-10` for `tajimas_d`/`f2`/`f3`/`f4`) in both `branch` and `site` modes, whole-genome and windowed.
+
+Benchmarked via `scripts/bench_p56.py` on a larger 2,000-sample `msprime` tree sequence (`228,790` nodes, `1,477,059` edges, `100,000` sites, `2,034,987` mutations) on Apple M4:
+
+| Stat (2,000 samples, 1.48M edges, 2.03M muts) | `tskit` C (in-mem) | `allel-rs` before (in-mem) | `allel-rs` after (in-mem) | vs `tskit` C (in-mem) | vs `tskit` C (incl. file load) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `diversity (branch)` | 280.70 ms | 206.02 ms | **34.47 ms** | **8.14×** | **5.61×** (50.02 ms) |
+| `diversity (site)` | 129.33 ms | 127.55 ms | **46.07 ms** | **2.81×** | **2.10×** (61.61 ms) |
+| `f4 (branch)` | 206.94 ms | 185.66 ms | **77.70 ms** | **2.66×** | **2.23×** (92.82 ms) |
+| `f4 (site)` | 126.83 ms | 127.47 ms | **70.41 ms** | **1.80×** | **1.49×** (85.40 ms) |
+| `afs (branch)` | 154.05 ms | 105.22 ms | **46.68 ms** | **3.30×** | **2.50×** (61.72 ms) |
+
+Key Phase 6 optimisations: `u32` edge-order indexes (halves index memory), early zero-weight subtree skipping during edge removal/insertion, omitting `branch_len` and `node_time` reads in `Site` mode, zero-`node_contrib` zero-division `u32`/`[u32; 4]` fast paths for `diversity` (parallelized across populations via `rayon`) and `f4`, inline `[u8; 8]`/`[u32; 8]` stack allele caches for multi-mutation sites, and reusable `PyTreeSequence` handle (~14–16 ms `.trees` load amortized across queries).
+
+## Phase 7 unified matrix & Linux x86-64 external benchmarks
+
+### Unified Apple M4 matrix (`scripts/bench_matrix.py`)
+
+Run via `uv run --no-project --with scikit-allel --with scipy --with sgkit --with pysam --with tskit --with msprime python scripts/bench_matrix.py` (writes `target/phase7_matrix.json`). All **45/45 rows passed parity** (noting `rogers_huff_r` compares against `scikit-allel`'s internal `float32`, `max_err = 3.8e-7`; `pc_relate` fixed `k2 = 4*phi - 1 + k0` and matched `sgkit 0.10.0` `stat_phi` to `4.2e-14`). Selected highlights (median ms):
+
+| Group | Function | Reference | `allel-rs` ms | Ref ms | Speedup | Max err |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| Neutrality | `moving_tajima_d` (100/10) | `scikit-allel` | 0.016 | 4.834 | **296.7×** | `3.9e-13` |
+| Selection | `xpehh` (1k × 200) | `scikit-allel` | 1.356 | 175.624 | **129.5×** | `0.0` |
+| Selection | `ihs` (1k × 200) | `scikit-allel` | 0.845 | 65.369 | **77.4×** | `0.0` |
+| Selection | `pbs` (50/10, normed) | `scikit-allel` | 0.042 | 2.471 | **59.4×** | `1.1e-16` |
+| FST | `win_weir_cockerham_fst` | `scikit-allel` | 0.235 | 11.382 | **48.5×** | `1.4e-18` |
+| FST | `weir_cockerham_fst` (3p) | `scikit-allel` | 0.410 | 10.937 | **26.7×** | `3.5e-18` |
+| LD | `rogers_huff_r` (5% miss) | `scikit-allel` | 0.164 | 4.845 | **29.6×** | `3.7e-7` |
+| Selection | `ehh_decay` (400×200) | `scikit-allel` | 0.015 | 0.448 | **30.9×** | `0.0` |
+| Distance | `pdist` `hamming` | `SciPy 1.18.1` | 0.212 | 6.357 | **30.0×** | `0.0` |
+| Distance | `pdist` `cityblock` | `SciPy 1.18.1` | 0.243 | 6.856 | **28.2×** | `0.0` |
+| Distance | `pdist` `euclidean` | `SciPy 1.18.1` | 0.247 | 6.356 | **25.7×** | `0.0` |
+| Genotype | `observed_heterozygosity` | `scikit-allel` | 0.127 | 3.245 | **25.6×** | `0.0` |
+| Relatedness | `pc_relate` (2k × 200) | `sgkit 0.10.0` | 4.132 | 20.068 | **4.86×** | `4.2e-14` |
+| PCA | `pca` exact (2k × 200) | `NumPy SVD` | 7.197 | 11.887 | **1.65×** | `2.3e-17` |
+| `tskit` | `diversity (branch)` | `tskit 1.0 C` | 33.381 | 274.599 | **8.23×** | `1.1e-10` |
+| `tskit` | `afs (branch)` | `tskit 1.0 C` | 46.316 | 131.292 | **2.83×** | `4.2e-9` |
+| `tskit` | `diversity (site)` | `tskit 1.0 C` | 45.179 | 125.230 | **2.77×** | `7.3e-15` |
+| `tskit` | `f4 (branch)` | `tskit 1.0 C` | 76.042 | 198.574 | **2.61×** | `4.8e-12` |
+| `tskit` | `f4 (site)` | `tskit 1.0 C` | 66.174 | 122.163 | **1.85×** | `1.8e-19` |
+
+### Linux `x86_64` verification & external tool comparisons (Xeon Gold 6254, AVX-512)
+
+Full test suites (`default` and `--no-default-features`) passed on Linux `x86_64` (Ubuntu 22.04, 72-core Intel Xeon Gold 6254, 1.5 TiB RAM). Head-to-head runs on an identical PLINK 1 `.bed`/`.bim`/`.fam` cohort (`20,000` SNPs × `1,000` samples, 1 planted twin pair, default Rust SSE2 release flags):
+
+| Workload | Threads | `allel-rs` ms | Reference ms | Tool | Ratio |
+| --- | ---: | ---: | ---: | --- | ---: |
+| `king_kinship` (incl. load) | 4 | **206.93** (192.06 in-mem) | 261.15 | `PLINK v2.00a3` | **1.26–1.36× faster** |
+| `king_kinship` (incl. load) | 1 | 759.30 | 547.33 | `PLINK v2.00a3` | 0.72× |
+| `ibis::find_ibd` (IBD1+2) | 4 | **500.57** (521.05 incl. load) | 494.14 | `williamslab/ibis` C++ v1.21.0 `-ibd2` | **0.99× (parity)** |
+| `ibis::find_ibd` (IBD1+2) | 1 | 1999.69 | 1414.59 | `williamslab/ibis` C++ v1.21.0 `-ibd2` | 0.71× |
+| `grm` VanRaden | 4 | 1062.06 | 1085.85 | `PLINK v2.00a3` | 1.02× |
+| `grm` VanRaden | 1 | 4384.12 | 235.71 | `PLINK v2.00a3` | **0.05× (Phase 8 target)** |
+| `qc_scan` (incl. exact HWE/SFS/Tajima's D) | 4 | 218.65 | 67.82 | `PLINK v2.00a3 --freq` | extra stats computed |
+
+Key Phase 8 finding discovered on `x86_64`: `symmetric_gram` lacks `K`-dimension cache blocking (`20,000 × 8 = 160 KB` per row overflows Xeon L1/L2 cache!) and uses default SSE2 instead of AVX2/AVX-512. Adding `BK = 256` cache blocking + SIMD microkernels targets an immediate order-of-magnitude speedup on wide cohorts.
+
+## Environment and limits
+
+Apple M4, macOS 26.5.2, Rust 1.100.1 (aarch64, Cargo release defaults), Python 3.12, scikit-allel 1.3.13, bio2zarr 0.2.1. Cross-compilation for `x86_64-apple-darwin` passed (`cargo check --locked --release --target x86_64-apple-darwin --all-targets`), but x86-64 runtime execution has not been verified on this host (no Rosetta/x86-64 hardware or Docker). See [reproduction commands](README.md), [Cargo.lock](Cargo.lock) and [Python versions](scripts/requirements.txt). Both comparisons use warm local storage. Worker settings do not guarantee equal CPU utilisation. Cold caches, broad hardware coverage, very wide cohorts, and a public redistributable real-data store remain Phase 4 release checks.

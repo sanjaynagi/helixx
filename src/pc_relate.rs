@@ -1,0 +1,584 @@
+//! PC-Relate: ancestry-adjusted kinship and IBD0/IBD2 estimators (Conomos et al. 2016, AJHG).
+//!
+//! Fits per-variant OLS on `[1, PC_1, ..., PC_K]` to estimate individual-specific allele
+//! frequencies `mu_vs`, then computes pairwise ancestry-adjusted kinship `phi_ij` and
+//! `k0` (zero alleles shared IBD) / `k2` (two alleles shared IBD) across jointly called
+//! diploid biallelic dosages (`0, 1, 2`, negative = missing).
+//!
+//! Optimised execution:
+//! - Precomputes `X^T X` once and subtracts only missing samples per variant.
+//! - Stack-allocated Cholesky solver for `n_pcs + 1 <= 16`.
+//! - Reduces all continuous terms (`phi_num`, `phi_den`, `k0_den`, `k2_num`, `k2_den`) to
+//!   the evolved `4×4` dual-lane register-blocked `symmetric_gram` microkernel.
+//! - Counts `IBS0` (`0/2` or `2/0`) and joint heterozygotes (`1/1`) with 64-variant `popcnt`
+//!   bitboards (`0` branches, `0` float genotype reconstructions).
+use crate::{Result, symmetric_gram};
+
+/// Output of `pc_relate`: condensed upper-triangle (`i < j`) relatedness estimates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PcRelateResult {
+    pub phi: Vec<f64>,
+    pub k0: Vec<f64>,
+    pub k2: Vec<f64>,
+}
+
+const MAX_STACK_M: usize = 16;
+
+/// Solve symmetric positive-definite `A x = b` (`m x m`) via Cholesky decomposition.
+/// Uses stack storage for `m <= 16`.
+#[inline]
+fn solve_spd_into(a: &[f64], b: &[f64], m: usize, out: &mut [f64]) -> bool {
+    if m <= MAX_STACK_M {
+        let mut l = [0.0f64; MAX_STACK_M * MAX_STACK_M];
+        let mut y = [0.0f64; MAX_STACK_M];
+        for i in 0..m {
+            for j in 0..=i {
+                let mut sum = a[i * m + j];
+                for k in 0..j {
+                    sum -= l[i * m + k] * l[j * m + k];
+                }
+                if i == j {
+                    if sum <= 1e-12 {
+                        return false;
+                    }
+                    l[i * m + j] = sum.sqrt();
+                } else {
+                    l[i * m + j] = sum / l[j * m + j];
+                }
+            }
+        }
+        for i in 0..m {
+            let mut sum = b[i];
+            for k in 0..i {
+                sum -= l[i * m + k] * y[k];
+            }
+            y[i] = sum / l[i * m + i];
+        }
+        for i in (0..m).rev() {
+            let mut sum = y[i];
+            for k in (i + 1)..m {
+                sum -= l[k * m + i] * out[k];
+            }
+            out[i] = sum / l[i * m + i];
+        }
+        true
+    } else {
+        let mut l = vec![0.0f64; m * m];
+        let mut y = vec![0.0f64; m];
+        for i in 0..m {
+            for j in 0..=i {
+                let mut sum = a[i * m + j];
+                for k in 0..j {
+                    sum -= l[i * m + k] * l[j * m + k];
+                }
+                if i == j {
+                    if sum <= 1e-12 {
+                        return false;
+                    }
+                    l[i * m + j] = sum.sqrt();
+                } else {
+                    l[i * m + j] = sum / l[j * m + j];
+                }
+            }
+        }
+        for i in 0..m {
+            let mut sum = b[i];
+            for k in 0..i {
+                sum -= l[i * m + k] * y[k];
+            }
+            y[i] = sum / l[i * m + i];
+        }
+        for i in (0..m).rev() {
+            let mut sum = y[i];
+            for k in (i + 1)..m {
+                sum -= l[k * m + i] * out[k];
+            }
+            out[i] = sum / l[i * m + i];
+        }
+        true
+    }
+}
+
+/// General upper-triangle symmetric cross matrix `A B^T + B A^T` (condensed `i < j`)
+/// using the evolved `4×4` dual-lane `gram_tile_4x4` microkernel + optional `rayon`.
+fn sym_cross_upper(a: &[f64], b: &[f64], n_samples: usize, mv: usize, out: &mut [f64]) {
+    let mut row_off = Vec::with_capacity(n_samples);
+    let mut acc = 0usize;
+    for i in 0..n_samples.saturating_sub(1) {
+        row_off.push(acc);
+        acc += n_samples - 1 - i;
+    }
+    let compute_block = |i0: usize, block_len: usize, dst_all: &mut [f64]| {
+        if block_len == 4 {
+            let a0 = &a[i0 * mv..(i0 + 1) * mv];
+            let a1 = &a[(i0 + 1) * mv..(i0 + 2) * mv];
+            let a2 = &a[(i0 + 2) * mv..(i0 + 3) * mv];
+            let a3 = &a[(i0 + 3) * mv..(i0 + 4) * mv];
+            let b0 = &b[i0 * mv..(i0 + 1) * mv];
+            let b1 = &b[(i0 + 1) * mv..(i0 + 2) * mv];
+            let b2 = &b[(i0 + 2) * mv..(i0 + 3) * mv];
+            let b3 = &b[(i0 + 3) * mv..(i0 + 4) * mv];
+            let mut j = i0;
+            while j + 3 < n_samples {
+                let ca0 = &a[j * mv..(j + 1) * mv];
+                let ca1 = &a[(j + 1) * mv..(j + 2) * mv];
+                let ca2 = &a[(j + 2) * mv..(j + 3) * mv];
+                let ca3 = &a[(j + 3) * mv..(j + 4) * mv];
+                let cb0 = &b[j * mv..(j + 1) * mv];
+                let cb1 = &b[(j + 1) * mv..(j + 2) * mv];
+                let cb2 = &b[(j + 2) * mv..(j + 3) * mv];
+                let cb3 = &b[(j + 3) * mv..(j + 4) * mv];
+                let ab = crate::gram_tile_4x4(a0, a1, a2, a3, cb0, cb1, cb2, cb3);
+                let ba = crate::gram_tile_4x4(b0, b1, b2, b3, ca0, ca1, ca2, ca3);
+                for r in 0..4 {
+                    let i = i0 + r;
+                    for c in 0..4 {
+                        let jj = j + c;
+                        if jj > i {
+                            let idx = (row_off[i] - row_off[i0]) + (jj - i - 1);
+                            dst_all[idx] = ab[r][c] + ba[r][c];
+                        }
+                    }
+                }
+                j += 4;
+            }
+            while j < n_samples {
+                let caj = &a[j * mv..(j + 1) * mv];
+                let cbj = &b[j * mv..(j + 1) * mv];
+                for r in 0..4 {
+                    let i = i0 + r;
+                    if j > i {
+                        let ai = &a[i * mv..(i + 1) * mv];
+                        let bi = &b[i * mv..(i + 1) * mv];
+                        let idx = (row_off[i] - row_off[i0]) + (j - i - 1);
+                        dst_all[idx] = crate::dot_f64(ai, cbj) + crate::dot_f64(bi, caj);
+                    }
+                }
+                j += 1;
+            }
+        } else {
+            for r in 0..block_len {
+                let i = i0 + r;
+                let ai = &a[i * mv..(i + 1) * mv];
+                let bi = &b[i * mv..(i + 1) * mv];
+                for j in (i + 1)..n_samples {
+                    let aj = &a[j * mv..(j + 1) * mv];
+                    let bj = &b[j * mv..(j + 1) * mv];
+                    let idx = (row_off[i] - row_off[i0]) + (j - i - 1);
+                    dst_all[idx] = crate::dot_f64(ai, bj) + crate::dot_f64(bi, aj);
+                }
+            }
+        }
+    };
+    #[cfg(feature = "vcz")]
+    if n_samples >= 32 {
+        use rayon::prelude::*;
+        let n_blk = n_samples.saturating_sub(1).div_ceil(4);
+        let slices: Vec<(usize, usize, Vec<f64>)> = (0..n_blk)
+            .into_par_iter()
+            .map(|blk| {
+                let i0 = blk * 4;
+                let len = n_samples.saturating_sub(1 + i0).min(4);
+                let last_r = i0 + len - 1;
+                let total = (row_off[last_r] - row_off[i0]) + (n_samples - 1 - last_r);
+                let mut buf = vec![0.0f64; total];
+                compute_block(i0, len, &mut buf);
+                (row_off[i0], total, buf)
+            })
+            .collect();
+        for (start, len, buf) in slices {
+            out[start..start + len].copy_from_slice(&buf);
+        }
+        return;
+    }
+    let mut i0 = 0usize;
+    while i0 + 1 < n_samples {
+        let len = (n_samples - 1 - i0).min(4);
+        let start = row_off[i0];
+        let last_r = i0 + len - 1;
+        let total = (row_off[last_r] - start) + (n_samples - 1 - last_r);
+        compute_block(i0, len, &mut out[start..start + total]);
+        i0 += len;
+    }
+}
+
+/// Compute PC-Relate ancestry-adjusted kinship (`phi`), `k0`, and `k2` in condensed
+/// upper-triangle order (`i < j`).
+///
+/// - `dosages`: row-major `(n_variants, n_samples)` diploid dosages (`0, 1, 2`, `<0` missing).
+/// - `pcs`: row-major `(n_samples, n_pcs)` principal component coordinates (e.g. from `pca::pca`).
+/// - `maf_thresh`: clip individual-specific allele frequencies to `[maf_thresh, 1 - maf_thresh]`
+///   (Conomos et al. default `0.01`).
+pub fn pc_relate(
+    dosages: &[i8],
+    n_variants: usize,
+    n_samples: usize,
+    pcs: &[f64],
+    n_pcs: usize,
+    maf_thresh: f64,
+) -> Result<PcRelateResult> {
+    if dosages.len() != n_variants.checked_mul(n_samples).ok_or("shape overflow")? {
+        return Err("invalid dosage matrix shape for pc_relate".into());
+    }
+    if pcs.len() != n_samples.checked_mul(n_pcs).ok_or("shape overflow")? {
+        return Err("invalid PCs shape for pc_relate".into());
+    }
+    if !(0.0..0.5).contains(&maf_thresh) {
+        return Err("maf_thresh must be in (0, 0.5)".into());
+    }
+    let pairs = n_samples.saturating_mul(n_samples.saturating_sub(1)) / 2;
+    if pairs == 0 || n_variants == 0 {
+        return Ok(PcRelateResult {
+            phi: vec![f64::NAN; pairs],
+            k0: vec![f64::NAN; pairs],
+            k2: vec![f64::NAN; pairs],
+        });
+    }
+
+    // Build design matrix rows: [1.0, pc_0, ..., pc_{K-1}] of width m = n_pcs + 1.
+    let m = n_pcs + 1;
+    let mut design = vec![1.0f64; n_samples * m];
+    for s in 0..n_samples {
+        design[s * m + 1..s * m + m].copy_from_slice(&pcs[s * n_pcs..(s + 1) * n_pcs]);
+    }
+    // Precompute full `X^T X + 1e-10 * I` once; variants with missing data just subtract missing rows.
+    let mut ata_full = vec![0.0f64; m * m];
+    for s in 0..n_samples {
+        let ds = &design[s * m..(s + 1) * m];
+        for i in 0..m {
+            for j in 0..=i {
+                ata_full[i * m + j] += ds[i] * ds[j];
+            }
+        }
+    }
+    for i in 0..m {
+        for j in (i + 1)..m {
+            ata_full[i * m + j] = ata_full[j * m + i];
+        }
+        ata_full[i * m + i] += 1e-10;
+    }
+    let eps = maf_thresh.max(1e-6);
+
+    // Precompute Cholesky solution for complete rows once: `beta_col = (X^T X)^-1 X^T`.
+    // For complete variants (no missing calls), `beta = (X^T X)^-1 (X^T y)` needs NO Cholesky!
+    let mut chol_l = vec![0.0f64; m * m];
+    let full_spd = {
+        let mut ok = true;
+        for i in 0..m {
+            for j in 0..=i {
+                let mut sum = ata_full[i * m + j];
+                for k in 0..j {
+                    sum -= chol_l[i * m + k] * chol_l[j * m + k];
+                }
+                if i == j {
+                    if sum <= 1e-12 {
+                        ok = false;
+                        break;
+                    }
+                    chol_l[i * m + j] = sum.sqrt();
+                } else {
+                    chol_l[i * m + j] = sum / chol_l[j * m + j];
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        ok
+    };
+
+    // Per-variant OLS fit directly into flat preallocated `(n_variants, n_samples)` buffers
+    // — ZERO heap allocations per variant!
+    let mut z_all = vec![0.0f64; n_variants * n_samples];
+    let mut sd_all = vec![0.0f64; n_variants * n_samples];
+    let mut mu_all = vec![0.0f64; n_variants * n_samples];
+    let mut is_valid = vec![0u8; n_variants];
+
+    let fit_slice = |v_start: usize,
+                     z_s: &mut [f64],
+                     sd_s: &mut [f64],
+                     mu_s: &mut [f64],
+                     ok_s: &mut [u8]|
+     -> Result<()> {
+        let mut atb_stk = [0.0f64; MAX_STACK_M];
+        let mut atb_heap = if m > MAX_STACK_M {
+            vec![0.0f64; m]
+        } else {
+            Vec::new()
+        };
+        let mut beta_stk = [0.0f64; MAX_STACK_M];
+        let mut beta_heap = if m > MAX_STACK_M {
+            vec![0.0f64; m]
+        } else {
+            Vec::new()
+        };
+        let mut y_stk = [0.0f64; MAX_STACK_M];
+        let mut y_heap = if m > MAX_STACK_M {
+            vec![0.0f64; m]
+        } else {
+            Vec::new()
+        };
+        let mut ata = vec![0.0f64; m * m];
+
+        for (lv, ok_slot) in ok_s.iter_mut().enumerate() {
+            let v = v_start + lv;
+            let row = &dosages[v * n_samples..(v + 1) * n_samples];
+            let atb: &mut [f64] = if m <= MAX_STACK_M {
+                atb_stk[..m].fill(0.0);
+                &mut atb_stk[..m]
+            } else {
+                atb_heap.fill(0.0);
+                &mut atb_heap
+            };
+            let mut missing = 0usize;
+            for (s, &g) in row.iter().enumerate() {
+                if g < 0 {
+                    missing += 1;
+                    continue;
+                }
+                if g > 2 {
+                    return Err("pc_relate expects diploid dosages in 0, 1, 2, or <0".into());
+                }
+                if g == 0 {
+                    continue;
+                }
+                let gf = g as f64;
+                let ds = &design[s * m..(s + 1) * m];
+                for i in 0..m {
+                    atb[i] += ds[i] * gf;
+                }
+            }
+            if n_samples - missing <= m {
+                continue;
+            }
+            let beta: &mut [f64] = if m <= MAX_STACK_M {
+                &mut beta_stk[..m]
+            } else {
+                &mut beta_heap
+            };
+            if missing == 0 && full_spd {
+                let y: &mut [f64] = if m <= MAX_STACK_M {
+                    &mut y_stk[..m]
+                } else {
+                    &mut y_heap
+                };
+                for i in 0..m {
+                    let mut sum = atb[i];
+                    for k in 0..i {
+                        sum -= chol_l[i * m + k] * y[k];
+                    }
+                    y[i] = sum / chol_l[i * m + i];
+                }
+                for i in (0..m).rev() {
+                    let mut sum = y[i];
+                    for k in (i + 1)..m {
+                        sum -= chol_l[k * m + i] * beta[k];
+                    }
+                    beta[i] = sum / chol_l[i * m + i];
+                }
+            } else {
+                ata.copy_from_slice(&ata_full);
+                for (s, &g) in row.iter().enumerate() {
+                    if g < 0 {
+                        let ds = &design[s * m..(s + 1) * m];
+                        for i in 0..m {
+                            for j in 0..=i {
+                                ata[i * m + j] -= ds[i] * ds[j];
+                            }
+                        }
+                    }
+                }
+                for i in 0..m {
+                    for j in (i + 1)..m {
+                        ata[i * m + j] = ata[j * m + i];
+                    }
+                }
+                if !solve_spd_into(&ata, atb, m, beta) {
+                    continue;
+                }
+            }
+            let zr = &mut z_s[lv * n_samples..(lv + 1) * n_samples];
+            let sdr = &mut sd_s[lv * n_samples..(lv + 1) * n_samples];
+            let mur = &mut mu_s[lv * n_samples..(lv + 1) * n_samples];
+            for (s, &g) in row.iter().enumerate() {
+                if g < 0 {
+                    continue;
+                }
+                let ds = &design[s * m..(s + 1) * m];
+                let mut pred = 0.0f64;
+                for i in 0..m {
+                    pred += ds[i] * beta[i];
+                }
+                let mu = (0.5 * pred).clamp(eps, 1.0 - eps);
+                zr[s] = g as f64 - 2.0 * mu;
+                sdr[s] = (mu * (1.0 - mu)).sqrt();
+                mur[s] = mu;
+            }
+            *ok_slot = 1;
+        }
+        Ok(())
+    };
+
+    let chunk_v = 128usize;
+    #[cfg(feature = "vcz")]
+    if n_variants >= chunk_v {
+        use rayon::prelude::*;
+        z_all
+            .par_chunks_mut(chunk_v * n_samples)
+            .zip(sd_all.par_chunks_mut(chunk_v * n_samples))
+            .zip(mu_all.par_chunks_mut(chunk_v * n_samples))
+            .zip(is_valid.par_chunks_mut(chunk_v))
+            .enumerate()
+            .try_for_each(|(bi, (((zs, sds), mus), oks))| {
+                fit_slice(bi * chunk_v, zs, sds, mus, oks)
+            })?;
+    } else {
+        fit_slice(0, &mut z_all, &mut sd_all, &mut mu_all, &mut is_valid)?;
+    }
+    #[cfg(not(feature = "vcz"))]
+    {
+        let _ = chunk_v;
+        fit_slice(0, &mut z_all, &mut sd_all, &mut mu_all, &mut is_valid)?;
+    }
+
+    let valid_idx: Vec<usize> = is_valid
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &f)| (f != 0).then_some(i))
+        .collect();
+    let mv = valid_idx.len();
+    if mv == 0 {
+        return Ok(PcRelateResult {
+            phi: vec![f64::NAN; pairs],
+            k0: vec![f64::NAN; pairs],
+            k2: vec![f64::NAN; pairs],
+        });
+    }
+
+    // Pack sample-major matrices for `symmetric_gram` + 64-variant `popcnt` bitboards.
+    let n_words = mv.div_ceil(64);
+    let mut z_t = vec![0.0f64; n_samples * mv];
+    let mut sd_t = vec![0.0f64; n_samples * mv];
+    let mut mu2_t = vec![0.0f64; n_samples * mv];
+    let mut q2_t = vec![0.0f64; n_samples * mv];
+    let mut b_hom0 = vec![0u64; n_samples * n_words];
+    let mut b_hom2 = vec![0u64; n_samples * n_words];
+
+    let pack_sample = |s: usize,
+                       z_row: &mut [f64],
+                       sd_row: &mut [f64],
+                       mu2_row: &mut [f64],
+                       q2_row: &mut [f64],
+                       h0_row: &mut [u64],
+                       h2_row: &mut [u64]| {
+        for (vi, &orig_v) in valid_idx.iter().enumerate() {
+            let idx = orig_v * n_samples + s;
+            let g = dosages[idx];
+            if g < 0 {
+                continue;
+            }
+            let sd = sd_all[idx];
+            let mu = mu_all[idx];
+            let q = 1.0 - mu;
+            z_row[vi] = z_all[idx];
+            sd_row[vi] = sd;
+            mu2_row[vi] = mu * mu;
+            q2_row[vi] = q * q;
+            let w = vi / 64;
+            let bit = 1u64 << (vi & 63);
+            match g {
+                0 => h0_row[w] |= bit,
+                2 => h2_row[w] |= bit,
+                _ => {}
+            }
+        }
+    };
+
+    #[cfg(feature = "vcz")]
+    if n_samples >= 32 {
+        use rayon::prelude::*;
+        z_t.par_chunks_mut(mv)
+            .zip(sd_t.par_chunks_mut(mv))
+            .zip(mu2_t.par_chunks_mut(mv))
+            .zip(q2_t.par_chunks_mut(mv))
+            .zip(b_hom0.par_chunks_mut(n_words))
+            .zip(b_hom2.par_chunks_mut(n_words))
+            .enumerate()
+            .for_each(|(s, (((((zr, sdr), m2r), q2r), h0r), h2r))| {
+                pack_sample(s, zr, sdr, m2r, q2r, h0r, h2r);
+            });
+    } else {
+        for s in 0..n_samples {
+            pack_sample(
+                s,
+                &mut z_t[s * mv..(s + 1) * mv],
+                &mut sd_t[s * mv..(s + 1) * mv],
+                &mut mu2_t[s * mv..(s + 1) * mv],
+                &mut q2_t[s * mv..(s + 1) * mv],
+                &mut b_hom0[s * n_words..(s + 1) * n_words],
+                &mut b_hom2[s * n_words..(s + 1) * n_words],
+            );
+        }
+    }
+    #[cfg(not(feature = "vcz"))]
+    for s in 0..n_samples {
+        pack_sample(
+            s,
+            &mut z_t[s * mv..(s + 1) * mv],
+            &mut sd_t[s * mv..(s + 1) * mv],
+            &mut mu2_t[s * mv..(s + 1) * mv],
+            &mut q2_t[s * mv..(s + 1) * mv],
+            &mut b_hom0[s * n_words..(s + 1) * n_words],
+            &mut b_hom2[s * n_words..(s + 1) * n_words],
+        );
+    }
+    drop((z_all, sd_all, mu_all, is_valid));
+
+    // 4×4 dual-lane register-blocked Gram matrices (16 vector accumulators, parallelized!).
+    let phi_num_full = symmetric_gram(&z_t, n_samples, mv, 1.0);
+    let sd_full = symmetric_gram(&sd_t, n_samples, mv, 1.0);
+    let mut k0_den = vec![0.0f64; pairs];
+    sym_cross_upper(&mu2_t, &q2_t, n_samples, mv, &mut k0_den);
+
+    // Final condensed upper-triangle pass combining Gram results with popcnt bitboards.
+    // Exact IBD1-adjusted identity from k0 + k1 + k2 = 1 and phi = k1/4 + k2/2:
+    //   k2 = 4*phi - 1 + k0
+    let mut phi = Vec::with_capacity(pairs);
+    let mut k0 = Vec::with_capacity(pairs);
+    let mut k2 = Vec::with_capacity(pairs);
+    let mut p_idx = 0usize;
+    for i in 0..n_samples.saturating_sub(1) {
+        let h0i = &b_hom0[i * n_words..(i + 1) * n_words];
+        let h2i = &b_hom2[i * n_words..(i + 1) * n_words];
+        for j in (i + 1)..n_samples {
+            let h0j = &b_hom0[j * n_words..(j + 1) * n_words];
+            let h2j = &b_hom2[j * n_words..(j + 1) * n_words];
+            let mut n_opp = 0u64;
+            for w in 0..n_words {
+                n_opp += ((h0i[w] & h2j[w]) | (h2i[w] & h0j[w])).count_ones() as u64;
+            }
+            let flat = i * n_samples + j;
+            let pnum = phi_num_full[flat];
+            let pden = 4.0 * sd_full[flat];
+            let z0d = k0_den[p_idx];
+
+            let phi_ij = if pden > 0.0 { pnum / pden } else { f64::NAN };
+            let k0_ij = if z0d > 0.0 {
+                n_opp as f64 / z0d
+            } else {
+                f64::NAN
+            };
+            let k2_ij = if phi_ij.is_finite() && k0_ij.is_finite() {
+                4.0 * phi_ij - 1.0 + k0_ij
+            } else {
+                f64::NAN
+            };
+
+            phi.push(phi_ij);
+            k0.push(k0_ij);
+            k2.push(k2_ij);
+            p_idx += 1;
+        }
+    }
+    Ok(PcRelateResult { phi, k0, k2 })
+}

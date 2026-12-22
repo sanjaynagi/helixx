@@ -1,0 +1,818 @@
+//! Cloud-native read-only object store backend for HTTP/HTTPS, S3 (`s3://`), and GCS (`gs://`).
+//!
+//! Features:
+//! - Consolidated Zarr v2 `.zmetadata` loading (single GET on open) + lazy metadata cache.
+//! - Coalesced HTTP `Range` requests (`get_partial_many`) for Zarr v3 sharded stores.
+//! - Pooled keep-alive connections across `rayon` workers via `ureq` (`native-tls`).
+//! - Bounded retry with exponential backoff on HTTP 429/5xx and transient transport errors.
+//! - Zero-dependency pure-Rust AWS SigV4 signing (SHA-256 + HMAC-SHA256) when AWS credentials
+//!   are set; unsigned requests work for public buckets; `AWS_ENDPOINT_URL` supports R2/MinIO.
+//! - Optional bearer auth for GCS (`GOOGLE_OAUTH_ACCESS_TOKEN` / `GCS_BEARER_TOKEN`).
+use std::{
+    collections::HashMap,
+    io::Read,
+    sync::Mutex,
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use ureq::{
+    Agent,
+    config::Config,
+    tls::{TlsConfig, TlsProvider},
+};
+use zarrs::storage::{
+    MaybeBytes, MaybeBytesIterator, ReadableStorageTraits, StorageError, StoreKey,
+    byte_range::{ByteRange, ByteRangeIterator},
+};
+
+const MAX_RETRIES: usize = 4;
+const COALESCE_GAP: u64 = 64 * 1024;
+const MAX_RETRY_AFTER_SECS: u64 = 5;
+
+#[derive(Debug, Clone)]
+enum Auth {
+    None,
+    Bearer(String),
+    SigV4 {
+        access_key: String,
+        secret_key: String,
+        session_token: Option<String>,
+        region: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct Endpoint {
+    base_url: String,
+    host_header: String,
+    base_path: String,
+    auth: Auth,
+}
+
+#[derive(Debug)]
+pub(super) struct CloudStore {
+    agent: Agent,
+    endpoint: Endpoint,
+    meta_cache: Mutex<HashMap<String, Option<Vec<u8>>>>,
+    consolidated: bool,
+}
+
+pub(super) fn is_cloud_uri(s: &str) -> bool {
+    s.starts_with("https://")
+        || s.starts_with("http://")
+        || s.starts_with("s3://")
+        || s.starts_with("gs://")
+}
+
+fn split_scheme_authority_path(rest: &str) -> (&str, &str) {
+    match rest.find('/') {
+        Some(i) => (&rest[..i], rest[i + 1..].trim_end_matches('/')),
+        None => (rest, ""),
+    }
+}
+
+fn encode_uri_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn parse_endpoint(uri: &str) -> Result<Endpoint, StorageError> {
+    if let Some(rest) = uri.strip_prefix("s3://") {
+        let (bucket, prefix) = split_scheme_authority_path(rest);
+        if bucket.is_empty() {
+            return Err(StorageError::from("invalid s3:// URI: missing bucket"));
+        }
+        let region = std::env::var("AWS_REGION")
+            .or_else(|_| std::env::var("AWS_DEFAULT_REGION"))
+            .unwrap_or_else(|_| "us-east-1".to_owned());
+        let custom_endpoint = std::env::var("AWS_ENDPOINT_URL").ok();
+        let (base_url, host_header, base_path) = if let Some(ep) = custom_endpoint {
+            let ep = ep.trim_end_matches('/');
+            let after_scheme = ep.split_once("://").map(|(_, r)| r).unwrap_or(ep);
+            let (host, ep_path) = split_scheme_authority_path(after_scheme);
+            let path = match (ep_path.is_empty(), prefix.is_empty()) {
+                (true, true) => format!("/{bucket}"),
+                (true, false) => format!("/{bucket}/{prefix}"),
+                (false, true) => format!("/{ep_path}/{bucket}"),
+                (false, false) => format!("/{ep_path}/{bucket}/{prefix}"),
+            };
+            let scheme = ep.split_once("://").map(|(s, _)| s).unwrap_or("https");
+            (format!("{scheme}://{host}{path}"), host.to_owned(), path)
+        } else if bucket.contains('.') {
+            let host = format!("s3.{region}.amazonaws.com");
+            let path = if prefix.is_empty() {
+                format!("/{bucket}")
+            } else {
+                format!("/{bucket}/{prefix}")
+            };
+            (format!("https://{host}{path}"), host, path)
+        } else {
+            let host = format!("{bucket}.s3.{region}.amazonaws.com");
+            let path = if prefix.is_empty() {
+                String::new()
+            } else {
+                format!("/{prefix}")
+            };
+            (format!("https://{host}{path}"), host, path)
+        };
+        let auth = match (
+            std::env::var("AWS_ACCESS_KEY_ID").ok(),
+            std::env::var("AWS_SECRET_ACCESS_KEY").ok(),
+        ) {
+            (Some(access_key), Some(secret_key))
+                if !access_key.is_empty() && !secret_key.is_empty() =>
+            {
+                Auth::SigV4 {
+                    access_key,
+                    secret_key,
+                    session_token: std::env::var("AWS_SESSION_TOKEN")
+                        .ok()
+                        .filter(|s| !s.is_empty()),
+                    region,
+                }
+            }
+            _ => Auth::None,
+        };
+        Ok(Endpoint {
+            base_url,
+            host_header,
+            base_path,
+            auth,
+        })
+    } else if let Some(rest) = uri.strip_prefix("gs://") {
+        let (bucket, prefix) = split_scheme_authority_path(rest);
+        if bucket.is_empty() {
+            return Err(StorageError::from("invalid gs:// URI: missing bucket"));
+        }
+        let host = "storage.googleapis.com".to_owned();
+        let path = if prefix.is_empty() {
+            format!("/{bucket}")
+        } else {
+            format!("/{bucket}/{prefix}")
+        };
+        let token = std::env::var("GOOGLE_OAUTH_ACCESS_TOKEN")
+            .or_else(|_| std::env::var("GCS_BEARER_TOKEN"))
+            .ok()
+            .filter(|s| !s.is_empty());
+        let auth = token.map_or(Auth::None, Auth::Bearer);
+        Ok(Endpoint {
+            base_url: format!("https://{host}{path}"),
+            host_header: host,
+            base_path: path,
+            auth,
+        })
+    } else if uri.starts_with("https://") || uri.starts_with("http://") {
+        let trimmed = uri.trim_end_matches('/');
+        let (scheme, rest) = trimmed
+            .split_once("://")
+            .ok_or_else(|| StorageError::from("invalid HTTP URI"))?;
+        let (host, path) = split_scheme_authority_path(rest);
+        if host.is_empty() {
+            return Err(StorageError::from("invalid HTTP URI: missing host"));
+        }
+        let base_path = if path.is_empty() {
+            String::new()
+        } else {
+            format!("/{path}")
+        };
+        Ok(Endpoint {
+            base_url: format!("{scheme}://{host}{base_path}"),
+            host_header: host.to_owned(),
+            base_path,
+            auth: Auth::None,
+        })
+    } else {
+        Err(StorageError::from(format!("unsupported cloud URI: {uri}")))
+    }
+}
+
+fn is_metadata_key(key: &str) -> bool {
+    let k = key.trim_start_matches('/');
+    matches!(
+        k,
+        ".zarray" | ".zgroup" | ".zattrs" | ".zmetadata" | "zarr.json"
+    ) || k.ends_with("/.zarray")
+        || k.ends_with("/.zgroup")
+        || k.ends_with("/.zattrs")
+        || k.ends_with("/zarr.json")
+}
+
+fn retry_delay(attempt: usize, retry_after: Option<&str>) -> Duration {
+    if let Some(secs) = retry_after.and_then(|s| s.trim().parse::<u64>().ok()) {
+        return Duration::from_secs(secs.min(MAX_RETRY_AFTER_SECS));
+    }
+    Duration::from_millis(100u64 << attempt.min(4))
+}
+
+impl CloudStore {
+    pub(super) fn open(uri: &str) -> Result<Self, StorageError> {
+        let endpoint = parse_endpoint(uri)?;
+        let config = Config::builder()
+            .http_status_as_error(false)
+            .max_idle_connections(64)
+            .max_idle_connections_per_host(32)
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_per_read(Some(Duration::from_secs(60)))
+            .tls_config(
+                TlsConfig::builder()
+                    .provider(TlsProvider::NativeTls)
+                    .build(),
+            )
+            .build();
+        let agent = config.new_agent();
+        let mut store = Self {
+            agent,
+            endpoint,
+            meta_cache: Mutex::new(HashMap::new()),
+            consolidated: false,
+        };
+        // Load Zarr v2 consolidated metadata in a single round-trip when available.
+        if let Some(bytes) = store.fetch_key(".zmetadata", None)?
+            && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Some(meta_map) = json.get("metadata").and_then(|m| m.as_object())
+        {
+            let mut cache = store.meta_cache.lock().unwrap();
+            for (k, v) in meta_map {
+                if let Ok(encoded) = serde_json::to_vec(v) {
+                    cache.insert(k.trim_start_matches('/').to_owned(), Some(encoded));
+                }
+            }
+            cache.insert(".zmetadata".to_owned(), Some(bytes));
+            store.consolidated = true;
+        }
+        Ok(store)
+    }
+
+    pub(super) fn has_consolidated_metadata(&self) -> bool {
+        self.consolidated
+    }
+
+    pub(super) fn exists(&self, name: &str) -> Result<bool, StorageError> {
+        for meta in [".zarray", "zarr.json"] {
+            let rel = format!("{name}/{meta}");
+            if let Some(cached) = self.meta_cache.lock().unwrap().get(&rel) {
+                if cached.is_some() {
+                    return Ok(true);
+                }
+                continue;
+            }
+            // If consolidated metadata is loaded, absent keys definitely don't exist.
+            if self.consolidated && meta == ".zarray" {
+                continue;
+            }
+            if self.head_exists(&rel)? {
+                return Ok(true);
+            }
+            self.meta_cache.lock().unwrap().insert(rel, None);
+        }
+        Ok(false)
+    }
+
+    fn url_and_canonical_path(&self, rel_key: &str) -> (String, String) {
+        let clean = rel_key.trim_start_matches('/');
+        let encoded = encode_uri_path(clean);
+        let url = format!("{}/{}", self.endpoint.base_url, encoded);
+        let canonical = format!("{}/{}", encode_uri_path(&self.endpoint.base_path), encoded);
+        (url, canonical)
+    }
+
+    fn apply_auth(
+        &self,
+        method: &str,
+        canonical_path: &str,
+        mut headers: Vec<(&'static str, String)>,
+    ) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> =
+            headers.drain(..).map(|(k, v)| (k.to_owned(), v)).collect();
+        match &self.endpoint.auth {
+            Auth::None => {}
+            Auth::Bearer(tok) => {
+                out.push(("Authorization".to_owned(), format!("Bearer {tok}")));
+            }
+            Auth::SigV4 {
+                access_key,
+                secret_key,
+                session_token,
+                region,
+            } => {
+                let signed = sign_sigv4(
+                    method,
+                    &self.endpoint.host_header,
+                    canonical_path,
+                    region,
+                    access_key,
+                    secret_key,
+                    session_token.as_deref(),
+                    SystemTime::now(),
+                );
+                out.extend(signed);
+            }
+        }
+        out
+    }
+
+    fn send_with_retry(
+        &self,
+        method: &str,
+        rel_key: &str,
+        range_header: Option<String>,
+    ) -> Result<ureq::http::Response<ureq::Body>, StorageError> {
+        let (url, canonical) = self.url_and_canonical_path(rel_key);
+        let mut last_err = String::new();
+        for attempt in 0..MAX_RETRIES {
+            let mut extra = Vec::new();
+            if let Some(ref r) = range_header {
+                extra.push(("Range", r.clone()));
+            }
+            let headers = self.apply_auth(method, &canonical, extra);
+            let res = match method {
+                "HEAD" => {
+                    let mut req = self.agent.head(&url);
+                    for (k, v) in &headers {
+                        req = req.header(k.as_str(), v.as_str());
+                    }
+                    req.call()
+                }
+                _ => {
+                    let mut req = self.agent.get(&url);
+                    for (k, v) in &headers {
+                        req = req.header(k.as_str(), v.as_str());
+                    }
+                    req.call()
+                }
+            };
+            match res {
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    if matches!(code, 429 | 500 | 502 | 503 | 504) && attempt + 1 < MAX_RETRIES {
+                        let ra = resp
+                            .headers()
+                            .get("retry-after")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        thread::sleep(retry_delay(attempt, ra.as_deref()));
+                        continue;
+                    }
+                    return Ok(resp);
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                    if attempt + 1 < MAX_RETRIES {
+                        thread::sleep(retry_delay(attempt, None));
+                        continue;
+                    }
+                }
+            }
+        }
+        Err(StorageError::from(format!(
+            "cloud request failed for {url}: {last_err}"
+        )))
+    }
+
+    fn head_exists(&self, rel_key: &str) -> Result<bool, StorageError> {
+        Ok(self.head_size(rel_key)?.is_some())
+    }
+
+    fn head_size(&self, rel_key: &str) -> Result<Option<u64>, StorageError> {
+        let resp = self.send_with_retry("HEAD", rel_key, None)?;
+        let code = resp.status().as_u16();
+        if code == 404 {
+            return Ok(None);
+        }
+        if !(200..300).contains(&code) {
+            return Err(StorageError::from(format!(
+                "cloud HEAD {rel_key} returned HTTP {code}"
+            )));
+        }
+        let len = resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok());
+        Ok(len)
+    }
+
+    fn fetch_into(
+        &self,
+        rel_key: &str,
+        range_header: Option<String>,
+        dst: &mut Vec<u8>,
+    ) -> Result<Option<u16>, StorageError> {
+        let resp = self.send_with_retry("GET", rel_key, range_header)?;
+        let code = resp.status().as_u16();
+        if code == 404 {
+            return Ok(None);
+        }
+        if !matches!(code, 200 | 206) {
+            return Err(StorageError::from(format!(
+                "cloud GET {rel_key} returned HTTP {code}"
+            )));
+        }
+        dst.clear();
+        let mut reader = resp.into_body().into_reader();
+        reader
+            .read_to_end(dst)
+            .map_err(|e| StorageError::from(e.to_string()))?;
+        super::local::record(dst.len());
+        Ok(Some(code))
+    }
+
+    fn fetch_key(
+        &self,
+        rel_key: &str,
+        range_header: Option<String>,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        let mut buf = Vec::new();
+        Ok(self
+            .fetch_into(rel_key, range_header, &mut buf)?
+            .map(|_| buf))
+    }
+
+    pub(super) fn read_into(
+        &self,
+        key: &StoreKey,
+        dst: &mut Vec<u8>,
+    ) -> Result<bool, StorageError> {
+        let rel = key.as_str().trim_start_matches('/');
+        if is_metadata_key(rel) {
+            if let Some(cached) = self.meta_cache.lock().unwrap().get(rel) {
+                return match cached {
+                    Some(bytes) => {
+                        dst.clear();
+                        dst.extend_from_slice(bytes);
+                        Ok(true)
+                    }
+                    None => Ok(false),
+                };
+            }
+            let found = self.fetch_into(rel, None, dst)?.is_some();
+            self.meta_cache
+                .lock()
+                .unwrap()
+                .insert(rel.to_owned(), found.then(|| dst.clone()));
+            return Ok(found);
+        }
+        Ok(self.fetch_into(rel, None, dst)?.is_some())
+    }
+}
+
+impl ReadableStorageTraits for CloudStore {
+    fn get(&self, key: &StoreKey) -> Result<MaybeBytes, StorageError> {
+        let mut buf = Vec::new();
+        if self.read_into(key, &mut buf)? {
+            Ok(Some(buf.into()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn get_partial_many<'a>(
+        &'a self,
+        key: &StoreKey,
+        ranges: ByteRangeIterator<'a>,
+    ) -> Result<MaybeBytesIterator<'a>, StorageError> {
+        let rel = key.as_str().trim_start_matches('/');
+        let requested: Vec<ByteRange> = ranges.collect();
+        if requested.is_empty() {
+            return Ok(Some(Box::new(std::iter::empty())));
+        }
+        // Resolve Suffix ranges (used by Zarr v3 shard index footers) via HEAD.
+        let need_size = requested.iter().any(|r| matches!(r, ByteRange::Suffix(_)));
+        let total_size = if need_size {
+            match self.head_size(rel)? {
+                Some(s) => Some(s),
+                None => return Ok(None),
+            }
+        } else {
+            None
+        };
+
+        let mut resolved: Vec<(usize, u64, Option<u64>)> = Vec::with_capacity(requested.len());
+        for (idx, r) in requested.iter().enumerate() {
+            match *r {
+                ByteRange::FromStart(start, Some(len)) => {
+                    resolved.push((idx, start, Some(start.saturating_add(len))));
+                }
+                ByteRange::FromStart(start, None) => {
+                    resolved.push((idx, start, None));
+                }
+                ByteRange::Suffix(len) => {
+                    let size = total_size.unwrap_or(0);
+                    resolved.push((idx, size.saturating_sub(len), Some(size)));
+                }
+            }
+        }
+
+        // Fast path for a single bounded/unbounded range.
+        if resolved.len() == 1 {
+            let (_, start, end) = resolved[0];
+            let header = match end {
+                Some(e) if e > start => format!("bytes={start}-{}", e - 1),
+                Some(_) => {
+                    return Ok(Some(Box::new(std::iter::once(Ok(Vec::new().into())))));
+                }
+                None => format!("bytes={start}-"),
+            };
+            let mut buf = Vec::new();
+            let Some(code) = self.fetch_into(rel, Some(header), &mut buf)? else {
+                return Ok(None);
+            };
+            let slice = if code == 200 {
+                let s = start as usize;
+                let e = end.map_or(buf.len(), |v| (v as usize).min(buf.len()));
+                if s > buf.len() || e < s {
+                    return Err(StorageError::from("cloud range out of bounds"));
+                }
+                buf[s..e].to_vec()
+            } else {
+                buf
+            };
+            return Ok(Some(Box::new(std::iter::once(Ok(slice.into())))));
+        }
+
+        // Coalesce sorted bounded ranges separated by <= COALESCE_GAP bytes.
+        type Span = (usize, u64, Option<u64>);
+        type Cluster = (u64, Option<u64>, Vec<Span>);
+        let mut ordered: Vec<Span> = resolved;
+        ordered.sort_by_key(|&(_, s, _)| s);
+        let mut clusters: Vec<Cluster> = Vec::new();
+        for item in ordered {
+            let (_, s, e) = item;
+            if let Some(last) = clusters.last_mut()
+                && let Some(prev_end) = last.1
+                && s <= prev_end.saturating_add(COALESCE_GAP)
+            {
+                last.1 = e.map(|end| prev_end.max(end));
+                last.2.push(item);
+            } else {
+                clusters.push((s, e, vec![item]));
+            }
+        }
+
+        let mut parts: Vec<Vec<u8>> = vec![Vec::new(); requested.len()];
+        for (c_start, c_end, items) in clusters {
+            let header = match c_end {
+                Some(e) if e > c_start => format!("bytes={c_start}-{}", e - 1),
+                Some(_) => continue,
+                None => format!("bytes={c_start}-"),
+            };
+            let mut buf = Vec::new();
+            let Some(code) = self.fetch_into(rel, Some(header), &mut buf)? else {
+                return Ok(None);
+            };
+            let base = if code == 200 { 0u64 } else { c_start };
+            for (orig_idx, s, e) in items {
+                let rel_s = s.saturating_sub(base) as usize;
+                let rel_e = match e {
+                    Some(end) => end.saturating_sub(base) as usize,
+                    None => buf.len(),
+                };
+                if rel_s > buf.len() || rel_e > buf.len() || rel_e < rel_s {
+                    return Err(StorageError::from("cloud coalesced range out of bounds"));
+                }
+                parts[orig_idx] = buf[rel_s..rel_e].to_vec();
+            }
+        }
+        Ok(Some(Box::new(parts.into_iter().map(|v| Ok(v.into())))))
+    }
+
+    fn size_key(&self, key: &StoreKey) -> Result<Option<u64>, StorageError> {
+        let rel = key.as_str().trim_start_matches('/');
+        if is_metadata_key(rel)
+            && let Some(cached) = self.meta_cache.lock().unwrap().get(rel)
+        {
+            return Ok(cached.as_ref().map(|v| v.len() as u64));
+        }
+        self.head_size(rel)
+    }
+
+    fn supports_get_partial(&self) -> bool {
+        true
+    }
+}
+
+// === Pure-Rust SHA-256 (FIPS 180-4), HMAC-SHA256 (RFC 2104), and AWS SigV4 ===
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
+    for block in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut k = [0u8; 64];
+    if key.len() > 64 {
+        k[..32].copy_from_slice(&sha256(key));
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(64 + msg.len());
+    let mut outer = Vec::with_capacity(64 + 32);
+    for b in k {
+        inner.push(b ^ 0x36);
+        outer.push(b ^ 0x5c);
+    }
+    inner.extend_from_slice(msg);
+    let inner_hash = sha256(&inner);
+    outer.extend_from_slice(&inner_hash);
+    sha256(&outer)
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+    }
+    out
+}
+
+/// Howard Hinnant's civil-from-days conversion: returns `(year, month, day)`.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (y + i64::from(m <= 2), m, d)
+}
+
+fn amz_datetime(now: SystemTime) -> (String, String) {
+    let secs = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    let hh = sod / 3600;
+    let mm = (sod % 3600) / 60;
+    let ss = sod % 60;
+    (
+        format!("{y:04}{m:02}{d:02}"),
+        format!("{y:04}{m:02}{d:02}T{hh:02}{mm:02}{ss:02}Z"),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sign_sigv4(
+    method: &str,
+    host: &str,
+    canonical_path: &str,
+    region: &str,
+    access_key: &str,
+    secret_key: &str,
+    session_token: Option<&str>,
+    now: SystemTime,
+) -> Vec<(String, String)> {
+    const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let (date_stamp, amz_date) = amz_datetime(now);
+    let mut canonical_headers =
+        format!("host:{host}\nx-amz-content-sha256:{EMPTY_SHA256}\nx-amz-date:{amz_date}\n");
+    let mut signed_headers = String::from("host;x-amz-content-sha256;x-amz-date");
+    if let Some(tok) = session_token {
+        canonical_headers.push_str(&format!("x-amz-security-token:{tok}\n"));
+        signed_headers.push_str(";x-amz-security-token");
+    }
+    let canonical_req = format!(
+        "{method}\n{canonical_path}\n\n{canonical_headers}\n{signed_headers}\n{EMPTY_SHA256}"
+    );
+    let scope = format!("{date_stamp}/{region}/s3/aws4_request");
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+        hex_lower(&sha256(canonical_req.as_bytes()))
+    );
+    let k_date = hmac_sha256(
+        format!("AWS4{secret_key}").as_bytes(),
+        date_stamp.as_bytes(),
+    );
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, b"s3");
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let sig = hex_lower(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+
+    let mut headers = vec![
+        ("x-amz-date".to_owned(), amz_date),
+        ("x-amz-content-sha256".to_owned(), EMPTY_SHA256.to_owned()),
+        (
+            "Authorization".to_owned(),
+            format!(
+                "AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={sig}"
+            ),
+        ),
+    ];
+    if let Some(tok) = session_token {
+        headers.push(("x-amz-security-token".to_owned(), tok.to_owned()));
+    }
+    headers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_and_hmac_match_nist_rfc_vectors() {
+        assert_eq!(
+            hex_lower(&sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex_lower(&sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // RFC 4231 test case 2.
+        assert_eq!(
+            hex_lower(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+    }
+
+    #[test]
+    fn parses_cloud_uris_correctly() {
+        let http = parse_endpoint("https://example.org/data/cohort.vcz/").unwrap();
+        assert_eq!(http.base_url, "https://example.org/data/cohort.vcz");
+        assert_eq!(http.base_path, "/data/cohort.vcz");
+
+        let gs = parse_endpoint("gs://my-bucket/path/to.vcz").unwrap();
+        assert_eq!(
+            gs.base_url,
+            "https://storage.googleapis.com/my-bucket/path/to.vcz"
+        );
+
+        let (date, full) = amz_datetime(UNIX_EPOCH);
+        assert_eq!(date, "19700101");
+        assert_eq!(full, "19700101T000000Z");
+    }
+}
