@@ -4,6 +4,12 @@ Build a Rust library and CLI (`helixx`) that can answer population and statistic
 
 > **Naming note:** Named **`helixx`** for now (available on both crates.io and PyPI as of 2026-12-22). Confirm final branding/trademark clearance before Phase 9 public release.
 
+## Ethos
+
+The ethos of **helixx** is to build the most performant library for genetic analysis on **CPUs**, full stop. If someone finds a faster algorithm or implementation, our aim is to match or beat it.
+
+*(GPUs may be faster on massively parallel workloads, and that's OK — `helixx` targets best-in-class CPU performance across commodity laptops, workstations, and HPC nodes.)*
+
 ## Progress
 
 Phases 1–3 and 5–8.5 (CPU pass) are complete and verified on both Apple M4 (`arm64`) and Linux `x86_64` (Intel Xeon Gold 6254, AVX-512F). See [benchmark results and limitations](BENCHMARKS.md) and [reproduction commands](README.md). Phase 4 remains open pending a public redistributable real-data fixture (Dryad API download returned HTTP 401 without a bearer token), and the private NVIDIA GPU check (`kr-colab/pg_gpu`) awaits a CUDA host. Phase 9 (public release, CI, crates.io/PyPI, at-scale benchmarks, manuscript) and Phase 10 (modular `statgen` expansion) are next.
