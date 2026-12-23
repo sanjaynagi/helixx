@@ -35,4 +35,4 @@ ruff check python scripts
 2. **Credit prior art**: every published method should cite first author, paper title, and DOI in its docstring, and note any reference implementation it derives from.
 3. **Keep core zero-dependency**: pure numerical code in `src/` should continue compiling with `--no-default-features`.
 4. **Document `unsafe`**: every `unsafe` block should include a brief `// SAFETY:` comment explaining the upheld invariants.
-5. **Measure performance changes**: include before/after reproducible timings when optimizing hot paths (CPU arch, compiler flags, input shape, and median over repeated runs).
+5. **Measure performance changes**: include before/after reproducible timings when optimizing hot paths (CPU arch, compiler flags, input shape, and median over repeated runs), and append an entry to `benchmarks/optimizations.jsonl` (powers `benchmarks/timeline.html`).
