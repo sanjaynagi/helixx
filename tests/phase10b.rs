@@ -197,8 +197,8 @@ fn prs_ridge_primal_dual_equivalence_and_shrinkage() {
     }
 
     // M <= N uses primal; verify monotonicity with lambda.
-    let r_lo = prs::prs_ridge_estimate(&g, nv, ns, &y, 1.0).unwrap();
-    let r_hi = prs::prs_ridge_estimate(&g, nv, ns, &y, 100.0).unwrap();
+    let r_lo = prs::prs_ridge(&g, nv, ns, &y, 1.0).unwrap();
+    let r_hi = prs::prs_ridge(&g, nv, ns, &y, 100.0).unwrap();
     let norm_lo: f64 = r_lo.weights.iter().map(|w| w * w).sum::<f64>().sqrt();
     let norm_hi: f64 = r_hi.weights.iter().map(|w| w * w).sum::<f64>().sqrt();
     assert!(norm_lo > norm_hi, "larger lambda must shrink weights");
@@ -215,7 +215,7 @@ fn prs_ridge_primal_dual_equivalence_and_shrinkage() {
         .map(|s| 0.5 * gb[s] as f64 - 0.3 * gb[ns_small + s] as f64 + 2.0)
         .collect();
     let lam = 5.0;
-    let dual = prs::prs_ridge_estimate(&gb, nv_big, ns_small, &yb, lam).unwrap();
+    let dual = prs::prs_ridge(&gb, nv_big, ns_small, &yb, lam).unwrap();
     // Check KKT stationarity: X (X^T w - y_c) + lambda w = 0.
     let pred = dual.predict(&gb, nv_big, ns_small).unwrap();
     let resid: Vec<f64> = pred.iter().zip(&yb).map(|(p, yi)| p - yi).collect();
@@ -234,7 +234,7 @@ fn prs_ridge_primal_dual_equivalence_and_shrinkage() {
     assert!(pred_miss.iter().all(|v| v.is_finite()));
 
     // Empty variant matrix edge case.
-    let empty = prs::prs_ridge_estimate(&[], 0, ns, &y, 1.0).unwrap();
+    let empty = prs::prs_ridge(&[], 0, ns, &y, 1.0).unwrap();
     assert!(empty.weights.is_empty());
 }
 

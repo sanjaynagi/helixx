@@ -115,15 +115,15 @@ fn main() -> Result<()> {
     )?;
 
     let (mf3, t) = bench(19, || {
-        admixture::moving_patterson_f3(&acc, &aca, &acb, 200, 50, true).unwrap()
+        admixture::windowed_patterson_f3(&acc, &aca, &acb, 200, 50, true).unwrap()
     });
-    emit("moving_patterson_f3", t);
+    emit("windowed_patterson_f3", t);
     write_f64(dir, "out_mf3.bin", &mf3)?;
 
     let (md, t) = bench(19, || {
-        admixture::moving_patterson_d(&aca, &acb, &acc, &acd, 200, 50).unwrap()
+        admixture::windowed_patterson_d(&aca, &acb, &acc, &acd, 200, 50).unwrap()
     });
-    emit("moving_patterson_d", t);
+    emit("windowed_patterson_d", t);
     write_f64(dir, "out_md.bin", &md)?;
 
     let (r4, t) = bench(19, || {

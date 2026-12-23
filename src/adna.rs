@@ -1,6 +1,6 @@
 //! Ancient DNA (aDNA) analysis utilities:
 //!
-//! * **Bit-parallel Pairwise Mismatch Rate (`pmr_pseudohaploid`)** and **`READ`-style**
+//! * **Bit-parallel Pairwise Mismatch Rate (`pseudohaploid_pmr`)** and **`READ`-style**
 //!   kinship degree classification (Kennett et al. 2017; Monroy Kuhn et al. 2018).
 //! * **One-call `qp_dstat` and `qp_f3`** (`D(A, B; C, D)` and `f3(C; A, B)` / outgroup-`f3`)
 //!   with genomic-position **block-jackknife SE, Z-score, and two-sided p-value**
@@ -107,7 +107,7 @@ fn pack_pmr_strip(
         }
         if invalid != 0 {
             return Err(
-                "pmr_pseudohaploid expects binary pseudo-haploid calls in 0, 1, or <0".into(),
+                "pseudohaploid_pmr expects binary pseudo-haploid calls in 0, 1, or <0".into(),
             );
         }
         for k in 0..slen {
@@ -433,7 +433,7 @@ fn pmr_pair_scalar(ai: &[u64], vi: &[u64], aj: &[u64], vj: &[u64]) -> (u64, u64)
 /// Uses sample-major SoA `u64` bitboards packed in parallel L1-resident strips, with 1×4
 /// register tiling and runtime-dispatched AVX2 4-bit LUT popcnt (`x86_64`) / NEON
 /// `vcntq_u8` (`aarch64`).
-pub fn pmr_pseudohaploid(
+pub fn pseudohaploid_pmr(
     calls: &[i8],
     n_variants: usize,
     n_samples: usize,
@@ -454,7 +454,7 @@ pub fn pmr_pseudohaploid(
 
     // Pack sample-major `(n_samples, n_blocks)` SoA bitboards in parallel L1-resident strips,
     // validating `g <= 1` in the same pass.
-    let pb = crate::progress::Task::bar(pairs as u64, "pmr_pseudohaploid", "pairs");
+    let pb = crate::progress::Task::bar(pairs as u64, "pseudohaploid_pmr", "pairs");
     let nb = n_variants.div_ceil(64);
     let mut alt = vec![0u64; n_samples * nb];
     let mut valid = vec![0u64; n_samples * nb];
@@ -631,7 +631,7 @@ pub fn pmr_pseudohaploid(
 ///
 /// When `p0_ref` is `None`, `P0` is estimated as the median finite `PMR` over pairs with
 /// `n_called >= min_snps`.
-pub fn read_relatedness(
+pub fn adna_read(
     n_samples: usize,
     pmr: &[f64],
     n_called: &[u64],

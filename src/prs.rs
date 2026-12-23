@@ -2,7 +2,7 @@
 //!
 //! * **Clumping + Thresholding (`prs_ct_tune`)** across a grid of `(p_thresh, r2_thresh)`
 //!   thresholds, picking the highest validation `R²` (`corr(y_val, score)²`).
-//! * **Ridge / SBLUP shrinkage estimation (`prs_ridge_estimate`)**: exact primal
+//! * **Ridge / SBLUP shrinkage estimation (`prs_ridge`)**: exact primal
 //!   `(G^T G + λ I) β = G^T y` when `M <= N` and Woodbury dual `G^T (G G^T + λ I)^{-1} y`
 //!   when `M > N` (reusing SIMD-blocked [`symmetric_gram`]).
 use crate::{Result, dot_f64, gwas, ld, statgen, symmetric_gram};
@@ -179,7 +179,7 @@ pub fn prs_ct_tune(
 /// Note: `lambda` applies to mean-centered (unstandardized) dosages `0, 1, 2`. If applying
 /// SBLUP scaling `lambda = M * (1 - h2) / h2`, multiply by the mean variant variance
 /// `mean(2 * p_j * (1 - p_j))` (or standardize genotypes first).
-pub fn prs_ridge_estimate(
+pub fn prs_ridge(
     dosages: &[i8],
     n_variants: usize,
     n_samples: usize,
@@ -216,7 +216,7 @@ pub fn prs_ridge_estimate(
         let mut sum = 0i64;
         for &g in row {
             if g > 2 {
-                return Err("prs_ridge_estimate expects diploid dosages in 0, 1, 2, or <0".into());
+                return Err("prs_ridge expects diploid dosages in 0, 1, 2, or <0".into());
             }
             if g >= 0 {
                 called += 1;

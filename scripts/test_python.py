@@ -49,7 +49,7 @@ with tempfile.TemporaryDirectory() as tmp:
         rtol=1e-12,
     )
     np.testing.assert_allclose(
-        helixx.moving_tajima_d(ac2, 10, 5, min_sites=3),
+        helixx.windowed_tajima_d(ac2, 10, 5, min_sites=3),
         allel.moving_tajima_d(ac2.astype(int), size=10, step=5, min_sites=3),
         rtol=1e-12,
         equal_nan=True,
@@ -84,7 +84,7 @@ with tempfile.TemporaryDirectory() as tmp:
         helixx.rogers_huff_r(gn), allel.rogers_huff_r(gn), rtol=1e-6, atol=1e-6
     )
     np.testing.assert_array_equal(
-        helixx.locate_unlinked(gn, size=6, step=3, threshold=0.2),
+        helixx.ld_prune(gn, size=6, step=3, threshold=0.2),
         allel.locate_unlinked(gn, size=6, step=3, threshold=0.2),
     )
 
@@ -93,11 +93,11 @@ with tempfile.TemporaryDirectory() as tmp:
     h2 = rng.integers(0, 2, size=(20, 14), dtype=np.int8)
     hpos = np.cumsum(rng.integers(500, 1500, size=20)).astype(np.uint64)
     np.testing.assert_allclose(
-        helixx.moving_garud_h(h1, 8, 4),
+        helixx.windowed_garud_h(h1, 8, 4),
         np.column_stack(allel.moving_garud_h(h1, size=8, step=4)),
         rtol=1e-12,
     )
-    assert helixx.moving_garud_g(gn, 6, 3).shape[1] == 4
+    assert helixx.windowed_garud_g(gn, 6, 3).shape[1] == 4
     np.testing.assert_allclose(helixx.ehh_decay(h1), allel.ehh_decay(h1), rtol=1e-12)
     np.testing.assert_allclose(
         helixx.xpehh(h1, h2, hpos, include_edges=True),

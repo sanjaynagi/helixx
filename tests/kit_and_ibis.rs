@@ -28,7 +28,7 @@ fn joint_sfs_hw_and_hwe_exact() -> Result<()> {
     assert_eq!(genotype::hwe_exact_test(0, 0, 0), 1.0);
 
     let af = [[1.0, 0.0, 0.0, 0.0], [0.5, 0.5, 0.0, 0.0]];
-    let he = genotype::heterozygosity_expected(&af, 2);
+    let he = genotype::expected_heterozygosity(&af, 2);
     assert_eq!(he, vec![0.0, 0.5]);
 
     let calls: Vec<i8> = vec![
@@ -49,7 +49,7 @@ fn ld_pruning_and_selection_helpers() -> Result<()> {
         2, 1, 0, 2, 1, 0, // r=-1 -> drop
         0, 0, 1, 2, 2, 1, // lower LD
     ];
-    let keep = ld::locate_unlinked(&gn, 4, 6, 4, 2, 0.9)?;
+    let keep = ld::ld_prune(&gn, 4, 6, 4, 2, 0.9)?;
     assert!(keep[0]);
     assert!(!keep[1]);
     assert!(!keep[2]);

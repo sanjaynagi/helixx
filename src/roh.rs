@@ -1,6 +1,6 @@
-//! Runs of Homozygosity (`roh_mhmm`) via exact gap-skipping Viterbi over a Multinomial HMM.
+//! Runs of Homozygosity (`find_roh`) via exact gap-skipping Viterbi over a Multinomial HMM.
 //!
-//! Matches `scikit-allel.roh_mhmm`'s exact model (state `0` = ROH, states `1..=K` = non-ROH,
+//! Matches `scikit-allel.find_roh`'s exact model (state `0` = ROH, states `1..=K` = non-ROH,
 //! uniform initial probabilities, symmetric transition probability `transition` split evenly
 //! across other states, and 3 observation classes: `0` = hom, `1` = het, `2` = inaccessible).
 //!
@@ -18,14 +18,14 @@ pub struct RohSegment {
     pub is_marginal: bool,
 }
 
-/// Output of `roh_mhmm`: filtered ROH segments and fraction of accessible genome in ROH.
+/// Output of `find_roh`: filtered ROH segments and fraction of accessible genome in ROH.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RohResult {
     pub segments: Vec<RohSegment>,
     pub froh: f64,
 }
 
-/// Parameters for `roh_mhmm` matching `scikit-allel.roh_mhmm` defaults.
+/// Parameters for `find_roh` matching `scikit-allel.find_roh` defaults.
 #[derive(Debug, Clone, Copy)]
 pub struct RohOptions<'a> {
     pub phet_roh: f64,
@@ -367,7 +367,7 @@ fn build_hom_step_matrix(log_t: &[f64], log_hom: &[f64], s: usize) -> Vec<f64> {
 /// - `positions`: strictly increasing 1-based genomic coordinates aligned with `dosages`.
 /// - Missing calls (`< 0`) are treated as homozygous/uninformative (matching `scikit-allel`
 ///   where unobserved bases default to hom unless marked inaccessible).
-pub fn roh_mhmm(dosages: &[i8], positions: &[u64], options: RohOptions<'_>) -> Result<RohResult> {
+pub fn find_roh(dosages: &[i8], positions: &[u64], options: RohOptions<'_>) -> Result<RohResult> {
     if dosages.len() != positions.len() {
         return Err("dosages and positions must share length".into());
     }
@@ -379,7 +379,7 @@ pub fn roh_mhmm(dosages: &[i8], positions: &[u64], options: RohOptions<'_>) -> R
             .any(|&p| !(0.0..1.0).contains(&p))
         || !(0.0..1.0).contains(&options.transition)
     {
-        return Err("invalid roh_mhmm probability parameters".into());
+        return Err("invalid find_roh probability parameters".into());
     }
     let contig_size = match options.contig_size {
         Some(c) if c > 0 => c,
@@ -393,7 +393,7 @@ pub fn roh_mhmm(dosages: &[i8], positions: &[u64], options: RohOptions<'_>) -> R
         });
     }
 
-    let _pb = crate::progress::Task::spinner("roh_mhmm", "sites");
+    let _pb = crate::progress::Task::spinner("find_roh", "sites");
     let s = 1 + options.phet_nonroh.len();
     let mut het_p = Vec::with_capacity(s);
     het_p.push(options.phet_roh);
@@ -493,7 +493,7 @@ pub fn roh_mhmm(dosages: &[i8], positions: &[u64], options: RohOptions<'_>) -> R
                     last_ev_pos = pos;
                 }
             } else if g > 2 {
-                return Err("roh_mhmm expects diploid dosages in 0, 1, 2, or <0".into());
+                return Err("find_roh expects diploid dosages in 0, 1, 2, or <0".into());
             }
         }
         if last_ev_pos != contig_size {
@@ -591,7 +591,7 @@ pub fn roh_mhmm(dosages: &[i8], positions: &[u64], options: RohOptions<'_>) -> R
                     last_ev_pos = pos;
                 }
             } else if g > 2 {
-                return Err("roh_mhmm expects diploid dosages in 0, 1, 2, or <0".into());
+                return Err("find_roh expects diploid dosages in 0, 1, 2, or <0".into());
             }
         }
         if last_ev_pos != contig_size {
@@ -654,7 +654,7 @@ pub fn roh_mhmm(dosages: &[i8], positions: &[u64], options: RohOptions<'_>) -> R
                 last_ev_pos = pos;
             }
         } else if g > 2 {
-            return Err("roh_mhmm expects diploid dosages in 0, 1, 2, or <0".into());
+            return Err("find_roh expects diploid dosages in 0, 1, 2, or <0".into());
         }
     }
     let last_is_het = if last_ev_pos != contig_size {
@@ -854,7 +854,7 @@ mod tests {
                 min_roh: 0,
                 contig_size: Some(1500),
             };
-            let got = roh_mhmm(&dosages, &positions, opts).unwrap();
+            let got = find_roh(&dosages, &positions, opts).unwrap();
             let exp = reference_per_base_roh(&dosages, &positions, opts);
             assert_eq!(
                 got.segments,
@@ -872,8 +872,8 @@ mod tests {
             contig_size: Some(1),
             ..Default::default()
         };
-        let r_hom = roh_mhmm(&[0], &[1], opts).unwrap();
-        let r_het = roh_mhmm(&[1], &[1], opts).unwrap();
+        let r_hom = find_roh(&[0], &[1], opts).unwrap();
+        let r_het = find_roh(&[1], &[1], opts).unwrap();
         assert_eq!(r_hom, reference_per_base_roh(&[0], &[1], opts));
         assert_eq!(r_het, reference_per_base_roh(&[1], &[1], opts));
 
@@ -882,7 +882,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            roh_mhmm(&[], &[], opts_empty).unwrap(),
+            find_roh(&[], &[], opts_empty).unwrap(),
             reference_per_base_roh(&[], &[], opts_empty)
         );
 
@@ -890,16 +890,16 @@ mod tests {
             contig_size: Some(100),
             ..Default::default()
         };
-        let r_gt = roh_mhmm(&[1, 1], &[50, 200], opts_gt).unwrap();
+        let r_gt = find_roh(&[1, 1], &[50, 200], opts_gt).unwrap();
         assert_eq!(r_gt, reference_per_base_roh(&[1, 1], &[50, 200], opts_gt));
 
         let opts_err = RohOptions {
             contig_size: Some(10),
             ..Default::default()
         };
-        assert!(roh_mhmm(&[0], &[0], opts_err).is_err());
-        assert!(roh_mhmm(&[0, 1], &[5, 5], RohOptions::default()).is_err());
-        assert!(roh_mhmm(&[3], &[1], RohOptions::default()).is_err());
-        assert!(roh_mhmm(&[0], &[1, 2], RohOptions::default()).is_err());
+        assert!(find_roh(&[0], &[0], opts_err).is_err());
+        assert!(find_roh(&[0, 1], &[5, 5], RohOptions::default()).is_err());
+        assert!(find_roh(&[3], &[1], RohOptions::default()).is_err());
+        assert!(find_roh(&[0], &[1, 2], RohOptions::default()).is_err());
     }
 }

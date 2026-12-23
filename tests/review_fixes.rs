@@ -3,8 +3,8 @@ use helixx::{
     gwas::{gwas_linear, gwas_logistic},
     ibis::{IbisOptions, find_ibd},
     intervals::{parse_bed, parse_gff},
-    ld::{bounded_ld, locate_unlinked, rogers_huff_r, rogers_huff_r_between},
-    roh::{RohOptions, roh_mhmm},
+    ld::{bounded_ld, ld_prune, rogers_huff_r, rogers_huff_r_between},
+    roh::{RohOptions, find_roh},
     statgen::{ld_clump, maximal_independent_set},
 };
 
@@ -66,10 +66,7 @@ fn h5_ld_zero_samples_and_zero_targets_no_panic() {
             .is_empty()
     );
     assert!(bounded_ld(&[], &[10, 20], 0, 100, 0.0).unwrap().is_empty());
-    assert_eq!(
-        locate_unlinked(&[], 2, 0, 2, 1, 0.2).unwrap(),
-        vec![true, true]
-    );
+    assert_eq!(ld_prune(&[], 2, 0, 2, 1, 0.2).unwrap(), vec![true, true]);
 }
 
 #[test]
@@ -172,7 +169,7 @@ fn l2_statgen_nan_thresholds_rejected_and_roh_smoke() {
     assert!(maximal_independent_set(3, &[0.1, 0.1, 0.1], f64::NAN).is_err());
     assert!(ld_clump(&[0.01, 0.02], &[(0, 1, 0.9)], f64::NAN, 0.1, 0.1).is_err());
     // Exact internal gap check: 2 het sites flanking a long hom gap.
-    let res = roh_mhmm(
+    let res = find_roh(
         &[1, 1],
         &[1, 10_000],
         RohOptions {

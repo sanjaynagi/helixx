@@ -843,10 +843,10 @@ pub fn bounded_ld(
     Ok(out)
 }
 
-/// Greedy windowed LD pruning matching `scikit-allel.locate_unlinked`.
+/// Greedy windowed LD pruning matching `scikit-allel.ld_prune`.
 /// Returns a boolean mask where `true` marks retained variants in approximate
 /// linkage equilibrium (`r^2 <= threshold`).
-pub fn locate_unlinked(
+pub fn ld_prune(
     dosages: &[i8],
     n_variants: usize,
     n_samples: usize,
@@ -864,7 +864,7 @@ pub fn locate_unlinked(
     if n_samples == 0 {
         return Ok(vec![true; n_variants]);
     }
-    let pb = crate::progress::Task::bar(n_variants as u64, "locate_unlinked", "variants");
+    let pb = crate::progress::Task::bar(n_variants as u64, "ld_prune", "variants");
     // Bitboard fast path for diploid dosages: avoids O(V*N) f64 matrix allocation and
     // skips pairs `(i, j)` already checked in the previous overlapping window (`j < prev_stop`).
     if let Some(bb) = DosageBitboards::try_pack(dosages, n_variants, n_samples) {

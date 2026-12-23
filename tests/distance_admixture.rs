@@ -92,14 +92,14 @@ fn patterson_f2_f3_d_and_f4_ratio() -> Result<()> {
     assert!((t[0] - (-0.25 - hc0 / 10.0)).abs() < 1e-12);
     assert!((den[0] - 2.0 * hc0).abs() < 1e-12);
 
-    let mf3 = admixture::moving_patterson_f3(&c, &a, &b, 2, 2, true)?;
+    let mf3 = admixture::windowed_patterson_f3(&c, &a, &b, 2, 2, true)?;
     assert_eq!(mf3.len(), 2);
     assert!((mf3[0] - (t[0] + t[1]) / (den[0] + den[1])).abs() < 1e-12);
 
     let (dnum, dden) = admixture::patterson_d(&a, &b, &c, &d)?;
     assert_eq!(dnum.len(), 4);
     assert_eq!(dden.len(), 4);
-    let md = admixture::moving_patterson_d(&a, &b, &c, &d, 2, 2)?;
+    let md = admixture::windowed_patterson_d(&a, &b, &c, &d, 2, 2)?;
     assert_eq!(md.len(), 2);
     assert!((md[0] - (dnum[0] + dnum[1]) / (dden[0] + dden[1])).abs() < 1e-12);
 

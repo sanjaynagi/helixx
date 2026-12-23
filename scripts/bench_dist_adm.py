@@ -118,13 +118,13 @@ with tempfile.TemporaryDirectory() as tmpdir:
         reps=19,
     )
     np.testing.assert_allclose(read_f("out_mf3.bin"), mf3_ref, rtol=1e-12, atol=1e-12)
-    row("moving_patterson_f3 (200/50)", rust["moving_patterson_f3"], t_mf3)
+    row("windowed_patterson_f3 (200/50)", rust["windowed_patterson_f3"], t_mf3)
 
     md_ref, t_md = bench(
         lambda: allel.moving_patterson_d(a_i, b_i, c_i, d_i, size=200, step=50), reps=19
     )
     np.testing.assert_allclose(read_f("out_md.bin"), md_ref, rtol=1e-12, atol=1e-12)
-    row("moving_patterson_d (200/50)", rust["moving_patterson_d"], t_md)
+    row("windowed_patterson_d (200/50)", rust["windowed_patterson_d"], t_md)
 
     fa, fb, fc, fd = [x[:, 1] / x.sum(axis=1) for x in (aca, acb, acc, acd)]
     f4r_ref = float(np.sum((fa - fd) * (fc - fc)) / np.sum((fa - fd) * (fb - fc)))

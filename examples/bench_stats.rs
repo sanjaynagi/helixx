@@ -96,7 +96,7 @@ fn main() -> Result<()> {
         let nh2 = xp_h2.len() / xp_v;
 
         let (mg, t) = bench(9, || {
-            selection::moving_garud_h(&h, nv, nh, 100, 10).unwrap()
+            selection::windowed_garud_h(&h, nv, nh, 100, 10).unwrap()
         });
         emit("ag3_moving_garud_h", t);
         let mg_flat: Vec<f64> = mg
@@ -105,7 +105,7 @@ fn main() -> Result<()> {
             .collect();
         write_f64(dir, "out_ag3_garud_h.bin", &mg_flat)?;
 
-        let (td, t) = bench(19, || sfs::moving_tajima_d(&ac, 100, 10, 3).unwrap());
+        let (td, t) = bench(19, || sfs::windowed_tajima_d(&ac, 100, 10, 3).unwrap());
         emit("ag3_moving_tajima_d", t);
         write_f64(dir, "out_ag3_tajima_d.bin", &td)?;
 
@@ -164,7 +164,7 @@ fn main() -> Result<()> {
     emit("syn_watterson_theta", t);
     write_f64(dir, "out_syn_wt.bin", &[wt])?;
 
-    let (td, t) = bench(19, || sfs::moving_tajima_d(&ac_all, 100, 10, 3).unwrap());
+    let (td, t) = bench(19, || sfs::windowed_tajima_d(&ac_all, 100, 10, 3).unwrap());
     emit("syn_moving_tajima_d", t);
     write_f64(dir, "out_syn_td.bin", &td)?;
 
@@ -188,7 +188,7 @@ fn main() -> Result<()> {
     write_f64(dir, "out_syn_pbs.bin", &pb)?;
 
     let (gg, t) = bench(9, || {
-        selection::moving_garud_g(&d_all, nv, ns, 100, 20).unwrap()
+        selection::windowed_garud_g(&d_all, nv, ns, 100, 20).unwrap()
     });
     emit("syn_moving_garud_g", t);
     let gg_flat: Vec<f64> = gg

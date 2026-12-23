@@ -3,7 +3,7 @@
 - windowed_watterson_theta (vs scikit-allel)
 - windowed_weir_cockerham_fst (vs scikit-allel)
 - all_pairs_fst (vs scikit-allel hudson_fst)
-- roh_mhmm (vs exact per-base Viterbi dynamic programming)
+- find_roh (vs exact per-base Viterbi dynamic programming)
 - pc_relate (vs exact NumPy OLS + Conomos et al. 2016 reference)
 - Tabix (.tbi) and CSI (.csi) indexed .vcf.gz random access via pysam
 - BGZF-compressed BCF v2.2 reader via pysam
@@ -132,7 +132,7 @@ with tempfile.TemporaryDirectory() as tmp:
     np.testing.assert_allclose(ap[0], np.nansum(num) / np.nansum(den), rtol=1e-12)
     print("PASS: windowed_weir_cockerham_fst, all_pairs_fst")
 
-    # 3. roh_mhmm exact parity vs O(contig_size) per-base Viterbi reference
+    # 3. find_roh exact parity vs O(contig_size) per-base Viterbi reference
     csize = 5_000
     rpos = np.arange(50, csize, 50, dtype=np.uint64)
     rdos = np.zeros(len(rpos), dtype=np.int8)
@@ -143,7 +143,7 @@ with tempfile.TemporaryDirectory() as tmp:
         [0, 1], size=int((rpos > 3_500).sum()), p=[0.9, 0.1]
     )
     ref_segs = per_base_viterbi_ref(rdos, rpos, 0.001, [0.0025, 0.01], 1e-4, csize)
-    rs_segs, froh = helixx.roh_mhmm(
+    rs_segs, froh = helixx.find_roh(
         rdos,
         rpos,
         phet_roh=0.001,
@@ -168,7 +168,7 @@ with tempfile.TemporaryDirectory() as tmp:
     )
     ref_segs2 = per_base_viterbi_ref(rdos2, rpos2, 0.0005, [0.01], 1e-3, csize2)
     assert len(ref_segs2) >= 1, f"expected non-empty ROH ref, got {ref_segs2}"
-    rs_segs2, froh2 = helixx.roh_mhmm(
+    rs_segs2, froh2 = helixx.find_roh(
         rdos2,
         rpos2,
         phet_roh=0.0005,
@@ -182,7 +182,7 @@ with tempfile.TemporaryDirectory() as tmp:
         froh2, sum(b - a + 1 for a, b in ref_segs2) / csize2, rtol=1e-12
     )
     print(
-        f"PASS: roh_mhmm exact match vs per-base Viterbi ({got_segs2}, froh={froh2:.3f})"
+        f"PASS: find_roh exact match vs per-base Viterbi ({got_segs2}, froh={froh2:.3f})"
     )
 
     # 4. pc_relate exact parity vs NumPy reference

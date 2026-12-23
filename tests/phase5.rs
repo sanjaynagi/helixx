@@ -105,7 +105,7 @@ fn roh_mhmm_detects_long_homozygous_run_with_bounded_memory() {
         }
         p += 100;
     }
-    let res = roh::roh_mhmm(
+    let res = roh::find_roh(
         &dos,
         &pos,
         RohOptions {

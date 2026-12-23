@@ -163,7 +163,7 @@ def main() -> None:
         with dask.config.set(scheduler="synchronous"):
             # Tajima's D (windowed 100, step 10)
             ds_td = sgkit.window_by_variant(ds2_ac, size=100, step=10)
-            _, t_rs, _, _ = bench(lambda: helixx.moving_tajima_d(ac_all, 100, 10))
+            _, t_rs, _, _ = bench(lambda: helixx.windowed_tajima_d(ac_all, 100, 10))
             _, t_sg, _, _ = bench(lambda: sgkit.Tajimas_D(ds_td).compute())
             record("Tajimas_D (win 100/10)", t_rs, t_sg, "in-mem")
 
@@ -174,7 +174,7 @@ def main() -> None:
                 size=100,
                 step=20,
             )
-            _, t_rs, _, _ = bench(lambda: helixx.moving_garud_h(h_mat, 100, 20))
+            _, t_rs, _, _ = bench(lambda: helixx.windowed_garud_h(h_mat, 100, 20))
             _, t_sg, _, _ = bench(lambda: sgkit.Garud_H(ds_gh, cohorts=[0]).compute())
             record("Garud_H (win 100/20, 400 haps)", t_rs, t_sg, "in-mem")
 
@@ -217,7 +217,7 @@ def main() -> None:
             # LD prune (200x200, size=200 -> matches sgkit window)
             try:
                 _, t_rs, _, _ = bench(
-                    lambda: helixx.locate_unlinked(gn_ld, 200, 200, 0.2)
+                    lambda: helixx.ld_prune(gn_ld, 200, 200, 0.2)
                 )
                 _, t_sg, _, _ = bench(
                     lambda: sgkit.ld_prune(ds_ld, threshold=0.2).compute()

@@ -487,8 +487,8 @@ pub fn windowed_weir_cockerham_fst(
 }
 
 /// Expected heterozygosity per variant under Hardy-Weinberg equilibrium
-/// (`1 - sum_k p_k^ploidy`), matching `scikit-allel.heterozygosity_expected`.
-pub fn heterozygosity_expected(af: &[[f64; 4]], ploidy: u32) -> Vec<f64> {
+/// (`1 - sum_k p_k^ploidy`), matching `scikit-allel.expected_heterozygosity`.
+pub fn expected_heterozygosity(af: &[[f64; 4]], ploidy: u32) -> Vec<f64> {
     let p = ploidy as i32;
     af.iter()
         .map(|row| {

@@ -4,7 +4,7 @@ Fetches the Vgsc region (2L:2,350,000-2,460,000) for AG1000G-GH and AG1000G-BF-A
 from `gs://vo_agam_release_master_us_central1/v3` using `gcloud` auth, wraps the
 slice into a temporary standard VCF Zarr 0.5 store served over HTTP (with
 consolidated `.zmetadata`), and validates `helixx` (`scan_windows`, `qc_scan`,
-`load_dosages`, `weir_cockerham_fst`, `moving_tajima_d`, `grm`, `king_kinship`)
+`load_dosages`, `weir_cockerham_fst`, `windowed_tajima_d`, `grm`, `king_kinship`)
 against `scikit-allel` and NumPy references.
 
 This script is strictly for testing; no MalariaGEN-specific code lives in the library.

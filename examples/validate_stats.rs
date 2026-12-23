@@ -59,7 +59,7 @@ fn main() -> Result<()> {
     let sfs_fs = sfs::sfs_folded_scaled(&ac2, Some(n_chrom))?;
     let wt = sfs::watterson_theta(&pos, &ac4, 1, stop, Callable::All)?;
     let td = sfs::tajima_d(&ac4, 3);
-    let mtd = sfs::moving_tajima_d(&ac4, 10, 5, 3)?;
+    let mtd = sfs::windowed_tajima_d(&ac4, 10, 5, 3)?;
 
     // 2. Observed heterozygosity & Weir-Cockerham FST (3 pops, diploid, triallelic)
     let nv = 12usize;
@@ -96,7 +96,7 @@ fn main() -> Result<()> {
     let hh = 16usize;
     let h: Vec<i8> = (0..hv * hh).map(|_| draw(2) as i8).collect();
     let gh = selection::garud_h(&h, hv, hh)?;
-    let mgh = selection::moving_garud_h(&h, hv, hh, 8, 4)?;
+    let mgh = selection::windowed_garud_h(&h, hv, hh, 8, 4)?;
     let dg: Vec<i8> = (0..10 * 14).map(|_| draw(3) as i8).collect();
     let gg = selection::garud_g(&dg, 10, 14)?;
 
@@ -210,11 +210,11 @@ fn main() -> Result<()> {
     println!(
         "{{\"sfs_n\":{n_chrom},\"dac\":{dac:?},\"ac2\":[{}],\"ac4\":[{}],\"pos\":{pos:?},\"stop\":{stop},\
          \"sfs\":{sfs_u:?},\"sfs_folded\":{sfs_f:?},\"sfs_scaled\":{},\"sfs_folded_scaled\":{},\
-         \"watterson_theta\":{},\"tajima_d\":{},\"moving_tajima_d\":{},\
+         \"watterson_theta\":{},\"tajima_d\":{},\"windowed_tajima_d\":{},\
          \"g\":[{}],\"subpops\":[[0,1,2,3,4],[5,6,7,8,9],[10,11,12,13,14]],\"max_allele\":2,\
          \"ho\":{},\"wc_a\":{},\"wc_b\":{},\"wc_c\":{},\
          \"gn_ld\":[{}],\"ld_r\":{},\"ld_between\":{},\
-         \"h\":[{}],\"garud_h\":{},\"moving_garud_h\":[{}],\
+         \"h\":[{}],\"garud_h\":{},\"windowed_garud_h\":[{}],\
          \"garud_g_in\":[{}],\"garud_g\":{},\
          \"pbs_ac1\":{},\"pbs_ac2\":{},\"pbs_ac3\":{},\"pbs_norm\":{},\"pbs_raw\":{},\
          \"ehh\":{},\

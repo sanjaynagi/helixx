@@ -203,7 +203,7 @@ pub fn garud_h(haplotypes: &[i8], n_variants: usize, n_haplotypes: usize) -> Res
 }
 
 /// Moving-window Garud's H statistics. Transposes once and reuses contiguous column slices.
-pub fn moving_garud_h(
+pub fn windowed_garud_h(
     haplotypes: &[i8],
     n_variants: usize,
     n_haplotypes: usize,
@@ -223,7 +223,7 @@ pub fn moving_garud_h(
     let t = transpose_checked(haplotypes, n_variants, n_haplotypes)
         .ok_or("missing calls are not supported by garud_h")?;
     let n_win = (n_variants - size) / step + 1;
-    let pb = crate::progress::Task::bar(n_win as u64, "moving_garud_h", "windows");
+    let pb = crate::progress::Task::bar(n_win as u64, "windowed_garud_h", "windows");
     #[cfg(feature = "parallel")]
     if n_win >= 16 {
         use rayon::prelude::*;
@@ -288,7 +288,7 @@ pub fn garud_g(dosages: &[i8], n_variants: usize, n_samples: usize) -> Result<Ga
 }
 
 /// Moving-window Garud's G statistics over an unphased multilocus genotype dosage matrix.
-pub fn moving_garud_g(
+pub fn windowed_garud_g(
     dosages: &[i8],
     n_variants: usize,
     n_samples: usize,
@@ -308,7 +308,7 @@ pub fn moving_garud_g(
     let t = transpose_checked(dosages, n_variants, n_samples)
         .ok_or("missing calls are not supported by garud_g")?;
     let n_win = (n_variants - size) / step + 1;
-    let pb = crate::progress::Task::bar(n_win as u64, "moving_garud_g", "windows");
+    let pb = crate::progress::Task::bar(n_win as u64, "windowed_garud_g", "windows");
     #[cfg(feature = "parallel")]
     if n_win >= 16 {
         use rayon::prelude::*;
@@ -885,8 +885,8 @@ pub fn haplotype_diversity(
     Ok((nf / (nf - 1.0)) * (1.0 - h1))
 }
 
-/// Moving-window haplotype diversity matching `scikit-allel.moving_haplotype_diversity`.
-pub fn moving_haplotype_diversity(
+/// Moving-window haplotype diversity matching `scikit-allel.windowed_haplotype_diversity`.
+pub fn windowed_haplotype_diversity(
     haplotypes: &[i8],
     n_variants: usize,
     n_haplotypes: usize,

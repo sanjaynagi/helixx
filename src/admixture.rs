@@ -109,8 +109,8 @@ pub fn patterson_d(
     Ok((num, den))
 }
 
-/// Moving-window Patterson `f3(C; A, B)` using prefix sums, matching `scikit-allel.moving_patterson_f3`.
-pub fn moving_patterson_f3(
+/// Moving-window Patterson `f3(C; A, B)` using prefix sums, matching `scikit-allel.windowed_patterson_f3`.
+pub fn windowed_patterson_f3(
     acc: &[Counts],
     aca: &[Counts],
     acb: &[Counts],
@@ -163,8 +163,8 @@ pub fn moving_patterson_f3(
     Ok(out)
 }
 
-/// Moving-window Patterson `D(A, B; C, D)` using prefix sums, matching `scikit-allel.moving_patterson_d`.
-pub fn moving_patterson_d(
+/// Moving-window Patterson `D(A, B; C, D)` using prefix sums, matching `scikit-allel.windowed_patterson_d`.
+pub fn windowed_patterson_d(
     aca: &[Counts],
     acb: &[Counts],
     acc: &[Counts],

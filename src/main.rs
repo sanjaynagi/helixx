@@ -36,7 +36,7 @@ COMMANDS:
   ibis      <input>            Phase-free IBD1/IBD2 segment calling (IBIS)
   pca       <input>            Principal components analysis
   ld        <input>            Bounded-distance LD pairs or decay curve
-  roh       <input>            Runs of homozygosity (roh_mhmm) for a sample
+  roh       <input>            Runs of homozygosity (find_roh) for a sample
   tskit     <input.trees>      Direct tskit branch/site statistics
   intervals <file.bed|gff|gtf> Parse, filter, and merge genomic intervals
   gwas      <input>            Linear (FWL) or logistic/Firth GWAS
@@ -947,7 +947,7 @@ fn run_roh(input: &str, args: &Args) -> Result<()> {
         min_roh: args.get_u64("min-roh", 0)?,
         ..RohOptions::default()
     };
-    let res = roh::roh_mhmm(&col, &block.positions, opts)?;
+    let res = roh::find_roh(&col, &block.positions, opts)?;
     if args.format()? == "json" {
         let rows: Vec<Value> = res
             .segments

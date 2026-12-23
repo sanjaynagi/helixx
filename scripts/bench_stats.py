@@ -113,7 +113,7 @@ def run_synthetic(tmp: Path):
     np.testing.assert_allclose(
         read_f("out_syn_td.bin"), td_py, rtol=1e-12, atol=1e-12, equal_nan=True
     )
-    row("moving_tajima_d (100/10)", rust_out["syn_moving_tajima_d"], t_td)
+    row("windowed_tajima_d (100/10)", rust_out["syn_moving_tajima_d"], t_td)
 
     ho_py, t_ho = bench(lambda: allel.heterozygosity_observed(ga), reps=19)
     np.testing.assert_allclose(
@@ -155,7 +155,7 @@ def run_synthetic(tmp: Path):
     np.testing.assert_allclose(
         read_f("out_syn_garud_g.bin"), gg_py.ravel(), rtol=1e-12, atol=1e-12
     )
-    row("moving_garud_g (100/20, numpy)", rust_out["syn_moving_garud_g"], t_gg)
+    row("windowed_garud_g (100/20, numpy)", rust_out["syn_moving_garud_g"], t_gg)
 
     ldr_py, t_ldr = bench(lambda: allel.rogers_huff_r(gn_ld), reps=9)
     np.testing.assert_allclose(
@@ -233,7 +233,7 @@ def run_ag3(tmp: Path, folder: Path):
         rtol=1e-12,
         atol=1e-12,
     )
-    row("moving_garud_h (100/10)", rust_out["ag3_moving_garud_h"], t_mgh)
+    row("windowed_garud_h (100/10)", rust_out["ag3_moving_garud_h"], t_mgh)
 
     ac_i = allel.AlleleCountsArray(ac.astype(int))
     td_py, t_td = bench(
@@ -242,7 +242,7 @@ def run_ag3(tmp: Path, folder: Path):
     np.testing.assert_allclose(
         read_f("out_ag3_tajima_d.bin"), td_py, rtol=1e-12, atol=1e-12, equal_nan=True
     )
-    row("moving_tajima_d (100/10)", rust_out["ag3_moving_tajima_d"], t_td)
+    row("windowed_tajima_d (100/10)", rust_out["ag3_moving_tajima_d"], t_td)
 
     ehh_py, t_ehh = bench(lambda: allel.ehh_decay(ha[:500], truncate=False), reps=19)
     np.testing.assert_allclose(

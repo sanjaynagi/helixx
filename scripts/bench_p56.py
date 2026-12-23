@@ -45,7 +45,7 @@ with tempfile.TemporaryDirectory() as tmp:
     pcs = rng.normal(size=(ns, npcs))
     bench("pc_relate (5k x 200, 4 PCs)", lambda: helixx.pc_relate(dos, pcs, 0.01))
 
-    # 2. roh_mhmm: 50,000 SNPs across 50 Mbp contig
+    # 2. find_roh: 50,000 SNPs across 50 Mbp contig
     csize = 50_000_000
     rpos = np.sort(
         rng.choice(np.arange(1, csize, dtype=np.uint64), size=50_000, replace=False)
@@ -57,8 +57,8 @@ with tempfile.TemporaryDirectory() as tmp:
         p=[0.999, 0.001],
     )
     bench(
-        "roh_mhmm (50k SNPs, 50 Mbp)",
-        lambda: helixx.roh_mhmm(
+        "find_roh (50k SNPs, 50 Mbp)",
+        lambda: helixx.find_roh(
             rdos,
             rpos,
             phet_roh=0.001,

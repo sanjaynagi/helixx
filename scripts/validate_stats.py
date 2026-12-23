@@ -41,7 +41,7 @@ td_ref = allel.tajima_d(ac4, min_sites=3)
 np.testing.assert_allclose(rs["tajima_d"], td_ref, rtol=1e-12, atol=1e-12)
 mtd_ref = allel.moving_tajima_d(ac4, size=10, step=5, min_sites=3)
 np.testing.assert_allclose(
-    rs["moving_tajima_d"], mtd_ref, rtol=1e-12, atol=1e-12, equal_nan=True
+    rs["windowed_tajima_d"], mtd_ref, rtol=1e-12, atol=1e-12, equal_nan=True
 )
 
 # 3. Observed heterozygosity & Weir-Cockerham FST
@@ -69,7 +69,7 @@ gh_ref = allel.garud_h(h)
 np.testing.assert_allclose(rs["garud_h"], gh_ref, rtol=1e-12, atol=1e-12)
 mgh_ref = allel.moving_garud_h(h, size=8, step=4)
 np.testing.assert_allclose(
-    rs["moving_garud_h"], np.column_stack(mgh_ref), rtol=1e-12, atol=1e-12
+    rs["windowed_garud_h"], np.column_stack(mgh_ref), rtol=1e-12, atol=1e-12
 )
 
 p1, p2, p3 = [np.array(rs[k], dtype=int) for k in ("pbs_ac1", "pbs_ac2", "pbs_ac3")]

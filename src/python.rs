@@ -534,15 +534,16 @@ fn py_tajima_d(ac: PyReadonlyArray2<'_, u64>, min_sites: usize) -> PyResult<f64>
 }
 
 #[pyfunction]
-#[pyo3(name = "moving_tajima_d", signature = (ac, size, step, min_sites=3))]
-fn py_moving_tajima_d<'py>(
+#[pyo3(name = "windowed_tajima_d", signature = (ac, size, step, min_sites=3))]
+fn py_windowed_tajima_d<'py>(
     py: Python<'py>,
     ac: PyReadonlyArray2<'py, u64>,
     size: usize,
     step: usize,
     min_sites: usize,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-    let out = sfs::moving_tajima_d(&counts_from_2d(&ac)?, size, step, min_sites).map_err(py_err)?;
+    let out =
+        sfs::windowed_tajima_d(&counts_from_2d(&ac)?, size, step, min_sites).map_err(py_err)?;
     Ok(out.into_pyarray(py))
 }
 
@@ -624,8 +625,8 @@ fn py_rogers_huff_r<'py>(
 }
 
 #[pyfunction]
-#[pyo3(name = "locate_unlinked", signature = (gn, size=100, step=20, threshold=0.1))]
-fn py_locate_unlinked<'py>(
+#[pyo3(name = "ld_prune", signature = (gn, size=100, step=20, threshold=0.1))]
+fn py_ld_prune<'py>(
     py: Python<'py>,
     gn: PyReadonlyArray2<'py, i8>,
     size: usize,
@@ -635,7 +636,7 @@ fn py_locate_unlinked<'py>(
     let s = gn.shape();
     let slice = gn.as_slice()?;
     let out = run_with_progress(py, || {
-        ld::locate_unlinked(slice, s[0], s[1], size, step, threshold)
+        ld::ld_prune(slice, s[0], s[1], size, step, threshold)
     })?;
     Ok(out.into_pyarray(py))
 }
@@ -643,8 +644,8 @@ fn py_locate_unlinked<'py>(
 // === Selection ===
 
 #[pyfunction]
-#[pyo3(name = "moving_garud_h")]
-fn py_moving_garud_h<'py>(
+#[pyo3(name = "windowed_garud_h")]
+fn py_windowed_garud_h<'py>(
     py: Python<'py>,
     h: PyReadonlyArray2<'py, i8>,
     size: usize,
@@ -653,7 +654,7 @@ fn py_moving_garud_h<'py>(
     let s = h.shape();
     let slice = h.as_slice()?;
     let res = run_with_progress(py, || {
-        selection::moving_garud_h(slice, s[0], s[1], size, step)
+        selection::windowed_garud_h(slice, s[0], s[1], size, step)
     })?;
     let rows = res.len();
     let flat: Vec<f64> = res
@@ -664,8 +665,8 @@ fn py_moving_garud_h<'py>(
 }
 
 #[pyfunction]
-#[pyo3(name = "moving_garud_g")]
-fn py_moving_garud_g<'py>(
+#[pyo3(name = "windowed_garud_g")]
+fn py_windowed_garud_g<'py>(
     py: Python<'py>,
     gn: PyReadonlyArray2<'py, i8>,
     size: usize,
@@ -674,7 +675,7 @@ fn py_moving_garud_g<'py>(
     let s = gn.shape();
     let slice = gn.as_slice()?;
     let res = run_with_progress(py, || {
-        selection::moving_garud_g(slice, s[0], s[1], size, step)
+        selection::windowed_garud_g(slice, s[0], s[1], size, step)
     })?;
     let rows = res.len();
     let flat: Vec<f64> = res
@@ -1523,9 +1524,9 @@ fn py_all_pairs_fst<'py>(
 }
 
 #[pyfunction]
-#[pyo3(name = "roh_mhmm", signature = (dosages, pos, phet_roh=0.001, phet_nonroh=None, transition=1e-6, min_roh=0, contig_size=None))]
+#[pyo3(name = "find_roh", signature = (dosages, pos, phet_roh=0.001, phet_nonroh=None, transition=1e-6, min_roh=0, contig_size=None))]
 #[allow(clippy::too_many_arguments)]
-fn py_roh_mhmm<'py>(
+fn py_find_roh<'py>(
     py: Python<'py>,
     dosages: PyReadonlyArray1<'py, i8>,
     pos: PyReadonlyArray1<'py, u64>,
@@ -1539,7 +1540,7 @@ fn py_roh_mhmm<'py>(
     let d_s = dosages.as_slice()?;
     let p_s = pos.as_slice()?;
     let res = run_with_progress(py, || {
-        roh::roh_mhmm(
+        roh::find_roh(
             d_s,
             p_s,
             RohOptions {
@@ -2832,21 +2833,21 @@ fn py_ancibd_posteriors_hap<'py>(
 }
 
 #[pyfunction]
-#[pyo3(name = "pmr_pseudohaploid")]
+#[pyo3(name = "pseudohaploid_pmr")]
 #[allow(clippy::type_complexity)]
-fn py_pmr_pseudohaploid<'py>(
+fn py_pseudohaploid_pmr<'py>(
     py: Python<'py>,
     calls: PyReadonlyArray2<'py, i8>,
 ) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<u64>>)> {
     let s = calls.shape();
     let data = calls.as_slice()?;
-    let (pmr, cnt) = run_with_progress(py, || adna::pmr_pseudohaploid(data, s[0], s[1]))?;
+    let (pmr, cnt) = run_with_progress(py, || adna::pseudohaploid_pmr(data, s[0], s[1]))?;
     Ok((pmr.into_pyarray(py), cnt.into_pyarray(py)))
 }
 
 #[pyfunction]
-#[pyo3(name = "read_relatedness", signature = (n_samples, pmr, n_called, p0_ref=None, min_snps=100))]
-fn py_read_relatedness<'py>(
+#[pyo3(name = "adna_read", signature = (n_samples, pmr, n_called, p0_ref=None, min_snps=100))]
+fn py_adna_read<'py>(
     py: Python<'py>,
     n_samples: usize,
     pmr: PyReadonlyArray1<'py, f64>,
@@ -2857,7 +2858,7 @@ fn py_read_relatedness<'py>(
     let pv = pmr.as_slice()?.to_vec();
     let cv = n_called.as_slice()?.to_vec();
     let res = py
-        .detach(move || adna::read_relatedness(n_samples, &pv, &cv, p0_ref, min_snps))
+        .detach(move || adna::adna_read(n_samples, &pv, &cv, p0_ref, min_snps))
         .map_err(py_err)?;
     let out = PyDict::new(py);
     out.set_item("p0", res.p0)?;
@@ -3175,8 +3176,8 @@ fn py_prs_ct_tune<'py>(
 }
 
 #[pyfunction]
-#[pyo3(name = "prs_ridge_estimate", signature = (dosages, y, lambda_val))]
-fn py_prs_ridge_estimate<'py>(
+#[pyo3(name = "prs_ridge", signature = (dosages, y, lambda_val))]
+fn py_prs_ridge<'py>(
     py: Python<'py>,
     dosages: PyReadonlyArray2<'py, i8>,
     y: PyReadonlyArray1<'py, f64>,
@@ -3187,7 +3188,7 @@ fn py_prs_ridge_estimate<'py>(
     let g = dosages.as_slice()?.to_vec();
     let yv = y.as_slice()?.to_vec();
     let res = py
-        .detach(move || prs::prs_ridge_estimate(&g, nv, ns, &yv, lambda_val))
+        .detach(move || prs::prs_ridge(&g, nv, ns, &yv, lambda_val))
         .map_err(py_err)?;
     let out = PyDict::new(py);
     out.set_item("lambda", res.lambda)?;
@@ -3255,15 +3256,15 @@ fn helixx(m: &Bound<'_, PyModule>) -> PyResult<()> {
         py_joint_sfs_folded,
         py_watterson_theta,
         py_tajima_d,
-        py_moving_tajima_d,
+        py_windowed_tajima_d,
         py_observed_heterozygosity,
         py_inbreeding_coefficient,
         py_hwe_exact_test,
         py_weir_cockerham_fst,
         py_rogers_huff_r,
-        py_locate_unlinked,
-        py_moving_garud_h,
-        py_moving_garud_g,
+        py_ld_prune,
+        py_windowed_garud_h,
+        py_windowed_garud_g,
         py_pbs,
         py_ehh_decay,
         py_xpehh,
@@ -3293,7 +3294,7 @@ fn helixx(m: &Bound<'_, PyModule>) -> PyResult<()> {
         py_windowed_watterson_theta,
         py_windowed_weir_cockerham_fst,
         py_all_pairs_fst,
-        py_roh_mhmm,
+        py_find_roh,
         py_pc_relate,
         py_read_bcf_dosages,
         py_bcf_qc_scan,
@@ -3323,8 +3324,8 @@ fn helixx(m: &Bound<'_, PyModule>) -> PyResult<()> {
         py_ancibd_hap,
         py_ancibd_gp,
         py_ancibd_posteriors_hap,
-        py_pmr_pseudohaploid,
-        py_read_relatedness,
+        py_pseudohaploid_pmr,
+        py_adna_read,
         py_qp_dstat,
         py_qp_f3,
         py_beta_maf_weights,
@@ -3333,7 +3334,7 @@ fn helixx(m: &Bound<'_, PyModule>) -> PyResult<()> {
         py_skat_test,
         py_scan_genes,
         py_prs_ct_tune,
-        py_prs_ridge_estimate,
+        py_prs_ridge,
         py_read_pgen_dosages,
         py_set_progress,
         py_get_progress,

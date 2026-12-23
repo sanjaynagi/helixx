@@ -181,7 +181,7 @@ pub fn tajima_d(counts: &[Counts], min_sites: usize) -> f64 {
 }
 
 /// Moving-window Tajima's D using prefix sums and cached harmonic constants.
-pub fn moving_tajima_d(
+pub fn windowed_tajima_d(
     counts: &[Counts],
     size: usize,
     step: usize,

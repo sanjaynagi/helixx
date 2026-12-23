@@ -102,7 +102,7 @@ def windowed_watterson_theta(
     pos: NDArray[np.uint64], ac: NDArray[np.uint64], start: int, end: int, width: int
 ) -> list[tuple[int, int, float]]: ...
 def tajima_d(ac: NDArray[np.uint64], min_sites: int = 3) -> float: ...
-def moving_tajima_d(
+def windowed_tajima_d(
     ac: NDArray[np.uint64], size: int, step: int, min_sites: int = 3
 ) -> NDArray[np.float64]: ...
 def fay_wu_h(dac: NDArray[np.uint64], n: int, normed: bool = False) -> float: ...
@@ -129,7 +129,7 @@ def all_pairs_fst(populations: Sequence[NDArray[np.uint64]]) -> NDArray[np.float
 
 # LD & Pruning
 def rogers_huff_r(gn: NDArray[np.int8]) -> NDArray[np.float64]: ...
-def locate_unlinked(
+def ld_prune(
     gn: NDArray[np.int8], size: int = 100, step: int = 20, threshold: float = 0.1
 ) -> NDArray[np.bool_]: ...
 def phased_ld_matrix(
@@ -179,8 +179,8 @@ def ld_clump(
 ) -> list[dict[str, Any]]: ...
 
 # Selection
-def moving_garud_h(h: NDArray[np.int8], size: int, step: int) -> NDArray[np.float64]: ...
-def moving_garud_g(gn: NDArray[np.int8], size: int, step: int) -> NDArray[np.float64]: ...
+def windowed_garud_h(h: NDArray[np.int8], size: int, step: int) -> NDArray[np.float64]: ...
+def windowed_garud_g(gn: NDArray[np.int8], size: int, step: int) -> NDArray[np.float64]: ...
 def pbs(
     ac1: NDArray[np.uint64],
     ac2: NDArray[np.uint64],
@@ -247,7 +247,7 @@ def find_ibd(
     max_block_errors: int = 1,
     call_ibd2: bool = True,
 ) -> list[dict[str, Any]]: ...
-def roh_mhmm(
+def find_roh(
     dosages: NDArray[np.int8],
     pos: NDArray[np.uint64],
     phet_roh: float = 0.001,
@@ -290,10 +290,10 @@ def qp_f3(
     acb: NDArray[np.uint64],
     block_size_bp: int = 5000000,
 ) -> dict[str, Any]: ...
-def pmr_pseudohaploid(
+def pseudohaploid_pmr(
     calls: NDArray[np.int8],
 ) -> tuple[NDArray[np.float64], NDArray[np.uint64]]: ...
-def read_relatedness(
+def adna_read(
     n_samples: int,
     pmr: NDArray[np.float64],
     n_called: NDArray[np.uint64],
@@ -401,11 +401,21 @@ def prs_ct_tune(
     p_grid: Sequence[float] | None = None,
     r2_grid: Sequence[float] | None = None,
 ) -> dict[str, Any]: ...
-def prs_ridge_estimate(
+def prs_ridge(
     dosages: NDArray[np.int8], y: NDArray[np.float64], lambda_val: float
 ) -> NDArray[np.float64]: ...
 
 # Streaming I/O (VCZ, PLINK 1/2, VCF, BCF, BED/GFF, tskit)
+def read_dosages(
+    path: str,
+    contig: str | None = None,
+    start: int | None = None,
+    end: int | None = None,
+    samples: Sequence[str] | None = None,
+    pass_only: bool = True,
+    count_a1: bool = True,
+    skip_non_snps: bool = False,
+) -> Any: ...
 def scan_windows(
     path: str,
     contig: str,
@@ -416,6 +426,8 @@ def scan_windows(
     pop_b: Sequence[str],
     pass_only: bool = True,
     workers: int = 4,
+    count_a1: bool = True,
+    skip_non_snps: bool = False,
 ) -> list[dict[str, Any]]: ...
 def qc_scan(
     path: str,
@@ -424,6 +436,8 @@ def qc_scan(
     end: int,
     samples: Sequence[str] | None = None,
     pass_only: bool = True,
+    count_a1: bool = True,
+    skip_non_snps: bool = False,
 ) -> dict[str, Any]: ...
 def load_dosages(
     path: str,

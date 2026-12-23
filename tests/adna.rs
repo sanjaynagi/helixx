@@ -1,6 +1,6 @@
 use helixx::{
     Counts,
-    adna::{ReadDegree, pmr_pseudohaploid, qp_dstat, qp_f3, read_relatedness},
+    adna::{ReadDegree, adna_read, pseudohaploid_pmr, qp_dstat, qp_f3},
 };
 
 fn biallelic(n0: u64, n1: u64) -> Counts {
@@ -34,23 +34,23 @@ fn pmr_and_read_classify_degrees_with_missing() {
     calls[0] = -1;
     calls[ns + 1] = -1;
 
-    let (pmr, cnt) = pmr_pseudohaploid(&calls, nv, ns).unwrap();
+    let (pmr, cnt) = pseudohaploid_pmr(&calls, nv, ns).unwrap();
     assert_eq!(pmr.len(), ns * (ns - 1) / 2);
     assert_eq!(cnt[0], (nv - 2) as u64);
     assert_eq!(pmr[0], 0.0);
     assert!((pmr[1] - 0.375).abs() < 0.01);
     assert!((pmr[2] - 0.4375).abs() < 0.01);
 
-    let read = read_relatedness(ns, &pmr, &cnt, Some(0.5), 100).unwrap();
+    let read = adna_read(ns, &pmr, &cnt, Some(0.5), 100).unwrap();
     assert_eq!(read.pairs[0].degree, ReadDegree::Identical);
     assert_eq!(read.pairs[1].degree, ReadDegree::FirstDegree);
     assert_eq!(read.pairs[2].degree, ReadDegree::SecondDegree);
     assert_eq!(read.pairs[3].degree, ReadDegree::Unrelated);
 
     // Invalid value (> 1) rejected.
-    assert!(pmr_pseudohaploid(&[0, 2, 1, 0], 2, 2).is_err());
+    assert!(pseudohaploid_pmr(&[0, 2, 1, 0], 2, 2).is_err());
     // Auto-estimated P0 works when p0_ref = None.
-    let read_auto = read_relatedness(ns, &pmr, &cnt, None, 100).unwrap();
+    let read_auto = adna_read(ns, &pmr, &cnt, None, 100).unwrap();
     assert!(read_auto.p0 > 0.3 && read_auto.p0 < 0.55);
 }
 

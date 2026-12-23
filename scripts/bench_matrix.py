@@ -303,7 +303,7 @@ def main() -> None:
         )
 
         r, tm, t0, t1 = bench(
-            lambda: helixx.moving_tajima_d(ac_all, 100, 10), args.reps
+            lambda: helixx.windowed_tajima_d(ac_all, 100, 10), args.reps
         )
         rf, rm, r0, r1 = bench(
             lambda: allel.moving_tajima_d(ac_all.astype(int), size=100, step=10),
@@ -312,7 +312,7 @@ def main() -> None:
         e, _ = max_err(r, rf)
         record(
             "Neutrality",
-            "moving_tajima_d (100/10)",
+            "windowed_tajima_d (100/10)",
             "scikit-allel",
             tm,
             t0,
@@ -511,14 +511,14 @@ def main() -> None:
             note="scikit-allel uses float32 internally",
         )
 
-        r, tm, t0, t1 = bench(lambda: helixx.locate_unlinked(gn_ld, 20, 10, 0.2), args.reps)
+        r, tm, t0, t1 = bench(lambda: helixx.ld_prune(gn_ld, 20, 10, 0.2), args.reps)
         rf, rm, r0, r1 = bench(
             lambda: allel.locate_unlinked(gn_ld, size=20, step=10, threshold=0.2),
             args.reps,
         )
         e, _ = max_err(r, rf)
         record(
-            "LD", "locate_unlinked", "scikit-allel", tm, t0, t1, rm, r0, r1, e, e == 0.0
+            "LD", "ld_prune", "scikit-allel", tm, t0, t1, rm, r0, r1, e, e == 0.0
         )
 
         h1 = rng.integers(0, 2, size=(1000, 200), dtype=np.int8)
@@ -526,14 +526,14 @@ def main() -> None:
         hpos = np.cumsum(rng.integers(50, 500, size=1000)).astype(np.uint64)
         ha1, ha2 = allel.HaplotypeArray(h1), allel.HaplotypeArray(h2)
 
-        r, tm, t0, t1 = bench(lambda: helixx.moving_garud_h(h1, 100, 20), args.reps)
+        r, tm, t0, t1 = bench(lambda: helixx.windowed_garud_h(h1, 100, 20), args.reps)
         rf, rm, r0, r1 = bench(
             lambda: allel.moving_garud_h(ha1, size=100, step=20), args.reps
         )
         e, _ = max_err(r[:, 0], rf[0])
         record(
             "Selection",
-            "moving_garud_h (1k x 200)",
+            "windowed_garud_h (1k x 200)",
             "scikit-allel",
             tm,
             t0,
@@ -545,10 +545,10 @@ def main() -> None:
             e < 1e-12,
         )
 
-        r, tm, t0, t1 = bench(lambda: helixx.moving_garud_g(gn, 100, 20), args.reps)
+        r, tm, t0, t1 = bench(lambda: helixx.windowed_garud_g(gn, 100, 20), args.reps)
         record(
             "Selection",
-            "moving_garud_g (2k x 200)",
+            "windowed_garud_g (2k x 200)",
             "exact",
             tm,
             t0,
@@ -822,7 +822,7 @@ def main() -> None:
         rd_s[rp_s < 2_500] = rng.choice([0, 1], size=int((rp_s < 2_500).sum()), p=[0.7, 0.3])
         rd_s[rp_s > 7_500] = rng.choice([0, 1], size=int((rp_s > 7_500).sum()), p=[0.7, 0.3])
         ref_roh = per_base_viterbi_ref(rd_s, rp_s, 0.0005, [0.01], 1e-3, cs_small)
-        got_roh, _ = helixx.roh_mhmm(
+        got_roh, _ = helixx.find_roh(
             rd_s, rp_s, phet_roh=0.0005, phet_nonroh=[0.01], transition=1e-3, contig_size=cs_small
         )
         roh_ok = [(s["start"], s["stop"]) for s in got_roh] == ref_roh
@@ -832,14 +832,14 @@ def main() -> None:
         )
         rd_big = rng.choice([0, 1, 2], size=50_000, p=[0.45, 0.1, 0.45]).astype(np.int8)
         _, tm, t0, t1 = bench(
-            lambda: helixx.roh_mhmm(
+            lambda: helixx.find_roh(
                 rd_big, rp_big, phet_roh=0.001, phet_nonroh=[0.0025, 0.01], transition=1e-6, contig_size=csize
             ),
             args.reps,
         )
         record(
             "ROH",
-            "roh_mhmm (50k, 50 Mbp)",
+            "find_roh (50k, 50 Mbp)",
             "exact Viterbi",
             tm,
             t0,

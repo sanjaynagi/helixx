@@ -52,7 +52,7 @@ fn sfs_watterson_tajima_and_jackknife() -> Result<()> {
 
     let td = sfs::tajima_d(&ac, 3);
     assert!(td.is_finite());
-    let moving = sfs::moving_tajima_d(&ac, 4, 2, 2)?;
+    let moving = sfs::windowed_tajima_d(&ac, 4, 2, 2)?;
     assert_eq!(moving.len(), 3);
     for (i, &val) in moving.iter().enumerate() {
         let direct = sfs::tajima_d(&ac[i * 2..i * 2 + 4], 2);
@@ -145,7 +145,7 @@ fn garud_pbs_ehh_and_xpehh() -> Result<()> {
     assert!((g.h123 - 1.0).abs() < 1e-12);
     assert!((g.h2_h1 - (0.125 / 0.375)).abs() < 1e-12);
 
-    let mg = selection::moving_garud_h(&h, 4, 4, 2, 1)?;
+    let mg = selection::windowed_garud_h(&h, 4, 4, 2, 1)?;
     assert_eq!(mg.len(), 3);
     assert_eq!(mg[0], selection::garud_h(&h[..8], 2, 4)?);
 
@@ -159,7 +159,7 @@ fn garud_pbs_ehh_and_xpehh() -> Result<()> {
     assert!((gg.g12 - 0.625).abs() < 1e-12);
     assert!((gg.g123 - 1.0).abs() < 1e-12);
     assert!((gg.g2_g1 - (0.125 / 0.375)).abs() < 1e-12);
-    assert_eq!(selection::moving_garud_g(&d, 2, 4, 2, 1)?, vec![gg]);
+    assert_eq!(selection::windowed_garud_g(&d, 2, 4, 2, 1)?, vec![gg]);
 
     // PBS: ac2 and ac3 share a segregating site with equal allele freqs (fst23 = 0 -> t23 = 0)
     let ac1 = counts_from_rows(&[[0, 10, 0, 0], [0, 10, 0, 0]]);

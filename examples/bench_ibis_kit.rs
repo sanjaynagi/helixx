@@ -97,7 +97,7 @@ fn main() -> Result<()> {
     let nsl = selection::nsl(&h1, nv, nh)?;
     let xpnsl = selection::xpnsl(&h1, &h2, nv, nh, nh)?;
     let hd = selection::haplotype_diversity(&h1, nv, nh)?;
-    let mhd = selection::moving_haplotype_diversity(&h1, nv, nh, 8, 4)?;
+    let mhd = selection::windowed_haplotype_diversity(&h1, nv, nh, 8, 4)?;
     let std_z = selection::standardize(&nsl);
 
     let dac1: Vec<u64> = (0..30).map(|_| draw(7) as u64).collect();
@@ -114,7 +114,7 @@ fn main() -> Result<()> {
     let g: Vec<i8> = (0..gv * gs * 2).map(|_| draw(2) as i8).collect();
     let fis = genotype::inbreeding_coefficient(&g, gv, gs, 2)?;
     let gn_ld: Vec<i8> = (0..20 * 24).map(|_| draw(3) as i8).collect();
-    let unlinked = ld::locate_unlinked(&gn_ld, 20, 24, 6, 3, 0.2)?;
+    let unlinked = ld::ld_prune(&gn_ld, 20, 24, 6, 3, 0.2)?;
 
     let to_2d = |v: &[i8], rows: usize, cols: usize| -> String {
         let s: Vec<String> = (0..rows)
