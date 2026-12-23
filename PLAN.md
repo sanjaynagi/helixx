@@ -6,9 +6,8 @@ Build a Rust library and CLI (`helixx`) that can answer population and statistic
 
 ## Ethos
 
-The ethos of **helixx** is to build the most performant library for genetic analysis on **CPUs**, full stop. If someone finds a faster algorithm or implementation, our aim is to match or beat it.
-
-*(GPUs may be faster on massively parallel workloads, and that's OK — `helixx` targets best-in-class CPU performance across commodity laptops, workstations, and HPC nodes.)*
+1. **Performance**: build the most performant library for genetic analysis on **CPUs**, full stop. If someone finds a faster algorithm or implementation, our aim is to match or beat it. *(GPUs may be faster on massively parallel workloads, and that's OK — `helixx` targets best-in-class CPU performance across commodity laptops, workstations, and HPC nodes.)*
+2. **Verified correctness**: every statistical output should be solidly verified against original datasets, independent mathematical definitions, and canonical reference implementations (`scikit-allel`, `sgkit`, `PLINK 2`, `tskit`, `ADMIXTOOLS`, `ancIBD`, `IBIS`, `READ`) — directly inspired by the `sgkit` authors and their validation-first approach.
 
 ## Progress
 
