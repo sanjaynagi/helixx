@@ -119,6 +119,9 @@ fn pack_pmr_strip(
 }
 
 /// AVX2 4-bit LUT popcnt (Muła's algorithm) for a single PMR pair on `x86_64`.
+///
+/// # Safety
+/// Caller must verify `avx2` and `popcnt` support; all slices must have equal length.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "popcnt")]
 unsafe fn pmr_pair_avx2(ai: &[u64], vi: &[u64], aj: &[u64], vj: &[u64]) -> (u64, u64) {
@@ -165,6 +168,7 @@ unsafe fn pmr_pair_avx2(ai: &[u64], vi: &[u64], aj: &[u64], vj: &[u64]) -> (u64,
         }
         let mut c_lane = [0i64; 4];
         let mut m_lane = [0i64; 4];
+        // SAFETY: `c_lane` and `m_lane` each hold 32 bytes; unaligned store accepts any alignment.
         unsafe {
             _mm256_storeu_si256(
                 c_lane.as_mut_ptr() as *mut __m256i,
@@ -189,6 +193,9 @@ unsafe fn pmr_pair_avx2(ai: &[u64], vi: &[u64], aj: &[u64], vj: &[u64]) -> (u64,
 
 /// 1×4 register-tiled AVX2 4-bit LUT popcnt for PMR pairs on `x86_64`.
 /// Loads sample `i`'s 256-bit vectors once per 4 `j` samples.
+///
+/// # Safety
+/// Caller must verify `avx2` and `popcnt` support; all slices must have equal length.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "popcnt")]
 unsafe fn pmr_pair_avx2_4(
@@ -214,6 +221,7 @@ unsafe fn pmr_pair_avx2_4(
         let mut iters = 0usize;
         // Max 8 per byte per iter; 31 * 8 = 248 <= u8::MAX.
         while w + 4 <= n && iters < 31 {
+            // SAFETY: bounds checked by `w + 4 <= n`; unaligned loads accept any alignment.
             unsafe {
                 let a0 = _mm256_loadu_si256(ai.as_ptr().add(w) as *const __m256i);
                 let v0 = _mm256_loadu_si256(vi.as_ptr().add(w) as *const __m256i);
@@ -242,6 +250,7 @@ unsafe fn pmr_pair_avx2_4(
         for k in 0..4 {
             let mut c_lane = [0i64; 4];
             let mut m_lane = [0i64; 4];
+            // SAFETY: `c_lane` and `m_lane` each hold 32 bytes; unaligned store accepts any alignment.
             unsafe {
                 _mm256_storeu_si256(
                     c_lane.as_mut_ptr() as *mut __m256i,
@@ -275,6 +284,9 @@ unsafe fn pmr_pair_avx2_4(
 }
 
 /// NEON `vcntq_u8` popcnt for a single PMR pair on `aarch64`.
+///
+/// # Safety
+/// Requires NEON support (always available on `aarch64`); all slices must have equal length.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn pmr_pair_neon(ai: &[u64], vi: &[u64], aj: &[u64], vj: &[u64]) -> (u64, u64) {
@@ -316,6 +328,9 @@ unsafe fn pmr_pair_neon(ai: &[u64], vi: &[u64], aj: &[u64], vj: &[u64]) -> (u64,
 }
 
 /// 1×4 register-tiled NEON `vcntq_u8` popcnt for PMR pairs on `aarch64`.
+///
+/// # Safety
+/// Requires NEON support (always available on `aarch64`); all slices must have equal length.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn pmr_pair_neon_4(
@@ -335,6 +350,7 @@ unsafe fn pmr_pair_neon_4(
         let mut iters = 0usize;
         // Max 16 per u16 lane per iter; 255 * 16 = 4080 <= u16::MAX.
         while w + 2 <= n && iters < 255 {
+            // SAFETY: bounds checked by `w + 2 <= n`; NEON enabled.
             unsafe {
                 let a0 = vld1q_u64(ai.as_ptr().add(w));
                 let v0 = vld1q_u64(vi.as_ptr().add(w));
@@ -373,6 +389,8 @@ unsafe fn pmr_pair_neon_4(
     ]
 }
 
+/// # Safety
+/// Caller must verify `is_x86_feature_detected!("popcnt")`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "popcnt")]
 unsafe fn pmr_pair_popcnt(ai: &[u64], vi: &[u64], aj: &[u64], vj: &[u64]) -> (u64, u64) {
@@ -386,6 +404,8 @@ unsafe fn pmr_pair_popcnt(ai: &[u64], vi: &[u64], aj: &[u64], vj: &[u64]) -> (u6
     (mm, called)
 }
 
+/// # Safety
+/// Caller must verify `is_x86_feature_detected!("popcnt")`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "popcnt")]
 unsafe fn pmr_pair_popcnt_4(

@@ -59,6 +59,9 @@ fn count_opp_neon(h0i: &[u64], h2i: &[u64], h0j: &[u64], h2j: &[u64]) -> u64 {
     let mut w = 0usize;
     let mut total = 0u64;
 
+    // SAFETY: `aarch64` mandates NEON; all slices have length >= `len`. Bulk loads stay
+    // within `bulk_end = len & !7` and tail loads within `len & !1`. Batching at most 8192
+    // words (1024 iters * 16 max per lane = 16384 <= u16::MAX) prevents overflow.
     unsafe {
         let a = h0i.as_ptr();
         let b = h2i.as_ptr();
@@ -119,6 +122,9 @@ fn count_opp_neon(h0i: &[u64], h2i: &[u64], h0j: &[u64], h2j: &[u64]) -> u64 {
     total
 }
 
+/// # Safety
+/// Caller must verify `is_x86_feature_detected!("avx2")`, and `h2i`, `h0j`, `h2j` must
+/// each have length at least `h0i.len()`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn count_opp_avx2(h0i: &[u64], h2i: &[u64], h0j: &[u64], h2j: &[u64]) -> u64 {
@@ -165,6 +171,8 @@ unsafe fn count_opp_avx2(h0i: &[u64], h2i: &[u64], h0j: &[u64], h2j: &[u64]) -> 
     total
 }
 
+/// # Safety
+/// Caller must verify `is_x86_feature_detected!("popcnt")`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "popcnt")]
 unsafe fn count_opp_popcnt(h0i: &[u64], h2i: &[u64], h0j: &[u64], h2j: &[u64]) -> u64 {
@@ -304,6 +312,7 @@ fn accum_sym_cross_upper_tile(
             let ab = unsafe {
                 crate::gram_tile_4x4_dispatch(a0, a1, a2, a3, cb0, cb1, cb2, cb3, use_avx2)
             };
+            // SAFETY: `use_avx2` comes from runtime feature detection and all slices have len `lv`.
             let ba = unsafe {
                 crate::gram_tile_4x4_dispatch(b0, b1, b2, b3, ca0, ca1, ca2, ca3, use_avx2)
             };
@@ -478,6 +487,7 @@ fn sym_cross_upper(a: &[f64], b: &[f64], n_samples: usize, mv: usize, out: &mut 
                                 a0, a1, a2, a3, cb0, cb1, cb2, cb3, use_avx2,
                             )
                         };
+                        // SAFETY: `use_avx2` comes from runtime feature detection and all slices are length `k1 - k0`.
                         let ba = unsafe {
                             crate::gram_tile_4x4_dispatch(
                                 b0, b1, b2, b3, ca0, ca1, ca2, ca3, use_avx2,

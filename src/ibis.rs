@@ -142,6 +142,8 @@ fn emit_if_valid(
     });
 }
 
+/// # Safety
+/// Caller must verify `is_x86_feature_detected!("popcnt")`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "popcnt")]
 unsafe fn scan_pair_mode_popcnt<const IBD2: bool>(

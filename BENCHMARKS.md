@@ -66,9 +66,9 @@ Measured via `cargo build --release --example bench_stats --locked && python scr
 
 | Workload | helixx ms (min–max) | scikit-allel / NumPy ms (min–max) | Speedup |
 | --- | ---: | ---: | ---: |
-| `moving_tajima_d` (100/10) | 0.027 (0.027–0.030) | 3.954 (3.867–4.070) | **147.00×** |
+| `windowed_tajima_d` (100/10) | 0.027 (0.027–0.030) | 3.954 (3.867–4.070) | **147.00×** |
 | `pbs` (50/10, normed) | 0.018 (0.018–0.027) | 2.122 (2.071–2.202) | **115.95×** |
-| `moving_garud_g` (100/20, numpy) | 0.478 (0.470–0.589) | 15.583 (15.450–15.863) | **32.59×** |
+| `windowed_garud_g` (100/20, numpy) | 0.478 (0.470–0.589) | 15.583 (15.450–15.863) | **32.59×** |
 | `sfs_folded` | 0.003 (0.003–0.006) | 0.027 (0.026–0.043) | **9.22×** |
 | `weir_cockerham_fst` (3 pops) | 1.786 (1.725–2.051) | 10.196 (10.107–10.532) | **5.71×** |
 | `observed_heterozygosity` | 0.663 (0.570–1.306) | 3.327 (3.229–3.491) | **5.02×** |
@@ -82,9 +82,9 @@ Measured via `cargo build --release --example bench_stats --locked && python scr
 
 | Workload | helixx ms (min–max) | scikit-allel ms (min–max) | Speedup |
 | --- | ---: | ---: | ---: |
-| `moving_tajima_d` (100/10) | 0.021 (0.020–0.029) | 12.012 (11.664–12.389) | **571.99×** |
+| `windowed_tajima_d` (100/10) | 0.021 (0.020–0.029) | 12.012 (11.664–12.389) | **571.99×** |
 | `ehh_decay` (500×454) | 0.215 (0.213–0.228) | 13.193 (13.024–13.935) | **61.33×** |
-| `moving_garud_h` (100/10) | 4.820 (4.751–4.856) | 84.932 (84.376–85.528) | **17.62×** |
+| `windowed_garud_h` (100/10) | 4.820 (4.751–4.856) | 84.932 (84.376–85.528) | **17.62×** |
 | `xpehh` (1000 vars, GH vs BF) | 4.167 (4.147–4.189) | 15.061 (14.959–15.266) | **3.61×** |
 
 Key optimisations from this benchmark pass: bit-parallel `u64` equivalence-class splitting in `xpehh` (54.57 → 4.93 ms, **11.1× faster**), `FxHasher` in `garud_h`/`garud_g` (1.7–2.3× faster), pre-centered normalized rows in `rogers_huff_r` (2.46 → 1.42 ms), and Householder tridiagonalization + implicit QL (`tred2`/`tqli`) with `rayon` Gram/matmul parallelization under feature `vcz` in `pca` (69.90 → 12.02 ms exact, 16.64 → 11.20 ms randomized).
@@ -98,8 +98,8 @@ Measured via `cargo build --release --example bench_dist_adm --locked && python 
 | `pdist` euclidean (numpy) | 0.636 (0.587–0.824) | 29.270 (28.919–29.353) | **46.05×** |
 | `pdist` hamming (numpy) | 1.049 (0.987–1.210) | 37.943 (37.824–38.584) | **36.18×** |
 | `pdist` cityblock (numpy) | 1.262 (0.588–1.581) | 29.225 (28.722–31.169) | **23.15×** |
-| `moving_patterson_d` (200/50) | 0.030 (0.030–0.034) | 0.531 (0.512–0.610) | **17.40×** |
-| `moving_patterson_f3` (200/50) | 0.035 (0.034–0.039) | 0.525 (0.504–0.570) | **15.23×** |
+| `windowed_patterson_d` (200/50) | 0.030 (0.030–0.034) | 0.531 (0.512–0.610) | **17.40×** |
+| `windowed_patterson_f3` (200/50) | 0.035 (0.034–0.039) | 0.525 (0.504–0.570) | **15.23×** |
 | `average_patterson_d` (blen=200) | 0.044 (0.043–0.067) | 0.472 (0.433–0.536) | **10.79×** |
 | `average_patterson_f3` (blen=200) | 0.047 (0.047–0.053) | 0.459 (0.437–0.474) | **9.72×** |
 | `patterson_f2` | 0.034 (0.034–0.044) | 0.212 (0.204–0.225) | **6.26×** |
@@ -172,8 +172,8 @@ All remaining compute and I/O bottlenecks identified after the shared-kernel pas
 | `weir_cockerham_fst` (2,000 × 200, 3 pops) | 1.743 ms | **0.413 ms** | **4.22×** | **25.08×** |
 | `pdist hamming` (5,000 × 120) | 1.072 ms | **0.476 ms** | **2.25×** | **84.92×** |
 | `pdist euclidean` (5,000 × 120) | 0.700 ms | **0.492 ms** | **1.42×** | **62.73×** |
-| `moving_garud_h` (real Ag3, 6,810 × 454) | 4.804 ms | **2.509 ms** | **1.91×** | **34.93×** |
-| `moving_garud_g` (2,000 × 200) | 0.486 ms | **0.389 ms** | **1.25×** | **43.51×** |
+| `windowed_garud_h` (real Ag3, 6,810 × 454) | 4.804 ms | **2.509 ms** | **1.91×** | **34.93×** |
+| `windowed_garud_g` (2,000 × 200) | 0.486 ms | **0.389 ms** | **1.25×** | **43.51×** |
 | `GRM VanRaden` (5,000 × 200, 2% missing) | 3.567 ms | **2.020 ms** | **1.77×** | **1.08×** (beats NumPy AMX) |
 | `GRM Yang` (5,000 × 200, 2% missing) | 3.460 ms | **1.949 ms** | **1.78×** | **1.24×** (beats NumPy AMX) |
 | `pca exact` (2,000 × 200) | 10.307 ms | **8.034 ms** | **1.28×** | **1.64×** (beats NumPy SVD) |
@@ -189,13 +189,13 @@ Validated via `python scripts/validate_phase5.py` against `scikit-allel 1.3.13`,
 
 | Workload | Before | After | Internal gain | vs reference |
 | --- | ---: | ---: | ---: | ---: |
-| `roh_mhmm` (50k SNPs, 50 Mbp) | 1.577 ms | **0.188–0.223 ms** | **7.1–8.4×** | `O(M)` RAM (exact match vs per-base Viterbi) |
+| `find_roh` (50k SNPs, 50 Mbp) | 1.577 ms | **0.188–0.223 ms** | **7.1–8.4×** | `O(M)` RAM (exact match vs per-base Viterbi) |
 | `pc_relate` (5k × 200, 4 PCs) | 45.466 ms | **13.302 ms** | **3.42×** | — |
 | `all_pairs_fst` (16 pops × 10k) | 1.435 ms | **1.004 ms** | **1.43×** | — |
 | `windowed_weir_cockerham_fst` (10k × 100) | 0.683 ms | **0.705–0.866 ms** | — | **34.6–44.1×** vs `scikit-allel` (29.93 ms) |
 | `read_bcf_dosages` (10k × 200, BGZF) | — | **5.777 ms** | — | fixed unindexed BGZF header skip |
 
-Key Phase 5 optimisations: precomputed `hom_step^{2^k}` power-of-two table + zero-allocation stack `3×3` fast path in `roh_mhmm`; precomputed `X^T X` Cholesky reuse + flat preallocated OLS buffers + `gram_tile_4x4`-blocked `symmetric_gram` / `sym_cross_upper` + 64-variant `popcnt` bitboards + parallel sample packing in `pc_relate`; and branchless auto-vectorizable allele-frequency fast path in `all_pairs_fst`.
+Key Phase 5 optimisations: precomputed `hom_step^{2^k}` power-of-two table + zero-allocation stack `3×3` fast path in `find_roh`; precomputed `X^T X` Cholesky reuse + flat preallocated OLS buffers + `gram_tile_4x4`-blocked `symmetric_gram` / `sym_cross_upper` + 64-variant `popcnt` bitboards + parallel sample packing in `pc_relate`; and branchless auto-vectorizable allele-frequency fast path in `all_pairs_fst`.
 
 ## Phase 6 `tskit` loader & direct branch/site engine
 
@@ -221,7 +221,7 @@ Run via `uv run --no-project --with scikit-allel --with scipy --with sgkit --wit
 
 | Group | Function | Reference | `helixx` ms | Ref ms | Speedup | Max err |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| Neutrality | `moving_tajima_d` (100/10) | `scikit-allel` | 0.016 | 4.834 | **296.7×** | `3.9e-13` |
+| Neutrality | `windowed_tajima_d` (100/10) | `scikit-allel` | 0.016 | 4.834 | **296.7×** | `3.9e-13` |
 | Selection | `xpehh` (1k × 200) | `scikit-allel` | 1.356 | 175.624 | **129.5×** | `0.0` |
 | Selection | `ihs` (1k × 200) | `scikit-allel` | 0.845 | 65.369 | **77.4×** | `0.0` |
 | Selection | `pbs` (50/10, normed) | `scikit-allel` | 0.042 | 2.471 | **59.4×** | `1.1e-16` |
@@ -288,7 +288,7 @@ Same `20,000` SNPs × `1,000` samples `cohort.bed` (1 planted twin pair, median 
 | `rogers_huff_r` (5% missing) | 0.164 ms | **0.152 ms** | 4.740 (`scikit-allel`) | **31.16×** | `3.7e-7` |
 | `weir_cockerham_fst` (3p) | 0.410 ms | **0.372 ms** | 10.951 (`scikit-allel`) | **29.42×** | `3.5e-18` |
 | `xpehh` (1k × 200) | 1.356 ms | **1.351 ms** | 175.964 (`scikit-allel`) | **130.24×** | `0.0` |
-| `moving_tajima_d` (100/10) | 0.016 ms | **0.016 ms** | 4.655 (`scikit-allel`) | **294.76×** | `3.9e-13` |
+| `windowed_tajima_d` (100/10) | 0.016 ms | **0.016 ms** | 4.655 (`scikit-allel`) | **294.76×** | `3.9e-13` |
 | `pc_relate` (2k × 200) | 4.132 ms | **5.024 ms** | 20.082 (`sgkit 0.10.0`) | **4.00×** | `4.2e-14` |
 | `grm vanraden` (2k × 200) | — | **1.239 ms** | 0.550 (NumPy AMX BLAS) | 0.44× | `1.1e-14` |
 | `king_kinship` (2k × 100) | — | **0.209 ms** | — | — | — |
@@ -345,7 +345,7 @@ Head-to-head vs official **`ancIBD 0.8`** (`FiveStateTransitions` + `HaplotypeSh
 
 ## Ancient DNA module (`src/adna.rs`, Apple M4)
 
-- **`pmr_pseudohaploid`** (`20,000` SNPs × `200` pseudo-haploid samples, `20%` missing = `398M` SNP-pairs): **`15.21 ms`** median (**`26.2B` SNP-pairs/s**), `READ`-estimated baseline `P0 = 0.5000`.
+- **`pseudohaploid_pmr`** (`20,000` SNPs × `200` pseudo-haploid samples, `20%` missing = `398M` SNP-pairs): **`15.21 ms`** median (**`26.2B` SNP-pairs/s**), `READ`-estimated baseline `P0 = 0.5000`.
 - **`qp_dstat` / `qp_f3`**: one-call `ADMIXTOOLS`-style `D(A, B; C, D)` and `f3(C; A, B)` reusing `patterson_d`/`patterson_f3` and `block_jackknife_ratio` over configurable genomic blocks (default `5 Mbp`).
 
 ## Environment and limits

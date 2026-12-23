@@ -126,6 +126,9 @@ pub(crate) fn gram_tile_4x4(
 
 /// Runtime-dispatched x86-64 AVX2+FMA `4x2` microkernel (8 `ymm` accumulators + 6 loads = 14/16
 /// registers, zero spills).
+///
+/// # Safety
+/// Caller must verify `avx2` and `fma` support; all eight slices must have equal length.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[inline]
@@ -167,6 +170,8 @@ unsafe fn gram_tile_4x4_avx2(
     let pc2 = c2.as_ptr();
     let pc3 = c3.as_ptr();
     // Pass 1: columns (c0, c1) with 4 rows -> 8 accumulators (zero spills on 16 ymm regs).
+    // SAFETY: `r0..r3` and `c0..c3` have equal length `len`, `chunks * 4 <= len`, and unaligned
+    // loads accept any alignment. `avx2,fma` are guaranteed by the caller.
     unsafe {
         for i in 0..chunks {
             let off = i * 4;
@@ -235,6 +240,10 @@ unsafe fn gram_tile_4x4_avx2(
 
 /// Runtime-dispatched x86-64 AVX2+FMA `4x4` block loop (two `4x2` passes: 8 `ymm` accumulators
 /// + 6 loads = 14/16 registers, zero spills, zero per-tile target-feature call overhead).
+///
+/// # Safety
+/// Caller must verify `avx2` and `fma` support; `pw` and `out_rows` must cover rows
+/// `i0..i0 + 4` and columns `k_off..k_off + bk` / `i0..n_rows`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn gram_block_4_avx2(
@@ -281,6 +290,10 @@ unsafe fn gram_block_4_avx2(
 
 /// Runtime-dispatched x86-64 AVX-512F single-pass `4x4` block loop (16 `zmm` accumulators +
 /// 8 loads = 24/32 registers, zero spills, 2.0 FMAs/load, zero per-tile call overhead).
+///
+/// # Safety
+/// Caller must verify `avx512f` support; `pw` and `out_rows` must cover rows
+/// `i0..i0 + 4` and columns `k_off..k_off + bk` / `i0..n_rows`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 unsafe fn gram_block_4_avx512(
@@ -458,6 +471,10 @@ pub(crate) unsafe fn gram_tile_4x4_dispatch(
 
 /// ARM64 NEON 2×2-transposed panel packer: packs `w[i0..i0+6, k0..k0+bk]` into
 /// a contiguous 6-wide K-major micro-panel `[bk][6]` with zero-padded tail rows.
+///
+/// # Safety
+/// Caller must ensure `w.len() >= n_rows * n_cols`, `i0 < n_rows`, `k0 + bk <= n_cols`,
+/// and `dst.len() >= bk * 6`.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 unsafe fn pack_panel_6_neon(
@@ -532,6 +549,10 @@ unsafe fn pack_panel_6_neon(
 
 /// Evolved ARM64 NEON BLIS `6x6` outer-product microkernel (`vfmaq_laneq_f64`, 18 vector
 /// accumulators + 6 loads = 24/32 NEON registers, 3.0 FMAs/load, 4× K-unrolled).
+///
+/// # Safety
+/// Caller must ensure `pa` and `pb` point to `bk * 6` readable contiguous `f64` values,
+/// and `dst` points to `(i0, j0)` within an `n_rows x ldc` upper-triangle buffer.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]

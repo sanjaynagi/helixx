@@ -1320,6 +1320,7 @@ fn decode_blosc_bytes(
         return Err("unexpected Blosc typesize".into());
     }
     static BLOSC_INIT: std::sync::Once = std::sync::Once::new();
+    // SAFETY: `Once::call_once` initializes Blosc once, thread-safely, before any decode call.
     BLOSC_INIT.call_once(|| unsafe {
         blosc_src::blosc_init();
     });
@@ -1358,6 +1359,7 @@ fn decode_blosc(src: &[u8], dest: &mut [i8]) -> Result<()> {
         return Err("expected Blosc typesize 1 for int8".into());
     }
     static BLOSC_INIT: std::sync::Once = std::sync::Once::new();
+    // SAFETY: `Once::call_once` initializes Blosc once, thread-safely, before any decode call.
     BLOSC_INIT.call_once(|| unsafe {
         blosc_src::blosc_init();
     });

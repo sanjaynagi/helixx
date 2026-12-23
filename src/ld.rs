@@ -245,6 +245,8 @@ struct DosageBitboards {
     sums: Vec<(i64, i64, f64)>,
 }
 
+/// # Safety
+/// Caller must verify `is_x86_feature_detected!("popcnt")`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "popcnt")]
 unsafe fn pair_stats_missing_popcnt(
@@ -552,6 +554,8 @@ fn sxy_2word_scalar(a: &[[u64; 2]], b: &[[u64; 2]]) -> i64 {
     (c11 + 2 * c12 + 4 * c22) as i64
 }
 
+/// # Safety
+/// Caller must verify `is_x86_feature_detected!("popcnt")`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "popcnt")]
 unsafe fn sxy_2word_popcnt(a: &[[u64; 2]], b: &[[u64; 2]]) -> i64 {
@@ -1088,6 +1092,8 @@ fn phased_stats_from_counts(n: u64, c_i: u64, c_j: u64, n11: u64) -> PhasedLd {
     }
 }
 
+/// # Safety
+/// Caller must verify `is_x86_feature_detected!("avx2")`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn phased_n11_complete_avx2(a: &[u64], b: &[u64]) -> u64 {
@@ -1153,6 +1159,9 @@ fn phased_n11_complete_neon(a: &[u64], b: &[u64]) -> u64 {
     let mut left = a.as_ptr().cast::<u8>();
     let mut right = b.as_ptr().cast::<u8>();
 
+    // SAFETY: guarded by `target_feature = "neon"`. `len = a.len().min(b.len())` ensures all
+    // byte/u64 reads (`len == 16`, `len == 32`, `blocks * 16`, and tail bits 8/4/2/1) stay in
+    // bounds. `batch <= 31` (`31 * 8 = 248 <= 255`) and `group <= 496` prevent u8/u16 overflow.
     unsafe {
         macro_rules! count {
             ($offset:expr) => {
@@ -1250,6 +1259,8 @@ fn phased_n11_complete_neon(a: &[u64], b: &[u64]) -> u64 {
     }
 }
 
+/// # Safety
+/// Caller must verify `is_x86_feature_detected!("popcnt")`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "popcnt")]
 unsafe fn phased_n11_complete_popcnt(a: &[u64], b: &[u64]) -> u64 {
@@ -1260,6 +1271,8 @@ unsafe fn phased_n11_complete_popcnt(a: &[u64], b: &[u64]) -> u64 {
     n11
 }
 
+/// # Safety
+/// Caller must verify `is_x86_feature_detected!("popcnt")`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "popcnt")]
 unsafe fn phased_counts_missing_popcnt(

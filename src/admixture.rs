@@ -646,6 +646,8 @@ fn em_worker_safe<const WITH_LL: bool>(
     ll
 }
 
+/// # Safety
+/// Caller must ensure `row..row + 4` is readable and valid for `i8` loads.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 unsafe fn load_g4_f64x2(
@@ -667,6 +669,8 @@ unsafe fn load_g4_f64x2(
     }
 }
 
+/// # Safety
+/// Requires NEON support (always available on `aarch64`).
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 unsafe fn ll_step_f64x2(
@@ -689,6 +693,8 @@ unsafe fn ll_step_f64x2(
     }
 }
 
+/// # Safety
+/// Requires NEON support (always available on `aarch64`).
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 unsafe fn rescale_ll2(

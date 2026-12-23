@@ -926,6 +926,8 @@ fn sigmoid_batch_clamped(eta: &[f64], p: &mut [f64], w: &mut [f64]) {
     const C: [f64; 9] = oe_exp_neg_coefficients();
     const BIAS: f64 = 6_755_399_441_055_744.0 + 1023.0;
 
+    // SAFETY: `aarch64` mandates NEON. `p` and `w` have length `n = eta.len()` and do not
+    // alias `eta` or each other; all loads/stores stay within `0..n` via `end8`/`end2`/`i < n`.
     unsafe {
         let lo = vdupq_n_f64(-30.0);
         let hi = vdupq_n_f64(30.0);
