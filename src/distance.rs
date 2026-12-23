@@ -107,31 +107,96 @@ fn dist_pair(a: &[i8], b: &[i8], metric: Metric) -> f64 {
             diff as f64 / a.len() as f64
         }
         Metric::GeneticDistance { ploidy } => {
-            let (ac, at) = a.as_chunks::<16>();
-            let (bc, bt) = b.as_chunks::<16>();
-            let mut diff = 0u64;
-            let mut called = 0u64;
-            for (ab, bb) in ac.chunks(255).zip(bc.chunks(255)) {
-                let mut dlanes = [0u16; 16];
-                let mut clanes = [0u8; 16];
-                for (x, y) in ab.iter().zip(bb) {
-                    for k in 0..16 {
-                        let ok = x[k] >= 0 && y[k] >= 0;
-                        clanes[k] += u8::from(ok);
-                        if ok {
-                            dlanes[k] += (i16::from(x[k]) - i16::from(y[k])).unsigned_abs();
+            #[cfg(target_arch = "aarch64")]
+            let (diff, called) = {
+                use core::arch::aarch64::*;
+                const BLOCK: usize = 4096;
+                let n = a.len();
+                assert_eq!(n, b.len(), "distance slice length mismatch");
+                let mut diff = 0u64;
+                let mut called = 0u64;
+                let mut offset = 0usize;
+                // NEON `vabdq_u8` + `vpadalq_u8` kernel (discovered with `ideavolve`,
+                // task `dist_genetic`). At most 128 iterations per batch => max u16 lane
+                // sum is 128 * 2 * (127 + 127) = 65_024 <= u16::MAX (65_535).
+                while offset < n {
+                    let batch_len = (n - offset).min(BLOCK);
+                    let batch_end = offset + batch_len;
+                    let mut i = offset;
+                    // SAFETY: pure NEON register initialization.
+                    let (mut diff_acc, mut called_acc, zero) =
+                        unsafe { (vdupq_n_u16(0), vdupq_n_u16(0), vdupq_n_s8(0)) };
+                    while batch_end - i >= 32 {
+                        // SAFETY: `batch_end - i >= 32` and `n == b.len()` guarantee
+                        // `a[i..i + 32]` and `b[i..i + 32]` are in bounds.
+                        unsafe {
+                            let x0 = vld1q_s8(a.as_ptr().add(i));
+                            let y0 = vld1q_s8(b.as_ptr().add(i));
+                            let x1 = vld1q_s8(a.as_ptr().add(i + 16));
+                            let y1 = vld1q_s8(b.as_ptr().add(i + 16));
+                            let valid0 = vcgeq_s8(vorrq_s8(x0, y0), zero);
+                            let valid1 = vcgeq_s8(vorrq_s8(x1, y1), zero);
+                            let d0 = vandq_u8(
+                                vabdq_u8(vreinterpretq_u8_s8(x0), vreinterpretq_u8_s8(y0)),
+                                valid0,
+                            );
+                            let d1 = vandq_u8(
+                                vabdq_u8(vreinterpretq_u8_s8(x1), vreinterpretq_u8_s8(y1)),
+                                valid1,
+                            );
+                            diff_acc = vpadalq_u8(diff_acc, vaddq_u8(d0, d1));
+                            called_acc = vpadalq_u8(
+                                called_acc,
+                                vaddq_u8(vshrq_n_u8::<7>(valid0), vshrq_n_u8::<7>(valid1)),
+                            );
+                        }
+                        i += 32;
+                    }
+                    // SAFETY: horizontal widening sum on NEON registers.
+                    diff += u64::from(unsafe { vaddlvq_u16(diff_acc) });
+                    called += u64::from(unsafe { vaddlvq_u16(called_acc) });
+                    while i < batch_end {
+                        let x = a[i];
+                        let y = b[i];
+                        if x >= 0 && y >= 0 {
+                            called += 1;
+                            diff += (i16::from(x) - i16::from(y)).unsigned_abs() as u64;
+                        }
+                        i += 1;
+                    }
+                    offset = batch_end;
+                }
+                (diff, called)
+            };
+            #[cfg(not(target_arch = "aarch64"))]
+            let (diff, called) = {
+                let (ac, at) = a.as_chunks::<16>();
+                let (bc, bt) = b.as_chunks::<16>();
+                let mut diff = 0u64;
+                let mut called = 0u64;
+                for (ab, bb) in ac.chunks(255).zip(bc.chunks(255)) {
+                    let mut dlanes = [0u16; 16];
+                    let mut clanes = [0u8; 16];
+                    for (x, y) in ab.iter().zip(bb) {
+                        for k in 0..16 {
+                            let ok = x[k] >= 0 && y[k] >= 0;
+                            clanes[k] += u8::from(ok);
+                            if ok {
+                                dlanes[k] += (i16::from(x[k]) - i16::from(y[k])).unsigned_abs();
+                            }
                         }
                     }
+                    diff += dlanes.into_iter().map(u64::from).sum::<u64>();
+                    called += clanes.into_iter().map(u64::from).sum::<u64>();
                 }
-                diff += dlanes.into_iter().map(u64::from).sum::<u64>();
-                called += clanes.into_iter().map(u64::from).sum::<u64>();
-            }
-            for (&x, &y) in at.iter().zip(bt) {
-                if x >= 0 && y >= 0 {
-                    called += 1;
-                    diff += (i16::from(x) - i16::from(y)).unsigned_abs() as u64;
+                for (&x, &y) in at.iter().zip(bt) {
+                    if x >= 0 && y >= 0 {
+                        called += 1;
+                        diff += (i16::from(x) - i16::from(y)).unsigned_abs() as u64;
+                    }
                 }
-            }
+                (diff, called)
+            };
             if called == 0 || ploidy == 0 {
                 f64::NAN
             } else {

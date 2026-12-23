@@ -491,6 +491,115 @@ fn finalize_r(n: i64, sx: i64, sy: i64, sxx: i64, syy: i64, sxy: i64) -> f64 {
     (cov / (vx * vy).sqrt()).clamp(-1.0, 1.0)
 }
 
+/// Pack one row of diploid dosages (`0, 1, 2`, negative = missing, `> 2` = invalid -> `None`)
+/// into 64-sample bitboards `[het, hom2]` and `valid` using NEON on `aarch64`
+/// (discovered with `ideavolve`, task `ld_pack_row`).
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn pack_dosage_row_neon(
+    row: &[i8],
+    dst_h: &mut [[u64; 2]],
+    dst_v: &mut [u64],
+) -> Option<(bool, i64, i64)> {
+    use core::arch::aarch64::*;
+    const WEIGHTS: [u8; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+
+    #[inline(always)]
+    unsafe fn pack16(row: *const i8, weights: uint8x8_t) -> (u16, u16, u16, int8x16_t) {
+        #[inline(always)]
+        unsafe fn pack8(mask: uint8x8_t, weights: uint8x8_t) -> u8 {
+            // SAFETY: pure NEON bitwise + horizontal sum intrinsics.
+            unsafe { vaddv_u8(vand_u8(mask, weights)) }
+        }
+        // SAFETY: caller guarantees `row..row.add(16)` is in bounds.
+        unsafe {
+            let values = vld1q_s8(row);
+            let has_missing = vminvq_s8(values) < 0;
+            let valid_bits = if has_missing {
+                let valid = vcgeq_s8(values, vdupq_n_s8(0));
+                (pack8(vget_low_u8(valid), weights) as u16)
+                    | ((pack8(vget_high_u8(valid), weights) as u16) << 8)
+            } else {
+                u16::MAX
+            };
+            let het = vceqq_s8(values, vdupq_n_s8(1));
+            let hom2 = vceqq_s8(values, vdupq_n_s8(2));
+            let het_bits = (pack8(vget_low_u8(het), weights) as u16)
+                | ((pack8(vget_high_u8(het), weights) as u16) << 8);
+            let hom2_bits = (pack8(vget_low_u8(hom2), weights) as u16)
+                | ((pack8(vget_high_u8(hom2), weights) as u16) << 8);
+            (valid_bits, het_bits, hom2_bits, values)
+        }
+    }
+
+    let words = row.len().div_ceil(64);
+    assert!(
+        dst_h.len() >= words && dst_v.len() >= words,
+        "bitboard destination slice too short"
+    );
+    // SAFETY: `WEIGHTS` is an 8-byte static array.
+    let weights = unsafe { vld1_u8(WEIGHTS.as_ptr()) };
+    let mut all_valid = true;
+    let mut c1 = 0i64;
+    let mut c2 = 0i64;
+    let mut start = 0usize;
+    let mut wi = 0usize;
+
+    while start < row.len() {
+        let len = (row.len() - start).min(64);
+        let mut val = 0u64;
+        let mut het = 0u64;
+        let mut hom2 = 0u64;
+        let mut offset = 0usize;
+        // SAFETY: pure NEON register initialization.
+        let mut max_values = unsafe { vdupq_n_s8(i8::MIN) };
+        while offset + 16 <= len {
+            // SAFETY: `offset + 16 <= len <= row.len() - start` guarantees 16 readable bytes.
+            let (v, h, h2, values) = unsafe { pack16(row.as_ptr().add(start + offset), weights) };
+            // SAFETY: pure NEON lane-wise max.
+            max_values = unsafe { vmaxq_s8(max_values, values) };
+            val |= (v as u64) << offset;
+            het |= (h as u64) << offset;
+            hom2 |= (h2 as u64) << offset;
+            offset += 16;
+        }
+        // SAFETY: pure NEON horizontal max.
+        if unsafe { vmaxvq_s8(max_values) } > 2 {
+            return None;
+        }
+        while offset < len {
+            let g = row[start + offset];
+            if g > 2 {
+                return None;
+            }
+            let bit = 1u64 << offset;
+            if g >= 0 {
+                val |= bit;
+            }
+            if g == 1 {
+                het |= bit;
+            }
+            if g == 2 {
+                hom2 |= bit;
+            }
+            offset += 1;
+        }
+        let used_mask = if len == 64 {
+            u64::MAX
+        } else {
+            (1u64 << len) - 1
+        };
+        all_valid &= val == used_mask;
+        dst_h[wi] = [het, hom2];
+        dst_v[wi] = val;
+        c1 += het.count_ones() as i64;
+        c2 += hom2.count_ones() as i64;
+        start += len;
+        wi += 1;
+    }
+    Some((all_valid, c1, c2))
+}
+
 impl DosageBitboards {
     fn try_pack(dosages: &[i8], n_variants: usize, n_samples: usize) -> Option<Self> {
         let words = n_samples.div_ceil(64);
@@ -506,31 +615,39 @@ impl DosageBitboards {
                         sum_out: &mut (i64, i64, f64)|
          -> bool {
             let row = &dosages[v * n_samples..(v + 1) * n_samples];
-            let mut all_valid = true;
-            let mut c1 = 0i64;
-            let mut c2 = 0i64;
-            for (wi, chunk) in row.chunks(64).enumerate() {
-                let mut val = 0u64;
-                let mut het = 0u64;
-                let mut hom2 = 0u64;
-                for (bit_i, &g) in chunk.iter().enumerate() {
-                    if g > 2 {
-                        return false;
+            #[cfg(target_arch = "aarch64")]
+            let Some((all_valid, c1, c2)) = pack_dosage_row_neon(row, dst_h, dst_v) else {
+                return false;
+            };
+            #[cfg(not(target_arch = "aarch64"))]
+            let (all_valid, c1, c2) = {
+                let mut all_valid = true;
+                let mut c1 = 0i64;
+                let mut c2 = 0i64;
+                for (wi, chunk) in row.chunks(64).enumerate() {
+                    let mut val = 0u64;
+                    let mut het = 0u64;
+                    let mut hom2 = 0u64;
+                    for (bit_i, &g) in chunk.iter().enumerate() {
+                        if g > 2 {
+                            return false;
+                        }
+                        let bit = 1u64 << bit_i;
+                        if g >= 0 {
+                            val |= bit;
+                            het |= bit * u64::from(g == 1);
+                            hom2 |= bit * u64::from(g == 2);
+                        } else {
+                            all_valid = false;
+                        }
                     }
-                    let bit = 1u64 << bit_i;
-                    if g >= 0 {
-                        val |= bit;
-                        het |= bit * u64::from(g == 1);
-                        hom2 |= bit * u64::from(g == 2);
-                    } else {
-                        all_valid = false;
-                    }
+                    dst_h[wi] = [het, hom2];
+                    dst_v[wi] = val;
+                    c1 += het.count_ones() as i64;
+                    c2 += hom2.count_ones() as i64;
                 }
-                dst_h[wi] = [het, hom2];
-                dst_v[wi] = val;
-                c1 += het.count_ones() as i64;
-                c2 += hom2.count_ones() as i64;
-            }
+                (all_valid, c1, c2)
+            };
             *comp_out = all_valid;
             let sx = c1 + 2 * c2;
             let sxx = c1 + 4 * c2;
@@ -638,7 +755,12 @@ impl DosageBitboards {
         } else {
             sxy_2word_scalar(ra, rb)
         };
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        let sxy = {
+            let _ = use_popcnt;
+            sxy_2word_neon(ra, rb)
+        };
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let sxy = {
             let _ = use_popcnt;
             sxy_2word_scalar(ra, rb)
@@ -712,6 +834,82 @@ fn pack_complete_2word(
 }
 
 #[inline(always)]
+/// NEON `vextq_u8` swap + 4-way interleaved `u8` popcount accumulator kernel
+/// for complete-case Rogers–Huff `sxy` (discovered with `ideavolve`, task `ld_sxy_complete`).
+#[cfg(target_arch = "aarch64")]
+fn sxy_2word_neon(a: &[[u64; 2]], b: &[[u64; 2]]) -> i64 {
+    use core::arch::aarch64::*;
+    let len = a.len();
+    assert!(b.len() >= len, "bitboard slice length mismatch");
+    let mut c11 = 0u64;
+    let mut cross = 0u64;
+    let mut c22 = 0u64;
+    let mut i = 0usize;
+
+    while len - i >= 16 {
+        // SAFETY: `assert!` ensures `a[i..i + 16]` and `b[i..i + 16]` are in bounds;
+        // each of 4 interleaved `u8` lanes accumulates at most 4 * 8 = 32 (total sum <= 128 <= u8::MAX).
+        unsafe {
+            let mut same0 = vdupq_n_u8(0);
+            let mut same1 = vdupq_n_u8(0);
+            let mut same2 = vdupq_n_u8(0);
+            let mut same3 = vdupq_n_u8(0);
+            let mut cross0 = vdupq_n_u8(0);
+            let mut cross1 = vdupq_n_u8(0);
+            let mut cross2 = vdupq_n_u8(0);
+            let mut cross3 = vdupq_n_u8(0);
+
+            macro_rules! accum {
+                ($off:expr, $same:ident, $cross:ident) => {{
+                    let av = vld1q_u8(a.as_ptr().add(i + $off).cast::<u8>());
+                    let bv = vld1q_u8(b.as_ptr().add(i + $off).cast::<u8>());
+                    let swapped = vextq_u8::<8>(bv, bv);
+                    $same = vaddq_u8($same, vcntq_u8(vandq_u8(av, bv)));
+                    $cross = vaddq_u8($cross, vcntq_u8(vandq_u8(av, swapped)));
+                }};
+            }
+
+            accum!(0, same0, cross0);
+            accum!(1, same1, cross1);
+            accum!(2, same2, cross2);
+            accum!(3, same3, cross3);
+            accum!(4, same0, cross0);
+            accum!(5, same1, cross1);
+            accum!(6, same2, cross2);
+            accum!(7, same3, cross3);
+            accum!(8, same0, cross0);
+            accum!(9, same1, cross1);
+            accum!(10, same2, cross2);
+            accum!(11, same3, cross3);
+            accum!(12, same0, cross0);
+            accum!(13, same1, cross1);
+            accum!(14, same2, cross2);
+            accum!(15, same3, cross3);
+
+            let same = vaddq_u8(vaddq_u8(same0, same1), vaddq_u8(same2, same3));
+            let cross_v = vaddq_u8(vaddq_u8(cross0, cross1), vaddq_u8(cross2, cross3));
+            c11 = c11.wrapping_add(u64::from(vaddlv_u8(vget_low_u8(same))));
+            c22 = c22.wrapping_add(u64::from(vaddlv_u8(vget_high_u8(same))));
+            cross = cross.wrapping_add(u64::from(vaddlvq_u8(cross_v)));
+        }
+        i += 16;
+    }
+
+    while i < len {
+        let [h1i, h2i] = a[i];
+        let [h1j, h2j] = b[i];
+        c11 = c11.wrapping_add((h1i & h1j).count_ones() as u64);
+        cross = cross
+            .wrapping_add((h1i & h2j).count_ones() as u64)
+            .wrapping_add((h2i & h1j).count_ones() as u64);
+        c22 = c22.wrapping_add((h2i & h2j).count_ones() as u64);
+        i += 1;
+    }
+    c11.wrapping_add(cross.wrapping_mul(2))
+        .wrapping_add(c22.wrapping_mul(4)) as i64
+}
+
+#[cfg(not(target_arch = "aarch64"))]
 fn sxy_2word_scalar(a: &[[u64; 2]], b: &[[u64; 2]]) -> i64 {
     let mut c11 = 0u64;
     let mut c12 = 0u64;
@@ -799,7 +997,9 @@ pub fn rogers_huff_r(dosages: &[i8], n_variants: usize, n_samples: usize) -> Res
                 } else {
                     sxy_2word_scalar(ra, rb)
                 };
-                #[cfg(not(target_arch = "x86_64"))]
+                #[cfg(target_arch = "aarch64")]
+                let sxy = sxy_2word_neon(ra, rb);
+                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
                 let sxy = sxy_2word_scalar(ra, rb);
                 let cov = (ns_i64 * sxy) as f64 - sx_f * (sy as f64);
                 row.push((cov * inv_x * inv_y).clamp(-1.0, 1.0));

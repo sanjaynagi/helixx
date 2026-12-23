@@ -182,6 +182,83 @@ pub fn observed_heterozygosity(
     calls.chunks_exact(stride).map(row_fn).collect()
 }
 
+/// Accumulate per-sample diploid `(called, het)` counts across one variant row with
+/// exact validation using NEON `vld2q_s8` + widening `vaddq_u64` on `aarch64`
+/// (discovered with `ideavolve`, task `observed_het_per_sample`).
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn accum_diploid_het_row_neon(row: &[i8], called: &mut [u64], het: &mut [u64]) -> bool {
+    use core::arch::aarch64::*;
+    let (blocks, tail) = row.as_chunks::<32>();
+    assert!(
+        called.len() >= row.len() / 2 && het.len() >= row.len() / 2,
+        "per-sample accumulator slice too short"
+    );
+    // SAFETY: pure NEON register initialization.
+    let (zero, minus_two, one, mut invalid_acc) =
+        unsafe { (vdupq_n_s8(0), vdupq_n_s8(-2), vdupq_n_u8(1), vdupq_n_u8(0)) };
+    let mut called_ptr = called.as_mut_ptr();
+    let mut het_ptr = het.as_mut_ptr();
+
+    for block in blocks {
+        // SAFETY: `block` has 32 bytes; `assert!` above ensures `called_ptr` and `het_ptr`
+        // have at least 16 `u64` elements remaining for each block.
+        unsafe {
+            let pairs = vld2q_s8(block.as_ptr());
+            let a = pairs.0;
+            let b = pairs.1;
+            let called_mask = vcgeq_s8(vorrq_s8(a, b), zero);
+            let het_mask = vandq_u8(called_mask, vmvnq_u8(vceqq_s8(a, b)));
+            let invalid_mask = vorrq_u8(
+                vorrq_u8(vcltq_s8(a, minus_two), vcltq_s8(b, minus_two)),
+                vandq_u8(vceqq_s8(a, minus_two), vmvnq_u8(vceqq_s8(b, minus_two))),
+            );
+            invalid_acc = vorrq_u8(invalid_acc, invalid_mask);
+
+            macro_rules! widen_add {
+                ($mask:expr, $ptr:ident) => {{
+                    let bytes = vandq_u8($mask, one);
+                    let lo16 = vmovl_u8(vget_low_u8(bytes));
+                    let hi16 = vmovl_u8(vget_high_u8(bytes));
+                    let lo32a = vmovl_u16(vget_low_u16(lo16));
+                    let lo32b = vmovl_u16(vget_high_u16(lo16));
+                    let hi32a = vmovl_u16(vget_low_u16(hi16));
+                    let hi32b = vmovl_u16(vget_high_u16(hi16));
+                    let vals = [
+                        vmovl_u32(vget_low_u32(lo32a)),
+                        vmovl_u32(vget_high_u32(lo32a)),
+                        vmovl_u32(vget_low_u32(lo32b)),
+                        vmovl_u32(vget_high_u32(lo32b)),
+                        vmovl_u32(vget_low_u32(hi32a)),
+                        vmovl_u32(vget_high_u32(hi32a)),
+                        vmovl_u32(vget_low_u32(hi32b)),
+                        vmovl_u32(vget_high_u32(hi32b)),
+                    ];
+                    for (k, v) in vals.into_iter().enumerate() {
+                        let p = $ptr.add(k * 2);
+                        vst1q_u64(p, vaddq_u64(vld1q_u64(p), v));
+                    }
+                    $ptr = $ptr.add(16);
+                }};
+            }
+            widen_add!(called_mask, called_ptr);
+            widen_add!(het_mask, het_ptr);
+        }
+    }
+
+    // SAFETY: horizontal max on NEON register.
+    let mut bad = unsafe { vmaxvq_u8(invalid_acc) } != 0;
+    let tail_base = blocks.len() * 16;
+    for (lane, &[a, b]) in tail.as_chunks::<2>().0.iter().enumerate() {
+        bad |= a < -2 || b < -2 || (a == -2 && b != -2);
+        let is_called = a >= 0 && b >= 0;
+        let sample = tail_base + lane;
+        called[sample] = called[sample].wrapping_add(u64::from(is_called));
+        het[sample] = het[sample].wrapping_add(u64::from(is_called && a != b));
+    }
+    !bad
+}
+
 /// Per-sample observed heterozygosity across all variants.
 pub fn observed_heterozygosity_per_sample(
     calls: &[i8],
@@ -197,10 +274,30 @@ pub fn observed_heterozygosity_per_sample(
     let mut called = vec![0u64; n_samples];
     let stride = n_samples * ploidy;
     for row in calls.chunks_exact(stride) {
-        for (s, call) in row.chunks_exact(ploidy).enumerate() {
-            if let Some(is_het) = classify_call(call)? {
-                called[s] += 1;
-                het[s] += u64::from(is_het);
+        if ploidy == 2 {
+            #[cfg(target_arch = "aarch64")]
+            {
+                if !accum_diploid_het_row_neon(row, &mut called, &mut het) {
+                    for &[a, b] in row.as_chunks::<2>().0 {
+                        classify_call(&[a, b])?;
+                    }
+                }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                for (s, call) in row.chunks_exact(ploidy).enumerate() {
+                    if let Some(is_het) = classify_call(call)? {
+                        called[s] += 1;
+                        het[s] += u64::from(is_het);
+                    }
+                }
+            }
+        } else {
+            for (s, call) in row.chunks_exact(ploidy).enumerate() {
+                if let Some(is_het) = classify_call(call)? {
+                    called[s] += 1;
+                    het[s] += u64::from(is_het);
+                }
             }
         }
     }
