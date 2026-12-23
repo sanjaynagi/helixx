@@ -10,8 +10,13 @@
 //! - Optional bearer auth for GCS (`GOOGLE_OAUTH_ACCESS_TOKEN` / `GCS_BEARER_TOKEN`).
 use std::{
     collections::HashMap,
+    fs,
     io::Read,
-    sync::Mutex,
+    path::PathBuf,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -49,11 +54,77 @@ struct Endpoint {
     auth: Auth,
 }
 
+#[derive(Debug, Clone)]
+struct DiskCache {
+    dir: PathBuf,
+    refresh: bool,
+}
+
+impl DiskCache {
+    fn from_env() -> Option<Self> {
+        let dir = std::env::var_os("HELIXX_CACHE_DIR")?;
+        if dir.is_empty() {
+            return None;
+        }
+        let refresh = std::env::var("HELIXX_CACHE_REFRESH")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+        Some(Self {
+            dir: PathBuf::from(dir),
+            refresh,
+        })
+    }
+
+    fn path_for(&self, key: &str) -> PathBuf {
+        let hex = hex_lower(&sha256(key.as_bytes()));
+        self.dir.join(&hex[..2]).join(hex)
+    }
+
+    fn read(&self, key: &str, dst: &mut Vec<u8>) -> bool {
+        if self.refresh {
+            return false;
+        }
+        let path = self.path_for(key);
+        if let Ok(bytes) = fs::read(&path) {
+            dst.clear();
+            dst.extend_from_slice(&bytes);
+            return true;
+        }
+        false
+    }
+
+    fn write(&self, key: &str, bytes: &[u8]) {
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let path = self.path_for(key);
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(
+            ".tmp.{}.{}.{}",
+            std::process::id(),
+            seq,
+            path.file_name().and_then(|s| s.to_str()).unwrap_or("chunk")
+        ));
+        if fs::write(&tmp, bytes).is_ok() {
+            if fs::rename(&tmp, &path).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct CloudStore {
     agent: Agent,
     endpoint: Endpoint,
     meta_cache: Mutex<HashMap<String, Option<Vec<u8>>>>,
+    disk_cache: Option<DiskCache>,
     consolidated: bool,
 }
 
@@ -232,6 +303,7 @@ impl CloudStore {
             agent,
             endpoint,
             meta_cache: Mutex::new(HashMap::new()),
+            disk_cache: DiskCache::from_env(),
             consolidated: false,
         };
         // Load Zarr v2 consolidated metadata in a single round-trip when available.
@@ -436,6 +508,19 @@ impl CloudStore {
             .map(|_| buf))
     }
 
+    fn cache_key(&self, rel: &str, range_header: Option<&str>) -> String {
+        match range_header {
+            Some(r) => format!(
+                "{}/{}|{}|{}",
+                self.endpoint.base_url, self.endpoint.base_path, rel, r
+            ),
+            None => format!(
+                "{}/{}|{}",
+                self.endpoint.base_url, self.endpoint.base_path, rel
+            ),
+        }
+    }
+
     pub(super) fn read_into(
         &self,
         key: &StoreKey,
@@ -458,6 +543,17 @@ impl CloudStore {
                 .lock()
                 .unwrap()
                 .insert(rel.to_owned(), found.then(|| dst.clone()));
+            return Ok(found);
+        }
+        if let Some(dc) = &self.disk_cache {
+            let ck = self.cache_key(rel, None);
+            if dc.read(&ck, dst) {
+                return Ok(true);
+            }
+            let found = self.fetch_into(rel, None, dst)?.is_some();
+            if found {
+                dc.write(&ck, dst);
+            }
             return Ok(found);
         }
         Ok(self.fetch_into(rel, None, dst)?.is_some())
@@ -522,8 +618,24 @@ impl ReadableStorageTraits for CloudStore {
                 None => format!("bytes={start}-"),
             };
             let mut buf = Vec::new();
-            let Some(code) = self.fetch_into(rel, Some(header), &mut buf)? else {
-                return Ok(None);
+            let code = if let Some(dc) = &self.disk_cache {
+                let ck = self.cache_key(rel, Some(&header));
+                if dc.read(&ck, &mut buf) {
+                    206
+                } else {
+                    let Some(c) = self.fetch_into(rel, Some(header), &mut buf)? else {
+                        return Ok(None);
+                    };
+                    if c == 206 || c == 200 {
+                        dc.write(&ck, &buf);
+                    }
+                    c
+                }
+            } else {
+                let Some(c) = self.fetch_into(rel, Some(header), &mut buf)? else {
+                    return Ok(None);
+                };
+                c
             };
             let slice = if code == 200 {
                 let s = start as usize;
@@ -565,8 +677,24 @@ impl ReadableStorageTraits for CloudStore {
                 None => format!("bytes={c_start}-"),
             };
             let mut buf = Vec::new();
-            let Some(code) = self.fetch_into(rel, Some(header), &mut buf)? else {
-                return Ok(None);
+            let code = if let Some(dc) = &self.disk_cache {
+                let ck = self.cache_key(rel, Some(&header));
+                if dc.read(&ck, &mut buf) {
+                    206
+                } else {
+                    let Some(c) = self.fetch_into(rel, Some(header), &mut buf)? else {
+                        return Ok(None);
+                    };
+                    if c == 206 || c == 200 {
+                        dc.write(&ck, &buf);
+                    }
+                    c
+                }
+            } else {
+                let Some(c) = self.fetch_into(rel, Some(header), &mut buf)? else {
+                    return Ok(None);
+                };
+                c
             };
             let base = if code == 200 { 0u64 } else { c_start };
             for (orig_idx, s, e) in items {
@@ -814,5 +942,27 @@ mod tests {
         let (date, full) = amz_datetime(UNIX_EPOCH);
         assert_eq!(date, "19700101");
         assert_eq!(full, "19700101T000000Z");
+    }
+
+    #[test]
+    fn disk_cache_roundtrip_and_refresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = DiskCache {
+            dir: tmp.path().to_path_buf(),
+            refresh: false,
+        };
+        let mut buf = Vec::new();
+        assert!(!cache.read("https://example.org/a|0.0.0", &mut buf));
+        cache.write("https://example.org/a|0.0.0", b"compressed-bytes");
+        assert!(cache.read("https://example.org/a|0.0.0", &mut buf));
+        assert_eq!(buf, b"compressed-bytes");
+        // Different range header produces distinct cache entry.
+        assert!(!cache.read("https://example.org/a|0.0.0|bytes=0-15", &mut buf));
+        // Refresh mode bypasses cached read.
+        let refreshing = DiskCache {
+            dir: tmp.path().to_path_buf(),
+            refresh: true,
+        };
+        assert!(!refreshing.read("https://example.org/a|0.0.0", &mut buf));
     }
 }

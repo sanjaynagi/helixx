@@ -28,6 +28,9 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Bio-Informatics",
 ]
 
+[project.optional-dependencies]
+dask = ["dask[array]>=2024.1"]
+
 [project.urls]
 Homepage = "https://github.com/sanjaynagi/helixx"
 Repository = "https://github.com/sanjaynagi/helixx"
