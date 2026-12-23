@@ -280,6 +280,171 @@ unsafe fn pair_stats_missing_popcnt(
     (n, sx, sy, sxx, syy, sxy)
 }
 
+/// NEON `vld2q_u64` + `vcntq_u8` kernel for Rogers–Huff pair stats with missingness
+/// (discovered with `ideavolve`, task `ld_pair_stats`). Unrolls two 2-word pairs per
+/// iteration with bounded `u16` accumulators (`BLOCK = 2048` => max lane sum `32_768`).
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn pair_stats_missing_neon(
+    a_h12: &[[u64; 2]],
+    a_val: &[u64],
+    b_h12: &[[u64; 2]],
+    b_val: &[u64],
+) -> (i64, i64, i64, i64, i64, i64) {
+    use core::arch::aarch64::*;
+    const BLOCK: usize = 2048;
+
+    let len = a_h12.len();
+    assert!(
+        a_val.len() >= len && b_h12.len() >= len && b_val.len() >= len,
+        "bitboard slice length mismatch"
+    );
+
+    #[inline(always)]
+    unsafe fn popcount_wide(x: uint64x2_t) -> uint16x8_t {
+        // SAFETY: pure NEON popcount + pairwise widen.
+        unsafe { vpaddlq_u8(vcntq_u8(vreinterpretq_u8_u64(x))) }
+    }
+    #[inline(always)]
+    unsafe fn reduce_wide(x: uint16x8_t) -> i64 {
+        // SAFETY: pure NEON horizontal sum.
+        unsafe { vaddvq_u16(x) as i64 }
+    }
+
+    let (mut n, mut a1_count, mut a2_count, mut b1_count, mut b2_count) =
+        (0i64, 0i64, 0i64, 0i64, 0i64);
+    let (mut c11_count, mut c_mid_count, mut c22_count) = (0i64, 0i64, 0i64);
+    let mut i = 0usize;
+
+    // SAFETY: `assert!` above guarantees all four slices have length >= `len`.
+    // Each `pairs` iteration reads 2 `[u64; 2]` pairs (or 4 in the unrolled loop)
+    // strictly inside `0..len`. `pairs <= 2048` bounds each `u16` lane to <= `32_768`.
+    // `h1` and `h2` are disjoint bitboards (set exclusively for dosage 1 and 2), so
+    // `popcount((a1 & b2) | (a2 & b1)) == popcount(a1 & b2) + popcount(a2 & b1)`.
+    unsafe {
+        while len - i >= 2 {
+            let pairs = ((len - i) / 2).min(BLOCK);
+            let mut an = vdupq_n_u16(0);
+            let mut aa1 = vdupq_n_u16(0);
+            let mut aa2 = vdupq_n_u16(0);
+            let mut ab1 = vdupq_n_u16(0);
+            let mut ab2 = vdupq_n_u16(0);
+            let mut ac11 = vdupq_n_u16(0);
+            let mut ac_mid = vdupq_n_u16(0);
+            let mut ac22 = vdupq_n_u16(0);
+
+            let mut p = 0usize;
+            while p + 1 < pairs {
+                let ah0 = vld2q_u64(a_h12.as_ptr().add(i).cast::<u64>());
+                let bh0 = vld2q_u64(b_h12.as_ptr().add(i).cast::<u64>());
+                let av0 = vld1q_u64(a_val.as_ptr().add(i));
+                let bv0 = vld1q_u64(b_val.as_ptr().add(i));
+                let both0 = vandq_u64(av0, bv0);
+                let a10 = vandq_u64(ah0.0, both0);
+                let a20 = vandq_u64(ah0.1, both0);
+                let b10 = vandq_u64(bh0.0, both0);
+                let b20 = vandq_u64(bh0.1, both0);
+                let c110 = vandq_u64(a10, b10);
+                let cmid0 = vorrq_u64(vandq_u64(a10, b20), vandq_u64(a20, b10));
+                let c220 = vandq_u64(a20, b20);
+
+                let ah1 = vld2q_u64(a_h12.as_ptr().add(i + 2).cast::<u64>());
+                let bh1 = vld2q_u64(b_h12.as_ptr().add(i + 2).cast::<u64>());
+                let av1 = vld1q_u64(a_val.as_ptr().add(i + 2));
+                let bv1 = vld1q_u64(b_val.as_ptr().add(i + 2));
+                let both1 = vandq_u64(av1, bv1);
+                let a11 = vandq_u64(ah1.0, both1);
+                let a21 = vandq_u64(ah1.1, both1);
+                let b11 = vandq_u64(bh1.0, both1);
+                let b21 = vandq_u64(bh1.1, both1);
+                let c111 = vandq_u64(a11, b11);
+                let cmid1 = vorrq_u64(vandq_u64(a11, b21), vandq_u64(a21, b11));
+                let c221 = vandq_u64(a21, b21);
+
+                an = vaddq_u16(an, popcount_wide(both0));
+                an = vaddq_u16(an, popcount_wide(both1));
+                aa1 = vaddq_u16(aa1, popcount_wide(a10));
+                aa1 = vaddq_u16(aa1, popcount_wide(a11));
+                aa2 = vaddq_u16(aa2, popcount_wide(a20));
+                aa2 = vaddq_u16(aa2, popcount_wide(a21));
+                ab1 = vaddq_u16(ab1, popcount_wide(b10));
+                ab1 = vaddq_u16(ab1, popcount_wide(b11));
+                ab2 = vaddq_u16(ab2, popcount_wide(b20));
+                ab2 = vaddq_u16(ab2, popcount_wide(b21));
+                ac11 = vaddq_u16(ac11, popcount_wide(c110));
+                ac11 = vaddq_u16(ac11, popcount_wide(c111));
+                ac_mid = vaddq_u16(ac_mid, popcount_wide(cmid0));
+                ac_mid = vaddq_u16(ac_mid, popcount_wide(cmid1));
+                ac22 = vaddq_u16(ac22, popcount_wide(c220));
+                ac22 = vaddq_u16(ac22, popcount_wide(c221));
+
+                i += 4;
+                p += 2;
+            }
+            if p < pairs {
+                let ah = vld2q_u64(a_h12.as_ptr().add(i).cast::<u64>());
+                let bh = vld2q_u64(b_h12.as_ptr().add(i).cast::<u64>());
+                let av = vld1q_u64(a_val.as_ptr().add(i));
+                let bv = vld1q_u64(b_val.as_ptr().add(i));
+                let both = vandq_u64(av, bv);
+                let a1 = vandq_u64(ah.0, both);
+                let a2 = vandq_u64(ah.1, both);
+                let b1 = vandq_u64(bh.0, both);
+                let b2 = vandq_u64(bh.1, both);
+                let c11 = vandq_u64(a1, b1);
+                let c_mid = vorrq_u64(vandq_u64(a1, b2), vandq_u64(a2, b1));
+                let c22 = vandq_u64(a2, b2);
+
+                an = vaddq_u16(an, popcount_wide(both));
+                aa1 = vaddq_u16(aa1, popcount_wide(a1));
+                aa2 = vaddq_u16(aa2, popcount_wide(a2));
+                ab1 = vaddq_u16(ab1, popcount_wide(b1));
+                ab2 = vaddq_u16(ab2, popcount_wide(b2));
+                ac11 = vaddq_u16(ac11, popcount_wide(c11));
+                ac_mid = vaddq_u16(ac_mid, popcount_wide(c_mid));
+                ac22 = vaddq_u16(ac22, popcount_wide(c22));
+                i += 2;
+            }
+
+            n += reduce_wide(an);
+            a1_count += reduce_wide(aa1);
+            a2_count += reduce_wide(aa2);
+            b1_count += reduce_wide(ab1);
+            b2_count += reduce_wide(ab2);
+            c11_count += reduce_wide(ac11);
+            c_mid_count += reduce_wide(ac_mid);
+            c22_count += reduce_wide(ac22);
+        }
+    }
+
+    while i < len {
+        let both = a_val[i] & b_val[i];
+        let a1 = a_h12[i][0] & both;
+        let a2 = a_h12[i][1] & both;
+        let b1 = b_h12[i][0] & both;
+        let b2 = b_h12[i][1] & both;
+        n += both.count_ones() as i64;
+        a1_count += a1.count_ones() as i64;
+        a2_count += a2.count_ones() as i64;
+        b1_count += b1.count_ones() as i64;
+        b2_count += b2.count_ones() as i64;
+        c11_count += (a1 & b1).count_ones() as i64;
+        c_mid_count += ((a1 & b2) | (a2 & b1)).count_ones() as i64;
+        c22_count += (a2 & b2).count_ones() as i64;
+        i += 1;
+    }
+
+    (
+        n,
+        a1_count + 2 * a2_count,
+        b1_count + 2 * b2_count,
+        a1_count + 4 * a2_count,
+        b1_count + 4 * b2_count,
+        c11_count + 2 * c_mid_count + 4 * c22_count,
+    )
+}
+
+#[cfg(not(target_arch = "aarch64"))]
 #[inline]
 fn pair_stats_missing_scalar(
     a_h12: &[[u64; 2]],
@@ -495,7 +660,12 @@ impl DosageBitboards {
         } else {
             pair_stats_missing_scalar(ra_h, ra_v, rb_h, rb_v)
         };
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(target_arch = "aarch64")]
+        let (n, sx, sy, sxx, syy, sxy) = {
+            let _ = use_popcnt;
+            pair_stats_missing_neon(ra_h, ra_v, rb_h, rb_v)
+        };
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let (n, sx, sy, sxx, syy, sxy) = {
             let _ = use_popcnt;
             pair_stats_missing_scalar(ra_h, ra_v, rb_h, rb_v)

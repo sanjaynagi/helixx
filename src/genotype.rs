@@ -52,6 +52,71 @@ fn classify_call(call: &[i8]) -> Result<Option<bool>> {
     }
 }
 
+/// Count diploid `(called, het)` calls with exact validation (`None` on invalid allele).
+///
+/// Uses a bounded NEON `vld2q_s8` batching kernel (discovered with `ideavolve`,
+/// task `observed_het`) on `aarch64`, accumulating at most 128 vectors per `u8` lane
+/// to prevent overflow before reducing with `vaddlvq_u8`.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn count_diploid_het_neon(row: &[i8]) -> Option<(u64, u64)> {
+    use core::arch::aarch64::*;
+    let samples = row.len() / 2;
+    let mut called_total = 0u64;
+    let mut het_total = 0u64;
+    let mut i = 0usize;
+    let vectors_per_batch = 128usize; // max 128 <= u8::MAX (255) per lane
+
+    // SAFETY: pure NEON register initialization intrinsics (aarch64 always has NEON).
+    let (minus_two, zero, mut bad_acc) = unsafe { (vdupq_n_s8(-2), vdupq_n_s8(0), vdupq_n_u8(0)) };
+
+    while samples - i >= 16 {
+        let batch_vectors = ((samples - i) / 16).min(vectors_per_batch);
+        // SAFETY: pure NEON register initialization.
+        let (mut called_acc, mut het_acc) = unsafe { (vdupq_n_u8(0), vdupq_n_u8(0)) };
+        for _ in 0..batch_vectors {
+            // SAFETY: `samples - i >= 16` guarantees `row[i * 2 .. i * 2 + 32]` is in bounds;
+            // `batch_vectors <= 128` keeps each `u8` accumulator lane <= 128.
+            unsafe {
+                let pair = vld2q_s8(row.as_ptr().add(i * 2));
+                let a = pair.0;
+                let b = pair.1;
+                let min_ab = vminq_s8(a, b);
+                let below_range = vcltq_s8(min_ab, minus_two);
+                let a_is_minus_two = vceqq_s8(a, minus_two);
+                let b_is_not_minus_two = vmvnq_u8(vceqq_s8(b, minus_two));
+                let invalid = vorrq_u8(below_range, vandq_u8(a_is_minus_two, b_is_not_minus_two));
+                bad_acc = vorrq_u8(bad_acc, invalid);
+                let called = vcgeq_s8(min_ab, zero);
+                let different = vmvnq_u8(vceqq_s8(a, b));
+                let het = vandq_u8(called, different);
+                called_acc = vaddq_u8(called_acc, vshrq_n_u8::<7>(called));
+                het_acc = vaddq_u8(het_acc, vshrq_n_u8::<7>(het));
+            }
+            i += 16;
+        }
+        // SAFETY: horizontal reduction on NEON registers.
+        called_total += u64::from(unsafe { vaddlvq_u8(called_acc) });
+        het_total += u64::from(unsafe { vaddlvq_u8(het_acc) });
+    }
+    // SAFETY: horizontal max on NEON register.
+    if unsafe { vmaxvq_u8(bad_acc) } != 0 {
+        return None;
+    }
+    while i < samples {
+        let a = row[i * 2];
+        let b = row[i * 2 + 1];
+        if a < -2 || b < -2 || (a == -2 && b != -2) {
+            return None;
+        }
+        let ok = a >= 0 && b >= 0;
+        called_total += u64::from(ok);
+        het_total += u64::from(ok && a != b);
+        i += 1;
+    }
+    Some((called_total, het_total))
+}
+
 /// Per-variant observed heterozygosity (matching `scikit-allel.heterozygosity_observed`).
 /// Returns `NaN` for variants with zero complete called genotypes.
 pub fn observed_heterozygosity(
@@ -69,16 +134,30 @@ pub fn observed_heterozygosity(
         let mut het = 0u64;
         let mut called = 0u64;
         if ploidy == 2 {
-            let mut bad = 0u8;
-            for &[a, b] in row.as_chunks::<2>().0 {
-                bad |= u8::from(a < -2 || b < -2 || (a == -2 && b != -2));
-                let ok = a >= 0 && b >= 0;
-                called += u64::from(ok);
-                het += u64::from(ok && a != b);
+            #[cfg(target_arch = "aarch64")]
+            {
+                if let Some((c, h)) = count_diploid_het_neon(row) {
+                    called = c;
+                    het = h;
+                } else {
+                    for &[a, b] in row.as_chunks::<2>().0 {
+                        classify_call(&[a, b])?;
+                    }
+                }
             }
-            if bad != 0 {
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let mut bad = 0u8;
                 for &[a, b] in row.as_chunks::<2>().0 {
-                    classify_call(&[a, b])?;
+                    bad |= u8::from(a < -2 || b < -2 || (a == -2 && b != -2));
+                    let ok = a >= 0 && b >= 0;
+                    called += u64::from(ok);
+                    het += u64::from(ok && a != b);
+                }
+                if bad != 0 {
+                    for &[a, b] in row.as_chunks::<2>().0 {
+                        classify_call(&[a, b])?;
+                    }
                 }
             }
         } else {

@@ -52,35 +52,38 @@ impl Default for PlinkOptions<'_> {
     }
 }
 
-const fn build_lut(order: PlinkOrder) -> [[i8; 4]; 256] {
-    let map = match order {
-        PlinkOrder::CountA1 => [2i8, -1, 1, 0],
-        PlinkOrder::CountA2 => [0i8, -1, 1, 2],
-    };
-    let mut table = [[0i8; 4]; 256];
+const SCALAR_LUT_A1: [i8; 4] = [2, -1, 1, 0];
+const SCALAR_LUT_A2: [i8; 4] = [0, -1, 1, 2];
+
+const fn make_word_lut(lut: [i8; 4]) -> [u32; 256] {
+    let mut words = [0u32; 256];
     let mut byte = 0usize;
     while byte < 256 {
-        table[byte] = [
-            map[byte & 0b11],
-            map[(byte >> 2) & 0b11],
-            map[(byte >> 4) & 0b11],
-            map[(byte >> 6) & 0b11],
+        let decoded = [
+            lut[byte & 3],
+            lut[(byte >> 2) & 3],
+            lut[(byte >> 4) & 3],
+            lut[(byte >> 6) & 3],
         ];
+        words[byte] = u32::from_ne_bytes([
+            decoded[0] as u8,
+            decoded[1] as u8,
+            decoded[2] as u8,
+            decoded[3] as u8,
+        ]);
         byte += 1;
     }
-    table
+    words
 }
 
-const LUT_A1: [[i8; 4]; 256] = build_lut(PlinkOrder::CountA1);
-const LUT_A2: [[i8; 4]; 256] = build_lut(PlinkOrder::CountA2);
+const WORD_LUT_A1: [u32; 256] = make_word_lut(SCALAR_LUT_A1);
+const WORD_LUT_A2: [u32; 256] = make_word_lut(SCALAR_LUT_A2);
 
-#[inline]
-fn lut_for(order: PlinkOrder) -> &'static [[i8; 4]; 256] {
-    match order {
-        PlinkOrder::CountA1 => &LUT_A1,
-        PlinkOrder::CountA2 => &LUT_A2,
-    }
-}
+#[cfg(target_arch = "aarch64")]
+const NEON_LUT_A1: [u8; 16] = [2, 255, 1, 0, 2, 255, 1, 0, 2, 255, 1, 0, 2, 255, 1, 0];
+
+#[cfg(target_arch = "aarch64")]
+const NEON_LUT_A2: [u8; 16] = [0, 255, 1, 2, 0, 255, 1, 2, 0, 255, 1, 2, 0, 255, 1, 2];
 
 /// Handle to a validated local PLINK 1 `.bed`/`.bim`/`.fam` fileset.
 #[derive(Debug, Clone)]
@@ -233,19 +236,74 @@ fn parse_bim(path: &Path) -> Result<BimData> {
     })
 }
 
+/// Decode packed 2-bit PLINK 1 `.bed` genotypes into dosage values (`0, 1, 2, -1`).
+///
+/// Uses a NEON `vqtbl1q_u8` + `vst4q_s8` kernel (discovered with `ideavolve`,
+/// task `plink_bed_decode`) on `aarch64`, with a 256-entry `u32` word-LUT tail/fallback.
 #[inline]
-fn decode_bed_row(raw: &[u8], lut: &[[i8; 4]; 256], out: &mut [i8]) {
+fn decode_bed_row(raw: &[u8], order: PlinkOrder, out: &mut [i8]) {
+    let count_a1 = matches!(order, PlinkOrder::CountA1);
     let n = out.len();
-    let full = n / 4;
-    for (bi, &byte) in raw[..full].iter().enumerate() {
-        let vals = lut[byte as usize];
-        let base = bi * 4;
-        out[base..base + 4].copy_from_slice(&vals);
+    let full_bytes = n / 4;
+    assert!(raw.len() >= n.div_ceil(4), "PLINK bed row too short");
+    let mut byte_index = 0usize;
+
+    #[cfg(target_arch = "aarch64")]
+    if full_bytes >= 16 {
+        use core::arch::aarch64::*;
+        // SAFETY: `NEON_LUT_A1` and `NEON_LUT_A2` are 16-byte static arrays.
+        let table = unsafe {
+            vld1q_u8(if count_a1 {
+                NEON_LUT_A1.as_ptr()
+            } else {
+                NEON_LUT_A2.as_ptr()
+            })
+        };
+        let mask = unsafe { vdupq_n_u8(3) };
+        while full_bytes - byte_index >= 16 {
+            // SAFETY: loop guard ensures `raw[byte_index..byte_index + 16]` and
+            // `out[byte_index * 4..byte_index * 4 + 64]` are in bounds; `table`
+            // repeats the 4-entry mapping 4 times so shifts by 4 (`0..=15`) and
+            // 6 (`0..=3`) are valid indices without masking.
+            unsafe {
+                let packed = vld1q_u8(raw.as_ptr().add(byte_index));
+                let c0 = vreinterpretq_s8_u8(vqtbl1q_u8(table, vandq_u8(packed, mask)));
+                let c1 =
+                    vreinterpretq_s8_u8(vqtbl1q_u8(table, vandq_u8(vshrq_n_u8::<2>(packed), mask)));
+                let c2 = vreinterpretq_s8_u8(vqtbl1q_u8(table, vshrq_n_u8::<4>(packed)));
+                let c3 = vreinterpretq_s8_u8(vqtbl1q_u8(table, vshrq_n_u8::<6>(packed)));
+                vst4q_s8(
+                    out.as_mut_ptr().add(byte_index * 4),
+                    int8x16x4_t(c0, c1, c2, c3),
+                );
+            }
+            byte_index += 16;
+        }
     }
+
+    let word_lut = if count_a1 { &WORD_LUT_A1 } else { &WORD_LUT_A2 };
+    while byte_index < full_bytes {
+        let word = word_lut[raw[byte_index] as usize];
+        // SAFETY: `byte_index < full_bytes = out.len() / 4`, so 4 bytes at
+        // `byte_index * 4` are in bounds; `write_unaligned` handles arbitrary alignment.
+        unsafe {
+            core::ptr::write_unaligned(out.as_mut_ptr().add(byte_index * 4).cast::<u32>(), word);
+        }
+        byte_index += 1;
+    }
+
     let rem = n % 4;
     if rem > 0 {
-        let vals = lut[raw[full] as usize];
-        out[full * 4..].copy_from_slice(&vals[..rem]);
+        let byte = raw[full_bytes];
+        let scalar_lut = if count_a1 {
+            &SCALAR_LUT_A1
+        } else {
+            &SCALAR_LUT_A2
+        };
+        let base = full_bytes * 4;
+        for lane in 0..rem {
+            out[base + lane] = scalar_lut[((byte >> (lane * 2)) & 3) as usize];
+        }
     }
 }
 
@@ -414,7 +472,6 @@ impl PlinkDataset {
         if indices.is_empty() || self.samples.is_empty() {
             return Ok(());
         }
-        let lut = lut_for(order);
         let mut file = BufReader::new(File::open(&self.bed_path)?);
         let mut raw = vec![0u8; self.bytes_per_snp];
         let mut row = vec![0i8; self.samples.len()];
@@ -426,7 +483,7 @@ impl PlinkDataset {
             }
             file.read_exact(&mut raw)?;
             next_idx = idx + 1;
-            decode_bed_row(&raw, lut, &mut row);
+            decode_bed_row(&raw, order, &mut row);
             visit(idx, &row)?;
         }
         Ok(())
@@ -449,7 +506,6 @@ impl PlinkDataset {
 
         let identity = q.samples.is_none();
         if identity && n_var > 0 && n_sel > 0 {
-            let lut = lut_for(options.order);
             let mut file = BufReader::new(File::open(&self.bed_path)?);
             let mut raw = vec![0u8; self.bytes_per_snp];
             let mut next_idx = usize::MAX;
@@ -460,7 +516,11 @@ impl PlinkDataset {
                 }
                 file.read_exact(&mut raw)?;
                 next_idx = idx + 1;
-                decode_bed_row(&raw, lut, &mut dosages[vi * n_sel..(vi + 1) * n_sel]);
+                decode_bed_row(
+                    &raw,
+                    options.order,
+                    &mut dosages[vi * n_sel..(vi + 1) * n_sel],
+                );
             }
         } else {
             let mut vi = 0usize;
