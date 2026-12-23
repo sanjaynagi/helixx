@@ -26,7 +26,10 @@ const USAGE: &str = "\
 helixx — ultrafast population & statistical genetics CLI
 
 USAGE:
-  helixx <command> <input> [options]
+  helixx <command[,command...]> <input> [options]
+
+  Comma-separated commands run in one invocation and share a single decoded
+  load across dosage-based analyses (e.g. `helixx king,grm,pca cohort.bed`).
 
 COMMANDS:
   windows   <input>            Stream pi, Dxy, and Hudson's FST in windows
@@ -576,8 +579,7 @@ fn run_qc(input: &str, args: &Args) -> Result<()> {
     Ok(())
 }
 
-fn run_grm(input: &str, args: &Args) -> Result<()> {
-    let block = load_dosages_any(input, args)?;
+fn run_grm(block: &DosageBlock, args: &Args) -> Result<()> {
     let method = match args.get("method").unwrap_or("vanraden") {
         "vanraden" => GrmMethod::VanRaden,
         "yang" => GrmMethod::Yang,
@@ -609,8 +611,7 @@ fn run_grm(input: &str, args: &Args) -> Result<()> {
     Ok(())
 }
 
-fn run_king(input: &str, args: &Args) -> Result<()> {
-    let block = load_dosages_any(input, args)?;
+fn run_king(block: &DosageBlock, args: &Args) -> Result<()> {
     let min_kin = args.get_f64("min-kinship", 0.0884)?;
     let kin = distance::king_kinship(&block.dosages, block.n_variants, block.n_samples)?;
     let n = block.n_samples;
@@ -651,8 +652,7 @@ fn run_king(input: &str, args: &Args) -> Result<()> {
     Ok(())
 }
 
-fn run_ibis(input: &str, args: &Args) -> Result<()> {
-    let block = load_dosages_any(input, args)?;
+fn run_ibis(block: &DosageBlock, args: &Args) -> Result<()> {
     let opts = IbisOptions {
         min_len_bp: args.get_u64("min-len", 2_000_000)?,
         min_snps: args.get_usize("min-snps", 256)?,
@@ -700,8 +700,7 @@ fn run_ibis(input: &str, args: &Args) -> Result<()> {
     Ok(())
 }
 
-fn run_pca(input: &str, args: &Args) -> Result<()> {
-    let block = load_dosages_any(input, args)?;
+fn run_pca(block: &DosageBlock, args: &Args) -> Result<()> {
     let n_components = args.get_usize("components", 10)?;
     let scaler = match args.get("scaler").unwrap_or("patterson") {
         "patterson" => Scaler::Patterson { ploidy: 2.0 },
@@ -766,7 +765,7 @@ fn run_pca(input: &str, args: &Args) -> Result<()> {
     Ok(())
 }
 
-fn run_ld(input: &str, args: &Args) -> Result<()> {
+fn run_ld(input: &str, block: &DosageBlock, args: &Args) -> Result<()> {
     let phased = args.has("phased");
     if phased && detect_format(input) != InputFormat::Trees {
         return Err(
@@ -774,7 +773,6 @@ fn run_ld(input: &str, args: &Args) -> Result<()> {
                 .into(),
         );
     }
-    let block = load_dosages_any(input, args)?;
     let max_dist = args.get_u64("max-dist", 100_000)?;
     let bin_size = args.get_u64("bin-size", 1_000)?;
     if bin_size == 0 {
@@ -930,8 +928,7 @@ fn run_ld(input: &str, args: &Args) -> Result<()> {
     Ok(())
 }
 
-fn run_roh(input: &str, args: &Args) -> Result<()> {
-    let block = load_dosages_any(input, args)?;
+fn run_roh(block: &DosageBlock, args: &Args) -> Result<()> {
     let sample = args.get_usize("sample", 0)?;
     if sample >= block.n_samples {
         return Err(format!(
@@ -1214,8 +1211,7 @@ fn read_f64_table(path: &str) -> Result<(Vec<f64>, usize, usize)> {
     Ok((vals, n_rows, n_cols))
 }
 
-fn run_gwas(input: &str, args: &Args) -> Result<()> {
-    let block = load_dosages_any(input, args)?;
+fn run_gwas(block: &DosageBlock, args: &Args) -> Result<()> {
     let pheno_path = args.get("pheno").ok_or("gwas requires --pheno <file>")?;
     let (y, yr, yc) = read_f64_table(pheno_path)?;
     if yr != block.n_samples {
@@ -1331,8 +1327,7 @@ fn run_gwas(input: &str, args: &Args) -> Result<()> {
     Ok(())
 }
 
-fn run_unrelated(input: &str, args: &Args) -> Result<()> {
-    let block = load_dosages_any(input, args)?;
+fn run_unrelated(block: &DosageBlock, args: &Args) -> Result<()> {
     let cutoff = args.get_f64("cutoff", 0.0884)?;
     let kin = distance::king_kinship(&block.dosages, block.n_variants, block.n_samples)?;
     let keep = statgen::maximal_independent_set(block.n_samples, &kin, cutoff)?;
@@ -1348,8 +1343,7 @@ fn run_unrelated(input: &str, args: &Args) -> Result<()> {
     Ok(())
 }
 
-fn run_score(input: &str, args: &Args) -> Result<()> {
-    let block = load_dosages_any(input, args)?;
+fn run_score(block: &DosageBlock, args: &Args) -> Result<()> {
     let w_path = args
         .get("weights")
         .ok_or("score requires --weights <file>")?;
@@ -1385,7 +1379,7 @@ fn run_score(input: &str, args: &Args) -> Result<()> {
     Ok(())
 }
 
-fn run_clump(input: &str, args: &Args) -> Result<()> {
+fn run_clump(input: &str, block: &DosageBlock, args: &Args) -> Result<()> {
     let phased = args.has("phased");
     if phased && detect_format(input) != InputFormat::Trees {
         return Err(
@@ -1393,7 +1387,6 @@ fn run_clump(input: &str, args: &Args) -> Result<()> {
                 .into(),
         );
     }
-    let block = load_dosages_any(input, args)?;
     let p_path = args.get("pvals").ok_or("clump requires --pvals <file>")?;
     let (pvals, pr, pc) = read_f64_table(p_path)?;
     if pc != 1 || pr != block.n_variants {
@@ -1460,8 +1453,7 @@ fn run_clump(input: &str, args: &Args) -> Result<()> {
     Ok(())
 }
 
-fn run_admixture(input: &str, args: &Args) -> Result<()> {
-    let block = load_dosages_any(input, args)?;
+fn run_admixture(block: &DosageBlock, args: &Args) -> Result<()> {
     let opts = AdmixtureOptions {
         k: args.get_usize("k", 2)?,
         max_iter: args.get_usize("max-iter", 200)?,
@@ -1493,13 +1485,99 @@ fn run_admixture(input: &str, args: &Args) -> Result<()> {
     Ok(())
 }
 
+fn is_dosage_cmd(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "grm"
+            | "king"
+            | "ibis"
+            | "pca"
+            | "ld"
+            | "roh"
+            | "gwas"
+            | "unrelated"
+            | "score"
+            | "clump"
+            | "admixture"
+    )
+}
+
+fn run_dosage_cmd(cmd: &str, input: &str, block: &DosageBlock, args: &Args) -> Result<()> {
+    match cmd {
+        "grm" => run_grm(block, args),
+        "king" => run_king(block, args),
+        "ibis" => run_ibis(block, args),
+        "pca" => run_pca(block, args),
+        "ld" => run_ld(input, block, args),
+        "roh" => run_roh(block, args),
+        "gwas" => run_gwas(block, args),
+        "unrelated" => run_unrelated(block, args),
+        "score" => run_score(block, args),
+        "clump" => run_clump(input, block, args),
+        "admixture" => run_admixture(block, args),
+        other => Err(format!("unknown command `{other}`; run `helixx --help`").into()),
+    }
+}
+
+fn run_one(cmd: &str, input: &str, shared_block: Option<&DosageBlock>, args: &Args) -> Result<()> {
+    match cmd {
+        "windows" => run_windows(input, args),
+        "qc" => run_qc(input, args),
+        "tskit" => run_tskit(input, args),
+        "intervals" => run_intervals(input, args),
+        c if is_dosage_cmd(c) => {
+            if let Some(block) = shared_block {
+                run_dosage_cmd(c, input, block, args)
+            } else {
+                let block = load_dosages_any(input, args)?;
+                run_dosage_cmd(c, input, &block, args)
+            }
+        }
+        other => Err(format!("unknown command `{other}`; run `helixx --help`").into()),
+    }
+}
+
+fn parse_commands(raw: &str) -> Result<Vec<&str>> {
+    let mut cmds = Vec::new();
+    for part in raw.split(',') {
+        let c = part.trim();
+        if c.is_empty() {
+            return Err(format!("empty command in `{raw}`").into());
+        }
+        if !matches!(
+            c,
+            "windows"
+                | "qc"
+                | "grm"
+                | "king"
+                | "ibis"
+                | "pca"
+                | "ld"
+                | "roh"
+                | "tskit"
+                | "intervals"
+                | "gwas"
+                | "unrelated"
+                | "score"
+                | "clump"
+                | "admixture"
+        ) {
+            return Err(format!("unknown command `{c}`; run `helixx --help`").into());
+        }
+        if !cmds.contains(&c) {
+            cmds.push(c);
+        }
+    }
+    Ok(cmds)
+}
+
 fn run() -> Result<()> {
     let argv: Vec<String> = env::args().skip(1).collect();
     if argv.is_empty() || argv[0] == "--help" || argv[0] == "-h" {
         print!("{USAGE}");
         return Ok(());
     }
-    let cmd = argv[0].as_str();
+    let cmds = parse_commands(argv[0].as_str())?;
     let args = Args::parse(&argv[1..])?;
     if args.has("help") {
         print!("{USAGE}");
@@ -1531,25 +1609,26 @@ fn run() -> Result<()> {
     let input = args
         .positional
         .first()
-        .ok_or_else(|| format!("missing <input> for command `{cmd}`"))?;
-    match cmd {
-        "windows" => run_windows(input, &args),
-        "qc" => run_qc(input, &args),
-        "grm" => run_grm(input, &args),
-        "king" => run_king(input, &args),
-        "ibis" => run_ibis(input, &args),
-        "pca" => run_pca(input, &args),
-        "ld" => run_ld(input, &args),
-        "roh" => run_roh(input, &args),
-        "tskit" => run_tskit(input, &args),
-        "intervals" => run_intervals(input, &args),
-        "gwas" => run_gwas(input, &args),
-        "unrelated" => run_unrelated(input, &args),
-        "score" => run_score(input, &args),
-        "clump" => run_clump(input, &args),
-        "admixture" => run_admixture(input, &args),
-        other => Err(format!("unknown command `{other}`; run `helixx --help`").into()),
+        .ok_or_else(|| format!("missing <input> for command `{}`", argv[0]))?;
+    // When multiple dosage-based commands are requested, load & decompress the store once.
+    let dosage_count = cmds.iter().filter(|&&c| is_dosage_cmd(c)).count();
+    let shared_block = if dosage_count > 1 {
+        Some(load_dosages_any(input, &args)?)
+    } else {
+        None
+    };
+    let multi = cmds.len() > 1;
+    let is_json = args.format()? == "json";
+    for (idx, cmd) in cmds.iter().enumerate() {
+        if multi && !is_json {
+            if idx > 0 {
+                println!();
+            }
+            println!("# {cmd}");
+        }
+        run_one(cmd, input, shared_block.as_ref(), &args)?;
     }
+    Ok(())
 }
 
 fn main() -> ExitCode {
