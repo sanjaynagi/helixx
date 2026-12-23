@@ -78,6 +78,8 @@ const S_STRIP: usize = 16;
 
 /// L1-resident branchless 16-sample strip packer for pseudo-haploid calls (`0`, `1`,
 /// negative = missing), writing contiguous sample-major SoA `alt` and `valid` bitboards.
+/// Uses NEON `vcgeq_s8`/`vceqq_s8` on full 16-sample strips on `aarch64`
+/// (discovered with `ideavolve`, task `adna_pack_pmr_strip`).
 fn pack_pmr_strip(
     calls: &[i8],
     n_variants: usize,
@@ -93,19 +95,108 @@ fn pack_pmr_strip(
     for b in 0..nb {
         let v0 = b * 64;
         let v1 = (v0 + 64).min(n_variants);
+        let block_len = v1 - v0;
+        if block_len == 0 {
+            for k in 0..slen {
+                alt_slice[k * nb + b] = 0;
+                valid_slice[k * nb + b] = 0;
+            }
+            continue;
+        }
         a_acc[..slen].fill(0);
         v_acc[..slen].fill(0);
-        let mut invalid = 0u8;
+        let mut invalid = false;
+
+        #[cfg(target_arch = "aarch64")]
+        if slen == S_STRIP {
+            use core::arch::aarch64::{
+                vceqq_s8, vcgeq_s8, vdupq_n_s8, vgetq_lane_u8, vld1q_s8, vmaxvq_s8,
+            };
+            let start = v0
+                .checked_mul(n_samples)
+                .and_then(|o| o.checked_add(s0))
+                .expect("PMR strip offset overflow");
+            let last_end = (v1 - 1)
+                .checked_mul(n_samples)
+                .and_then(|o| o.checked_add(s0))
+                .and_then(|o| o.checked_add(S_STRIP))
+                .expect("PMR strip offset overflow");
+            assert!(
+                last_end <= calls.len(),
+                "calls slice too short for PMR strip"
+            );
+
+            // SAFETY: `assert!` guarantees every row `v` in `v0..v1` has 16 readable bytes
+            // starting at `calls[v * n_samples + s0]`, and `row_ptr` is only advanced when
+            // `v + 1 < block_len`.
+            unsafe {
+                let zero = vdupq_n_s8(0);
+                let one = vdupq_n_s8(1);
+                let mut row_ptr = calls.as_ptr().add(start);
+
+                for v in 0..block_len {
+                    let bit = 1u64 << v;
+                    let row = vld1q_s8(row_ptr);
+                    invalid |= vmaxvq_s8(row) > 1;
+
+                    let valid_vec = vcgeq_s8(row, zero);
+                    let alt_vec = vceqq_s8(row, one);
+
+                    macro_rules! accumulate_lane {
+                        ($lane:literal) => {{
+                            let valid_bit = (vgetq_lane_u8(valid_vec, $lane) as u64) >> 7;
+                            let alt_bit = (vgetq_lane_u8(alt_vec, $lane) as u64) >> 7;
+                            v_acc[$lane] |= bit & 0u64.wrapping_sub(valid_bit);
+                            a_acc[$lane] |= bit & 0u64.wrapping_sub(alt_bit);
+                        }};
+                    }
+
+                    accumulate_lane!(0);
+                    accumulate_lane!(1);
+                    accumulate_lane!(2);
+                    accumulate_lane!(3);
+                    accumulate_lane!(4);
+                    accumulate_lane!(5);
+                    accumulate_lane!(6);
+                    accumulate_lane!(7);
+                    accumulate_lane!(8);
+                    accumulate_lane!(9);
+                    accumulate_lane!(10);
+                    accumulate_lane!(11);
+                    accumulate_lane!(12);
+                    accumulate_lane!(13);
+                    accumulate_lane!(14);
+                    accumulate_lane!(15);
+
+                    if v + 1 < block_len {
+                        row_ptr = row_ptr.add(n_samples);
+                    }
+                }
+            }
+        } else {
+            for v in v0..v1 {
+                let bit = 1u64 << (v - v0);
+                let row = &calls[v * n_samples + s0..v * n_samples + s0 + slen];
+                for (k, &g) in row.iter().enumerate() {
+                    invalid |= g > 1;
+                    v_acc[k] |= bit & 0u64.wrapping_sub(u64::from(g >= 0));
+                    a_acc[k] |= bit & 0u64.wrapping_sub(u64::from(g == 1));
+                }
+            }
+        }
+
+        #[cfg(not(target_arch = "aarch64"))]
         for v in v0..v1 {
             let bit = 1u64 << (v - v0);
             let row = &calls[v * n_samples + s0..v * n_samples + s0 + slen];
             for (k, &g) in row.iter().enumerate() {
-                invalid |= u8::from(g > 1);
-                v_acc[k] |= bit * u64::from(g >= 0);
-                a_acc[k] |= bit * u64::from(g == 1);
+                invalid |= g > 1;
+                v_acc[k] |= bit & 0u64.wrapping_sub(u64::from(g >= 0));
+                a_acc[k] |= bit & 0u64.wrapping_sub(u64::from(g == 1));
             }
         }
-        if invalid != 0 {
+
+        if invalid {
             return Err(
                 "pseudohaploid_pmr expects binary pseudo-haploid calls in 0, 1, or <0".into(),
             );

@@ -51,18 +51,107 @@ const fn build_pgen_lut() -> [[i8; 4]; 256] {
 
 const PGEN_LUT: [[i8; 4]; 256] = build_pgen_lut();
 
+#[cfg(target_arch = "aarch64")]
+const PGEN_NEON_MAP: [u8; 16] = [0, 1, 2, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/// # Safety
+/// Caller must ensure at least 16 bytes are readable from `raw` and 64 bytes
+/// are writable at `out` (non-overlapping).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn decode_16_bytes_neon(raw: *const u8, out: *mut i8) {
+    use core::arch::aarch64::*;
+
+    // SAFETY: Caller guarantees `raw` has >= 16 readable bytes and `out` has >= 64 writable bytes;
+    // `PGEN_NEON_MAP` is a 16-byte static array. NEON is baseline on aarch64.
+    unsafe {
+        let packed = vld1q_u8(raw);
+        let mask = vdupq_n_u8(3);
+
+        let c0 = vandq_u8(packed, mask);
+        let c1 = vandq_u8(vshrq_n_u8(packed, 2), mask);
+        let c2 = vandq_u8(vshrq_n_u8(packed, 4), mask);
+        let c3 = vandq_u8(vshrq_n_u8(packed, 6), mask);
+
+        let map = vld1q_u8(PGEN_NEON_MAP.as_ptr());
+        let c0 = vqtbl1q_u8(map, c0);
+        let c1 = vqtbl1q_u8(map, c1);
+        let c2 = vqtbl1q_u8(map, c2);
+        let c3 = vqtbl1q_u8(map, c3);
+
+        let channels = uint8x16x4_t(c0, c1, c2, c3);
+        vst4q_u8(out.cast::<u8>(), channels);
+    }
+}
+
+/// NEON `vqtbl1q_u8` + `vst4q_u8` 64-dosage 2-bit row decoder
+/// (discovered with `ideavolve`, task `pgen_decode_2bit`).
 #[inline]
 fn decode_2bit_row(raw: &[u8], out: &mut [i8]) {
     let n = out.len();
-    let full = n / 4;
-    for (bi, &byte) in raw[..full].iter().enumerate() {
-        let base = bi * 4;
-        out[base..base + 4].copy_from_slice(&PGEN_LUT[byte as usize]);
+    assert!(
+        raw.len() >= n.div_ceil(4),
+        "pgen 2-bit row buffer too short"
+    );
+
+    #[cfg(target_arch = "aarch64")]
+    let vector_bytes = {
+        const BLOCK: usize = 256;
+        let bulk_bytes = (n / BLOCK) * BLOCK;
+        let blocks = bulk_bytes / BLOCK;
+        let vectors_per_block = BLOCK / 64;
+        let mut block = 0usize;
+
+        while block < blocks {
+            let block_start = block * BLOCK;
+            let mut vector = 0usize;
+
+            while vector < vectors_per_block {
+                let output_offset = block_start + vector * 64;
+                // SAFETY: `output_offset + 64 <= bulk_bytes <= n == out.len()`,
+                // and `(output_offset / 4) + 16 <= n / 4 <= raw.len()`.
+                unsafe {
+                    decode_16_bytes_neon(
+                        raw.as_ptr().add(output_offset / 4),
+                        out.as_mut_ptr().add(output_offset),
+                    );
+                }
+                vector += 1;
+            }
+
+            block += 1;
+        }
+
+        let mut offset = bulk_bytes;
+        while n - offset >= 64 {
+            // SAFETY: `offset + 64 <= n == out.len()` and `(offset / 4) + 16 <= n / 4 <= raw.len()`.
+            unsafe {
+                decode_16_bytes_neon(raw.as_ptr().add(offset / 4), out.as_mut_ptr().add(offset));
+            }
+            offset += 64;
+        }
+
+        offset
+    };
+
+    #[cfg(not(target_arch = "aarch64"))]
+    let vector_bytes = 0usize;
+
+    let remaining = n - vector_bytes;
+    let raw_start = vector_bytes / 4;
+    let full = remaining / 4;
+
+    for i in 0..full {
+        let vals = PGEN_LUT[raw[raw_start + i] as usize];
+        let base = vector_bytes + i * 4;
+        out[base..base + 4].copy_from_slice(&vals);
     }
-    let rem = n % 4;
-    if rem > 0 {
-        let vals = PGEN_LUT[raw[full] as usize];
-        out[full * 4..].copy_from_slice(&vals[..rem]);
+
+    let rem = remaining % 4;
+    if rem != 0 {
+        let vals = PGEN_LUT[raw[raw_start + full] as usize];
+        let start = vector_bytes + full * 4;
+        out[start..start + rem].copy_from_slice(&vals[..rem]);
     }
 }
 

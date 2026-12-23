@@ -686,6 +686,162 @@ fn ihh_scan_bitset(
     }
 }
 
+/// SWAR 64-bit multiply binary haplotype row packer
+/// (discovered with `ideavolve`, task `selection_pack_binary`).
+#[inline]
+fn pack_binary_row(row: &[i8], dst: &mut [u64]) -> bool {
+    let words = row.len().div_ceil(64);
+    assert!(
+        dst.len() >= words,
+        "binary packing destination buffer too short"
+    );
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        const INVALID_MASK: u64 = 0xfefefefefefefefe;
+        const PACK_MULTIPLIER: u64 = 0x0102040810204080;
+        const BLOCK: usize = 256;
+
+        let row_ptr = row.as_ptr().cast::<u8>();
+        let dst_ptr = dst.as_mut_ptr();
+        let mut h = 0usize;
+        let mut w = 0usize;
+
+        while row.len() - h >= BLOCK {
+            let mut invalid = 0u64;
+
+            for _ in 0..(BLOCK / 64) {
+                // SAFETY: `row.len() - h >= BLOCK >= 64` ensures all 8 unaligned u64 loads
+                // are in bounds, and `dst.len() >= words` ensures `dst_ptr.add(w)` is in bounds.
+                let b0 = u64::from_le(unsafe { row_ptr.add(h).cast::<u64>().read_unaligned() });
+                let b1 = u64::from_le(unsafe { row_ptr.add(h + 8).cast::<u64>().read_unaligned() });
+                let b2 =
+                    u64::from_le(unsafe { row_ptr.add(h + 16).cast::<u64>().read_unaligned() });
+                let b3 =
+                    u64::from_le(unsafe { row_ptr.add(h + 24).cast::<u64>().read_unaligned() });
+                let b4 =
+                    u64::from_le(unsafe { row_ptr.add(h + 32).cast::<u64>().read_unaligned() });
+                let b5 =
+                    u64::from_le(unsafe { row_ptr.add(h + 40).cast::<u64>().read_unaligned() });
+                let b6 =
+                    u64::from_le(unsafe { row_ptr.add(h + 48).cast::<u64>().read_unaligned() });
+                let b7 =
+                    u64::from_le(unsafe { row_ptr.add(h + 56).cast::<u64>().read_unaligned() });
+
+                invalid |= (b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7) & INVALID_MASK;
+
+                let packed = (b0.wrapping_mul(PACK_MULTIPLIER) >> 56)
+                    | ((b1.wrapping_mul(PACK_MULTIPLIER) >> 56) << 8)
+                    | ((b2.wrapping_mul(PACK_MULTIPLIER) >> 56) << 16)
+                    | ((b3.wrapping_mul(PACK_MULTIPLIER) >> 56) << 24)
+                    | ((b4.wrapping_mul(PACK_MULTIPLIER) >> 56) << 32)
+                    | ((b5.wrapping_mul(PACK_MULTIPLIER) >> 56) << 40)
+                    | ((b6.wrapping_mul(PACK_MULTIPLIER) >> 56) << 48)
+                    | ((b7.wrapping_mul(PACK_MULTIPLIER) >> 56) << 56);
+
+                // SAFETY: `w < words <= dst.len()`.
+                unsafe {
+                    dst_ptr.add(w).write(packed);
+                }
+
+                h += 64;
+                w += 1;
+            }
+
+            if invalid != 0 {
+                return false;
+            }
+        }
+
+        while row.len() - h >= 64 {
+            // SAFETY: Loop guard ensures `row[h..h + 64]` and `dst[w]` are in bounds.
+            let b0 = u64::from_le(unsafe { row_ptr.add(h).cast::<u64>().read_unaligned() });
+            let b1 = u64::from_le(unsafe { row_ptr.add(h + 8).cast::<u64>().read_unaligned() });
+            let b2 = u64::from_le(unsafe { row_ptr.add(h + 16).cast::<u64>().read_unaligned() });
+            let b3 = u64::from_le(unsafe { row_ptr.add(h + 24).cast::<u64>().read_unaligned() });
+            let b4 = u64::from_le(unsafe { row_ptr.add(h + 32).cast::<u64>().read_unaligned() });
+            let b5 = u64::from_le(unsafe { row_ptr.add(h + 40).cast::<u64>().read_unaligned() });
+            let b6 = u64::from_le(unsafe { row_ptr.add(h + 48).cast::<u64>().read_unaligned() });
+            let b7 = u64::from_le(unsafe { row_ptr.add(h + 56).cast::<u64>().read_unaligned() });
+
+            if ((b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7) & INVALID_MASK) != 0 {
+                return false;
+            }
+
+            let packed = (b0.wrapping_mul(PACK_MULTIPLIER) >> 56)
+                | ((b1.wrapping_mul(PACK_MULTIPLIER) >> 56) << 8)
+                | ((b2.wrapping_mul(PACK_MULTIPLIER) >> 56) << 16)
+                | ((b3.wrapping_mul(PACK_MULTIPLIER) >> 56) << 24)
+                | ((b4.wrapping_mul(PACK_MULTIPLIER) >> 56) << 32)
+                | ((b5.wrapping_mul(PACK_MULTIPLIER) >> 56) << 40)
+                | ((b6.wrapping_mul(PACK_MULTIPLIER) >> 56) << 48)
+                | ((b7.wrapping_mul(PACK_MULTIPLIER) >> 56) << 56);
+
+            // SAFETY: `w < words <= dst.len()`.
+            unsafe {
+                dst_ptr.add(w).write(packed);
+            }
+
+            h += 64;
+            w += 1;
+        }
+
+        if h < row.len() {
+            let count = row.len() - h;
+            let mut packed = 0u64;
+            let mut invalid = 0u64;
+            let mut offset = 0usize;
+
+            while count - offset >= 8 {
+                // SAFETY: `h + offset + 8 <= row.len()`.
+                let bytes =
+                    u64::from_le(unsafe { row_ptr.add(h + offset).cast::<u64>().read_unaligned() });
+                invalid |= bytes & INVALID_MASK;
+                packed |= (bytes.wrapping_mul(PACK_MULTIPLIER) >> 56) << offset;
+                offset += 8;
+            }
+
+            while offset < count {
+                // SAFETY: `h + offset < row.len()`.
+                let value = unsafe { *row_ptr.add(h + offset) };
+                if value > 1 {
+                    return false;
+                }
+                packed |= (value as u64) << offset;
+                offset += 1;
+            }
+
+            if invalid != 0 {
+                return false;
+            }
+
+            // SAFETY: `w == words - 1 < dst.len()`.
+            unsafe {
+                dst_ptr.add(w).write(packed);
+            }
+        }
+
+        true
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for word in &mut dst[..words] {
+            *word = 0;
+        }
+
+        for (h, &value) in row.iter().enumerate() {
+            if value == 1 {
+                dst[h / 64] |= 1u64 << (h % 64);
+            } else if value != 0 {
+                return false;
+            }
+        }
+
+        true
+    }
+}
+
 fn pack_binary(
     haplotypes: &[i8],
     n_variants: usize,
@@ -696,12 +852,8 @@ fn pack_binary(
     for r in 0..n_variants {
         let row = &haplotypes[r * n_haplotypes..(r + 1) * n_haplotypes];
         let dst = &mut out[r * words..(r + 1) * words];
-        for (h, &v) in row.iter().enumerate() {
-            if v == 1 {
-                dst[h / 64] |= 1u64 << (h % 64);
-            } else if v != 0 {
-                return None;
-            }
+        if !pack_binary_row(row, dst) {
+            return None;
         }
     }
     Some((out, words))

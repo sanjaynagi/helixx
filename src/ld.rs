@@ -805,6 +805,173 @@ impl DosageBitboards {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn pack_16_unchecked(
+    values: core::arch::aarch64::int8x16_t,
+    weights: core::arch::aarch64::uint8x16_t,
+) -> (u16, u16) {
+    use core::arch::aarch64::*;
+
+    // SAFETY: NEON is baseline on aarch64; inputs are register values.
+    unsafe {
+        let one = vdupq_n_s8(1);
+        let two = vdupq_n_s8(2);
+
+        let bits1 = vandq_u8(vceqq_s8(values, one), weights);
+        let bits2 = vandq_u8(vceqq_s8(values, two), weights);
+
+        let low1 = vaddv_u8(vget_low_u8(bits1)) as u16;
+        let high1 = vaddv_u8(vget_high_u8(bits1)) as u16;
+        let low2 = vaddv_u8(vget_low_u8(bits2)) as u16;
+        let high2 = vaddv_u8(vget_high_u8(bits2)) as u16;
+
+        (low1 | (high1 << 8), low2 | (high2 << 8))
+    }
+}
+
+/// # Safety
+/// Caller must ensure at least 64 `i8` values are readable from `ptr`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn pack_64_complete_neon(ptr: *const i8) -> Option<[u64; 2]> {
+    use core::arch::aarch64::*;
+
+    const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+
+    // SAFETY: `WEIGHTS` is 16 bytes; caller guarantees `ptr` has >= 64 readable bytes.
+    // NEON is baseline on aarch64.
+    unsafe {
+        let weights = vld1q_u8(WEIGHTS.as_ptr());
+        let v0 = vld1q_s8(ptr);
+        let v1 = vld1q_s8(ptr.add(16));
+        let v2 = vld1q_s8(ptr.add(32));
+        let v3 = vld1q_s8(ptr.add(48));
+
+        // Unsigned max > 2 simultaneously rejects negative (missing) and > 2 values.
+        let max01 = vmaxq_u8(vreinterpretq_u8_s8(v0), vreinterpretq_u8_s8(v1));
+        let max23 = vmaxq_u8(vreinterpretq_u8_s8(v2), vreinterpretq_u8_s8(v3));
+        if vmaxvq_u8(vmaxq_u8(max01, max23)) > 2 {
+            return None;
+        }
+
+        let p0 = pack_16_unchecked(v0, weights);
+        let p1 = pack_16_unchecked(v1, weights);
+        let p2 = pack_16_unchecked(v2, weights);
+        let p3 = pack_16_unchecked(v3, weights);
+
+        Some([
+            (p0.0 as u64) | ((p1.0 as u64) << 16) | ((p2.0 as u64) << 32) | ((p3.0 as u64) << 48),
+            (p0.1 as u64) | ((p1.1 as u64) << 16) | ((p2.1 as u64) << 32) | ((p3.1 as u64) << 48),
+        ])
+    }
+}
+
+/// # Safety
+/// Caller must ensure at least 16 `i8` values are readable from `ptr`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn pack_16_checked_neon(ptr: *const i8) -> Option<(u16, u16)> {
+    use core::arch::aarch64::*;
+
+    const WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+
+    // SAFETY: Caller guarantees `ptr` has >= 16 readable bytes; `WEIGHTS` is 16 bytes.
+    // NEON is baseline on aarch64.
+    unsafe {
+        let values = vld1q_s8(ptr);
+        if vmaxvq_u8(vreinterpretq_u8_s8(values)) > 2 {
+            return None;
+        }
+
+        Some(pack_16_unchecked(values, vld1q_u8(WEIGHTS.as_ptr())))
+    }
+}
+
+/// NEON bit-weight `vaddv_u8` complete-case 2-word row packer
+/// (discovered with `ideavolve`, task `ld_pack_complete_2word`).
+#[inline]
+fn pack_complete_row_2word(row: &[i8], dst: &mut [[u64; 2]]) -> bool {
+    let words = row.len().div_ceil(64);
+    assert!(
+        dst.len() >= words,
+        "2-word bitboard destination slice too short"
+    );
+
+    let mut base = 0usize;
+    let mut wi = 0usize;
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        while row.len() - base >= 64 {
+            // SAFETY: Loop guard ensures `row[base..base + 64]` is in bounds.
+            let packed = match unsafe { pack_64_complete_neon(row.as_ptr().add(base)) } {
+                Some(packed) => packed,
+                None => return false,
+            };
+            dst[wi] = packed;
+            base += 64;
+            wi += 1;
+        }
+
+        if row.len() - base >= 16 {
+            // SAFETY: Guard ensures `row[base..base + 16]` is in bounds.
+            let packed = match unsafe { pack_16_checked_neon(row.as_ptr().add(base)) } {
+                Some(packed) => packed,
+                None => return false,
+            };
+
+            let mut h1 = packed.0 as u64;
+            let mut h2 = packed.1 as u64;
+            base += 16;
+
+            while base < row.len() {
+                let g = row[base];
+                if !(0..=2).contains(&g) {
+                    return false;
+                }
+                let bit = 1u64 << (base & 63);
+                if g == 1 {
+                    h1 |= bit;
+                } else if g == 2 {
+                    h2 |= bit;
+                }
+                base += 1;
+            }
+
+            dst[wi] = [h1, h2];
+            return true;
+        }
+    }
+
+    while base < row.len() {
+        let end = core::cmp::min(base + 64, row.len());
+        let mut h1 = 0u64;
+        let mut h2 = 0u64;
+        let mut pos = base;
+
+        while pos < end {
+            let g = row[pos];
+            if !(0..=2).contains(&g) {
+                return false;
+            }
+            let bit = 1u64 << (pos - base);
+            if g == 1 {
+                h1 |= bit;
+            } else if g == 2 {
+                h2 |= bit;
+            }
+            pos += 1;
+        }
+
+        dst[wi] = [h1, h2];
+        wi += 1;
+        base = end;
+    }
+
+    true
+}
+
 #[inline]
 fn pack_complete_2word(
     dosages: &[i8],
@@ -816,18 +983,8 @@ fn pack_complete_2word(
     for v in 0..n_variants {
         let row = &dosages[v * n_samples..(v + 1) * n_samples];
         let dst = &mut data[v * words..(v + 1) * words];
-        for (wi, chunk) in row.chunks(64).enumerate() {
-            let mut h1 = 0u64;
-            let mut h2 = 0u64;
-            for (bit_i, &g) in chunk.iter().enumerate() {
-                if !(0..=2).contains(&g) {
-                    return None;
-                }
-                let bit = 1u64 << bit_i;
-                h1 |= bit * u64::from(g == 1);
-                h2 |= bit * u64::from(g == 2);
-            }
-            dst[wi] = [h1, h2];
+        if !pack_complete_row_2word(row, dst) {
+            return None;
         }
     }
     Some(data)
@@ -1641,6 +1798,96 @@ unsafe fn phased_n11_complete_popcnt(a: &[u64], b: &[u64]) -> u64 {
     n11
 }
 
+/// NEON `vcntq_u8` + `vpadalq_u8` missing-data phased haplotype counter
+/// (discovered with `ideavolve`, task `ld_phased_missing`).
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+fn phased_counts_missing_neon(
+    ai: &[u64],
+    vi: &[u64],
+    aj: &[u64],
+    vj: &[u64],
+) -> (u64, u64, u64, u64) {
+    use core::arch::aarch64::*;
+
+    const BLOCK: usize = 128;
+
+    let len = ai.len();
+    assert!(
+        vi.len() >= len && aj.len() >= len && vj.len() >= len,
+        "haplotype bitboard slice length mismatch"
+    );
+    let mut n = 0u64;
+    let mut ci = 0u64;
+    let mut cj = 0u64;
+    let mut n11 = 0u64;
+    let mut i = 0usize;
+
+    // SAFETY: `assert!` guarantees all four slices have length >= `len`, so every
+    // `i..i + 2` vector load is in bounds. Each `vpadalq_u8` adds at most 2 * 8 = 16
+    // per `u16` lane; over `BLOCK = 128` pairs the lane sum is <= 2048 << u16::MAX.
+    unsafe {
+        while len - i >= 2 {
+            let mut acc_n = vdupq_n_u16(0);
+            let mut acc_ci = vdupq_n_u16(0);
+            let mut acc_cj = vdupq_n_u16(0);
+            let mut acc_n11 = vdupq_n_u16(0);
+            let mut pairs = core::cmp::min(BLOCK, (len - i) / 2);
+
+            macro_rules! process_pair {
+                () => {{
+                    let a0 = vld1q_u64(ai.as_ptr().add(i));
+                    let v0 = vld1q_u64(vi.as_ptr().add(i));
+                    let a1 = vld1q_u64(aj.as_ptr().add(i));
+                    let v1 = vld1q_u64(vj.as_ptr().add(i));
+
+                    let both = vandq_u64(v0, v1);
+                    let x = vandq_u64(a0, both);
+                    let y = vandq_u64(a1, both);
+
+                    acc_n = vpadalq_u8(acc_n, vcntq_u8(vreinterpretq_u8_u64(both)));
+                    acc_ci = vpadalq_u8(acc_ci, vcntq_u8(vreinterpretq_u8_u64(x)));
+                    acc_cj = vpadalq_u8(acc_cj, vcntq_u8(vreinterpretq_u8_u64(y)));
+                    acc_n11 = vpadalq_u8(acc_n11, vcntq_u8(vreinterpretq_u8_u64(vandq_u64(x, y))));
+
+                    i += 2;
+                }};
+            }
+
+            while pairs >= 4 {
+                process_pair!();
+                process_pair!();
+                process_pair!();
+                process_pair!();
+                pairs -= 4;
+            }
+
+            while pairs != 0 {
+                process_pair!();
+                pairs -= 1;
+            }
+
+            n = n.wrapping_add(vaddlvq_u16(acc_n) as u64);
+            ci = ci.wrapping_add(vaddlvq_u16(acc_ci) as u64);
+            cj = cj.wrapping_add(vaddlvq_u16(acc_cj) as u64);
+            n11 = n11.wrapping_add(vaddlvq_u16(acc_n11) as u64);
+        }
+    }
+
+    if i < len {
+        let both = vi[i] & vj[i];
+        let x = ai[i] & both;
+        let y = aj[i] & both;
+
+        n = n.wrapping_add(both.count_ones() as u64);
+        ci = ci.wrapping_add(x.count_ones() as u64);
+        cj = cj.wrapping_add(y.count_ones() as u64);
+        n11 = n11.wrapping_add((x & y).count_ones() as u64);
+    }
+
+    (n, ci, cj, n11)
+}
+
 /// # Safety
 /// Caller must verify `is_x86_feature_detected!("popcnt")`.
 #[cfg(target_arch = "x86_64")]
@@ -1850,7 +2097,12 @@ impl HaplotypeBitboards {
                 }
                 (n, ci, cj, n11)
             };
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            let (n, ci, cj, n11) = phased_counts_missing_neon(ai, vi, aj, vj);
+            #[cfg(not(any(
+                target_arch = "x86_64",
+                all(target_arch = "aarch64", target_feature = "neon")
+            )))]
             let (n, ci, cj, n11) = {
                 let (mut n, mut ci, mut cj, mut n11) = (0u64, 0u64, 0u64, 0u64);
                 for (((&a0, &v0), &a1), &v1) in ai.iter().zip(vi).zip(aj).zip(vj) {
