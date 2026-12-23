@@ -484,7 +484,7 @@ fn py_get_progress<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
 /// Compute the unfolded site frequency spectrum from derived allele counts `dac`.
 ///
 /// Optionally pads or validates the spectrum to chromosome count `n`.
-/// Reference semantics: `scikit-allel` (`10.5281/zenodo.597309`).
+/// Reference semantics: `scikit-allel` `allel.sfs` (`10.5281/zenodo.597309`).
 #[pyfunction]
 #[pyo3(name = "sfs", signature = (dac, n=None))]
 fn py_sfs<'py>(
@@ -498,7 +498,7 @@ fn py_sfs<'py>(
 
 /// Compute the folded site frequency spectrum from a biallelic allele-count array `ac` of shape `(n_variants, 2)`.
 ///
-/// Reference semantics: `scikit-allel` (`10.5281/zenodo.597309`).
+/// Reference semantics: `scikit-allel` `allel.sfs_folded` (`10.5281/zenodo.597309`).
 #[pyfunction]
 #[pyo3(name = "sfs_folded", signature = (ac, n=None))]
 fn py_sfs_folded<'py>(
@@ -512,7 +512,7 @@ fn py_sfs_folded<'py>(
 
 /// Compute the 2D folded joint site frequency spectrum for two biallelic allele-count arrays `ac1`, `ac2`.
 ///
-/// Reference semantics: `scikit-allel` (`10.5281/zenodo.597309`).
+/// Reference semantics: `scikit-allel` `allel.joint_sfs_folded` (`10.5281/zenodo.597309`).
 #[pyfunction]
 #[pyo3(name = "joint_sfs_folded", signature = (ac1, ac2, n1=None, n2=None))]
 fn py_joint_sfs_folded<'py>(
@@ -530,7 +530,7 @@ fn py_joint_sfs_folded<'py>(
 /// Compute Watterson's theta estimator over `[start, stop]` from positions `pos` and allele counts `ac`.
 ///
 /// Citation: Watterson (1975), "On the number of segregating sites in genetical models without recombination", DOI: `10.1016/0040-5809(75)90020-9`.
-/// Reference semantics: `scikit-allel`.
+/// Reference semantics: `scikit-allel` `allel.watterson_theta` (`10.5281/zenodo.597309`).
 #[pyfunction]
 #[pyo3(name = "watterson_theta")]
 fn py_watterson_theta(
@@ -552,7 +552,7 @@ fn py_watterson_theta(
 /// Compute Tajima's D statistic from allele counts `ac` (requiring at least `min_sites` segregating sites).
 ///
 /// Citation: Tajima (1989), "Statistical method for testing the neutral mutation hypothesis by DNA polymorphism", DOI: `10.1093/genetics/123.3.585`.
-/// Reference semantics: `scikit-allel` (`10.5281/zenodo.597309`).
+/// Reference semantics: `scikit-allel` `allel.tajima_d` (`10.5281/zenodo.597309`).
 #[pyfunction]
 #[pyo3(name = "tajima_d", signature = (ac, min_sites=3))]
 fn py_tajima_d(ac: PyReadonlyArray2<'_, u64>, min_sites: usize) -> PyResult<f64> {
@@ -562,7 +562,7 @@ fn py_tajima_d(ac: PyReadonlyArray2<'_, u64>, min_sites: usize) -> PyResult<f64>
 /// Compute Tajima's D in sliding variant-count windows of `size` and `step` across allele counts `ac`.
 ///
 /// Citation: Tajima (1989), "Statistical method for testing the neutral mutation hypothesis by DNA polymorphism", DOI: `10.1093/genetics/123.3.585`.
-/// Reference semantics: `scikit-allel` (`10.5281/zenodo.597309`).
+/// Reference semantics: `scikit-allel` `allel.moving_tajima_d` (`10.5281/zenodo.597309`).
 #[pyfunction]
 #[pyo3(name = "windowed_tajima_d", signature = (ac, size, step, min_sites=3))]
 fn py_windowed_tajima_d<'py>(
@@ -581,7 +581,7 @@ fn py_windowed_tajima_d<'py>(
 
 /// Compute per-variant observed heterozygosity from genotype calls `g` of shape `(n_variants, n_samples, ploidy)`.
 ///
-/// Reference semantics: `scikit-allel` (`10.5281/zenodo.597309`).
+/// Reference semantics: `scikit-allel` `allel.GenotypeArray.to_n_alt` / `allel.heterozygosity_observed` (`10.5281/zenodo.597309`).
 #[pyfunction]
 #[pyo3(name = "observed_heterozygosity")]
 fn py_observed_heterozygosity<'py>(
@@ -595,7 +595,7 @@ fn py_observed_heterozygosity<'py>(
 
 /// Compute per-variant inbreeding coefficient (F) from genotype calls `g` of shape `(n_variants, n_samples, ploidy)`.
 ///
-/// Reference semantics: `scikit-allel` (`10.5281/zenodo.597309`).
+/// Reference semantics: `scikit-allel` `allel.inbreeding_coefficient` (`10.5281/zenodo.597309`).
 #[pyfunction]
 #[pyo3(name = "inbreeding_coefficient")]
 fn py_inbreeding_coefficient<'py>(
@@ -619,7 +619,7 @@ fn py_hwe_exact_test(obs_hets: u64, obs_hom1: u64, obs_hom2: u64) -> f64 {
 /// Compute Weir & Cockerham (1984) FST variance components `(a, b, c)` per variant and allele from diploid genotype calls `g`.
 ///
 /// Citation: Weir & Cockerham (1984), "Estimating F-statistics for the analysis of population structure", DOI: `10.1111/j.1558-5646.1984.tb05657.x`.
-/// Reference semantics: `scikit-allel` (`10.5281/zenodo.597309`).
+/// Reference semantics: `scikit-allel` `allel.weir_cockerham_fst` (`10.5281/zenodo.597309`).
 #[pyfunction]
 #[pyo3(name = "weir_cockerham_fst")]
 #[allow(clippy::type_complexity)]
@@ -658,7 +658,7 @@ fn py_weir_cockerham_fst<'py>(
 /// Compute condensed pairwise Rogers-Huff LD correlation `r` from unphased genotype dosages `gn` of shape `(n_variants, n_samples)`.
 ///
 /// Citation: Rogers & Huff (2009), "Linkage disequilibrium between loci with unknown phase", DOI: `10.1534/genetics.108.093153`.
-/// Reference semantics: `scikit-allel` (`10.5281/zenodo.597309`) / `PLINK 2` (`10.1186/s13742-015-0047-8`).
+/// Reference semantics: `scikit-allel` `allel.rogers_huff_r` (`10.5281/zenodo.597309`).
 #[pyfunction]
 #[pyo3(name = "rogers_huff_r")]
 fn py_rogers_huff_r<'py>(
@@ -674,7 +674,7 @@ fn py_rogers_huff_r<'py>(
 /// Prune variants in linkage disequilibrium using sliding windows of Rogers-Huff `r^2`, returning a boolean keep mask.
 ///
 /// Citation: Rogers & Huff (2009), "Linkage disequilibrium between loci with unknown phase", DOI: `10.1534/genetics.108.093153`.
-/// Reference semantics: `scikit-allel` (`10.5281/zenodo.597309`) / `PLINK 2` (`10.1186/s13742-015-0047-8`).
+/// Reference semantics: `scikit-allel` `allel.locate_unlinked` (`10.5281/zenodo.597309`) / `PLINK 2` `--indep-pairwise` (`10.1186/s13742-015-0047-8`).
 #[pyfunction]
 #[pyo3(name = "ld_prune", signature = (gn, size=100, step=20, threshold=0.1))]
 fn py_ld_prune<'py>(
@@ -697,7 +697,7 @@ fn py_ld_prune<'py>(
 /// Compute Garud's haplotype homozygosity statistics `(H1, H12, H123, H2/H1)` in sliding windows over haplotypes `h`.
 ///
 /// Citation: Garud et al. (2015), "Recent selective sweeps in North American Drosophila melanogaster show signatures of soft sweeps", DOI: `10.1371/journal.pgen.1005004`.
-/// Reference semantics: `scikit-allel` (`10.5281/zenodo.597309`).
+/// Reference semantics: `scikit-allel` `allel.moving_garud_h` (`10.5281/zenodo.597309`).
 #[pyfunction]
 #[pyo3(name = "windowed_garud_h")]
 fn py_windowed_garud_h<'py>(
@@ -722,7 +722,7 @@ fn py_windowed_garud_h<'py>(
 /// Compute unphased multilocus genotype equivalents of Garud's statistics `(G1, G12, G123, G2/G1)` in sliding windows over dosages `gn`.
 ///
 /// Citation: Garud et al. (2015), "Recent selective sweeps in North American Drosophila melanogaster show signatures of soft sweeps", DOI: `10.1371/journal.pgen.1005004`.
-/// Reference semantics: `scikit-allel` (`10.5281/zenodo.597309`).
+/// Reference semantics: `scikit-allel` `allel.moving_garud_h` (`10.5281/zenodo.597309`, extended to unphased genotypes).
 #[pyfunction]
 #[pyo3(name = "windowed_garud_g")]
 fn py_windowed_garud_g<'py>(
@@ -747,7 +747,7 @@ fn py_windowed_garud_g<'py>(
 /// Compute Population Branch Statistic (PBS) in sliding windows for three allele-count arrays `(ac1, ac2, ac3)`.
 ///
 /// Citation: Yi et al. (2010), "Sequencing of 50 human exomes reveals adaptation to high altitude", DOI: `10.1126/science.1190371`.
-/// Reference semantics: `scikit-allel` (`10.5281/zenodo.597309`).
+/// Reference semantics: `scikit-allel` `allel.pbs` (`10.5281/zenodo.597309`).
 #[pyfunction]
 #[pyo3(name = "pbs", signature = (ac1, ac2, ac3, window_size, step, normed=true))]
 fn py_pbs<'py>(
@@ -774,7 +774,7 @@ fn py_pbs<'py>(
 /// Compute extended haplotype homozygosity (EHH) decay along a haplotype matrix `h` of shape `(n_variants, n_haps)`.
 ///
 /// Citation: Sabeti et al. (2007), "Genome-wide detection and characterization of positive selection in human populations", DOI: `10.1038/nature06250`.
-/// Reference semantics: `scikit-allel` (`10.5281/zenodo.597309`).
+/// Reference semantics: `scikit-allel` `allel.ehh_decay` (`10.5281/zenodo.597309`).
 #[pyfunction]
 #[pyo3(name = "ehh_decay", signature = (h, truncate=false))]
 fn py_ehh_decay<'py>(
@@ -790,7 +790,7 @@ fn py_ehh_decay<'py>(
 /// Compute unstandardized cross-population EHH (XP-EHH) comparing haplotypes `h1` and `h2` at genomic positions `pos`.
 ///
 /// Citation: Sabeti et al. (2007), "Genome-wide detection and characterization of positive selection in human populations", DOI: `10.1038/nature06250`.
-/// Reference semantics: `scikit-allel` (`10.5281/zenodo.597309`).
+/// Reference semantics: `scikit-allel` `allel.xpehh` (`10.5281/zenodo.597309`).
 #[pyfunction]
 #[pyo3(name = "xpehh", signature = (h1, h2, pos, min_ehh=0.05, include_edges=false, gap_scale=20000.0, max_gap=200000.0))]
 #[allow(clippy::too_many_arguments)]
@@ -831,7 +831,7 @@ fn py_xpehh<'py>(
 /// Compute unstandardized integrated haplotype score (iHS) from haplotypes `h` at genomic positions `pos`.
 ///
 /// Citation: Voight et al. (2006), "A map of recent positive selection in the human genome", DOI: `10.1371/journal.pbio.0040072`.
-/// Reference semantics: `scikit-allel` (`10.5281/zenodo.597309`).
+/// Reference semantics: `scikit-allel` `allel.ihs` (`10.5281/zenodo.597309`).
 #[pyfunction]
 #[pyo3(name = "ihs", signature = (h, pos, min_maf=0.05, min_ehh=0.05, include_edges=false, gap_scale=20000.0, max_gap=200000.0))]
 #[allow(clippy::too_many_arguments)]
@@ -863,7 +863,7 @@ fn py_ihs<'py>(
 /// Compute unstandardized number of segregating sites by length (nSL) from haplotypes `h` of shape `(n_variants, n_haps)`.
 ///
 /// Citation: Ferrer-Admetlla et al. (2014), "On detecting incomplete soft or hard selective sweeps using haplotype structure", DOI: `10.1093/molbev/msu077`.
-/// Reference semantics: `scikit-allel` (`10.5281/zenodo.597309`).
+/// Reference semantics: `scikit-allel` `allel.nsl` (`10.5281/zenodo.597309`).
 #[pyfunction]
 #[pyo3(name = "nsl")]
 fn py_nsl<'py>(
@@ -879,7 +879,7 @@ fn py_nsl<'py>(
 /// Compute unstandardized cross-population nSL (XP-nSL) comparing haplotypes `h1` and `h2`.
 ///
 /// Citation: Ferrer-Admetlla et al. (2014), "On detecting incomplete soft or hard selective sweeps using haplotype structure", DOI: `10.1093/molbev/msu077`.
-/// Reference semantics: `scikit-allel` (`10.5281/zenodo.597309`).
+/// Reference semantics: `scikit-allel` `allel.xpnsl` (`10.5281/zenodo.597309`).
 #[pyfunction]
 #[pyo3(name = "xpnsl")]
 fn py_xpnsl<'py>(
@@ -902,7 +902,7 @@ fn py_xpnsl<'py>(
 
 /// Run PCA with Patterson scaling on genotype matrix `gn`, returning `(coords, explained_variance_ratio, components)`.
 ///
-/// Reference semantics: `scikit-allel` (`10.5281/zenodo.597309`).
+/// Reference semantics: `scikit-allel` `allel.pca` (`10.5281/zenodo.597309`).
 #[pyfunction]
 #[pyo3(name = "pca", signature = (gn, n_components=10, ploidy=2.0))]
 #[allow(clippy::type_complexity)]
@@ -932,7 +932,7 @@ fn py_pca<'py>(
 
 /// Compute condensed pairwise distances between columns (samples) of matrix `x` using `metric` (`cityblock`, `euclidean`, `sqeuclidean`, or `hamming`).
 ///
-/// Reference semantics: `scikit-allel` (`10.5281/zenodo.597309`).
+/// Reference semantics: `scikit-allel` `allel.pairwise_distance` (`10.5281/zenodo.597309`).
 #[pyfunction]
 #[pyo3(name = "pairwise_distance", signature = (x, metric="cityblock"))]
 fn py_pairwise_distance<'py>(
@@ -956,7 +956,7 @@ fn py_pairwise_distance<'py>(
 /// Compute the genomic relationship matrix (GRM) from dosages `gn` of shape `(n_variants, n_samples)` using `"vanraden"` or `"yang"`.
 ///
 /// Citation: VanRaden (2008), "Efficient methods to compute genomic predictions", DOI: `10.3168/jds.2007-0980`.
-/// Reference semantics: `PLINK 2` (`10.1186/s13742-015-0047-8`).
+/// Reference semantics: `PLINK 2` `--make-rel` (`10.1186/s13742-015-0047-8`).
 #[pyfunction]
 #[pyo3(name = "grm", signature = (gn, method="vanraden"))]
 fn py_grm<'py>(
@@ -982,7 +982,7 @@ fn py_grm<'py>(
 /// Compute condensed pairwise KING-robust kinship coefficients from genotype dosages `gn` of shape `(n_variants, n_samples)`.
 ///
 /// Citation: Manichaikul et al. (2010), "Robust relationship inference in genome-wide association studies", DOI: `10.1093/bioinformatics/btq559`.
-/// Reference semantics: `PLINK 2` (`10.1186/s13742-015-0047-8`).
+/// Reference semantics: `PLINK 2` `--make-king-table` (`10.1186/s13742-015-0047-8`).
 #[pyfunction]
 #[pyo3(name = "king_kinship")]
 fn py_king_kinship<'py>(
@@ -1064,7 +1064,7 @@ fn py_find_ibd<'py>(
 /// Compute per-site Patterson f2 statistic between allele-count arrays `aca` and `acb`.
 ///
 /// Citation: Patterson et al. (2012), "Ancient admixture in human history", DOI: `10.1534/genetics.112.145037`.
-/// Reference semantics: `scikit-allel` / ADMIXTOOLS.
+/// Reference semantics: `scikit-allel` `allel.patterson_f2` (`10.5281/zenodo.597309`).
 #[pyfunction]
 #[pyo3(name = "patterson_f2")]
 fn py_patterson_f2<'py>(
@@ -1080,7 +1080,7 @@ fn py_patterson_f2<'py>(
 /// Compute block-jackknife average Patterson f3(C; A, B) returning `(estimate, standard_error, z_score)`.
 ///
 /// Citation: Patterson et al. (2012), "Ancient admixture in human history", DOI: `10.1534/genetics.112.145037`.
-/// Reference semantics: `scikit-allel` / ADMIXTOOLS.
+/// Reference semantics: `scikit-allel` `allel.average_patterson_f3` (`10.5281/zenodo.597309`).
 #[pyfunction]
 #[pyo3(name = "average_patterson_f3", signature = (acc, aca, acb, blen, normed=true))]
 fn py_average_patterson_f3(
@@ -1104,7 +1104,7 @@ fn py_average_patterson_f3(
 /// Compute block-jackknife average Patterson D(A, B; C, D) returning `(estimate, standard_error, z_score)`.
 ///
 /// Citation: Patterson et al. (2012), "Ancient admixture in human history", DOI: `10.1534/genetics.112.145037`.
-/// Reference semantics: `scikit-allel` / ADMIXTOOLS.
+/// Reference semantics: `scikit-allel` `allel.average_patterson_d` (`10.5281/zenodo.597309`).
 #[pyfunction]
 #[pyo3(name = "average_patterson_d")]
 fn py_average_patterson_d(
@@ -1180,7 +1180,7 @@ fn dosages_to_pytuple<'py>(
 /// Stream a dataset over genomic windows and compute per-window pi, dxy, and Hudson's FST between `pop_a` and `pop_b`.
 ///
 /// Citation: Hudson, Slatkin & Maddison (1992), "Estimation of levels of gene flow from DNA sequence data", DOI: `10.1093/genetics/132.2.583`.
-/// Reference semantics: `scikit-allel` (`10.5281/zenodo.597309`).
+/// Reference semantics: `scikit-allel` `allel.windowed_diversity`, `allel.windowed_divergence`, `allel.windowed_hudson_fst` (`10.5281/zenodo.597309`).
 #[pyfunction]
 #[pyo3(name = "scan_windows", signature = (path, contig, start, end, width, pop_a, pop_b, pass_only=true, workers=4))]
 #[allow(clippy::too_many_arguments)]
@@ -1395,7 +1395,7 @@ fn py_plink_qc_scan<'py>(
 /// Stream a PLINK 1 `.bed`/`.bim`/`.fam` region over genomic windows and compute pi, dxy, and Hudson's FST.
 ///
 /// Citations: Hudson, Slatkin & Maddison (1992), "Estimation of levels of gene flow from DNA sequence data", DOI: `10.1093/genetics/132.2.583`; Chang et al. (2015), "Second-generation PLINK: rising to the challenge of larger and richer datasets", DOI: `10.1186/s13742-015-0047-8`.
-/// Reference semantics: `scikit-allel` (`10.5281/zenodo.597309`).
+/// Reference semantics: `scikit-allel` `allel.windowed_diversity`, `allel.windowed_divergence`, `allel.windowed_hudson_fst` (`10.5281/zenodo.597309`).
 #[pyfunction]
 #[pyo3(name = "plink_scan_windows", signature = (path, contig, start, end, width, pop_a, pop_b, count_a1=true))]
 #[allow(clippy::too_many_arguments)]
@@ -1523,7 +1523,7 @@ fn py_vcf_qc_scan<'py>(
 /// Stream a VCF or VCF.GZ region over genomic windows and compute pi, dxy, and Hudson's FST between `pop_a` and `pop_b`.
 ///
 /// Citation: Hudson, Slatkin & Maddison (1992), "Estimation of levels of gene flow from DNA sequence data", DOI: `10.1093/genetics/132.2.583`.
-/// Reference semantics: `scikit-allel` (`10.5281/zenodo.597309`).
+/// Reference semantics: `scikit-allel` `allel.windowed_diversity`, `allel.windowed_divergence`, `allel.windowed_hudson_fst` (`10.5281/zenodo.597309`).
 #[pyfunction]
 #[pyo3(name = "vcf_scan_windows", signature = (path, contig, start, end, width, pop_a, pop_b, pass_only=true, skip_non_snps=false))]
 #[allow(clippy::too_many_arguments)]
@@ -1594,7 +1594,7 @@ fn py_fu_li_f(dac: PyReadonlyArray1<'_, u64>, n: usize) -> PyResult<f64> {
 /// Compute Watterson's theta in fixed-width genomic windows over `[start, end)`, returning a list of `(win_start, win_end, theta)`.
 ///
 /// Citation: Watterson (1975), "On the number of segregating sites in genetical models without recombination", DOI: `10.1016/0040-5809(75)90020-9`.
-/// Reference semantics: `scikit-allel`.
+/// Reference semantics: `scikit-allel` `allel.windowed_watterson_theta` (`10.5281/zenodo.597309`).
 #[pyfunction]
 #[pyo3(name = "windowed_watterson_theta")]
 fn py_windowed_watterson_theta<'py>(
@@ -1619,7 +1619,7 @@ fn py_windowed_watterson_theta<'py>(
 /// Compute Weir & Cockerham (1984) FST in fixed-width genomic windows over `[start, end)`, returning `(win_start, win_end, fst)`.
 ///
 /// Citation: Weir & Cockerham (1984), "Estimating F-statistics for the analysis of population structure", DOI: `10.1111/j.1558-5646.1984.tb05657.x`.
-/// Reference semantics: `scikit-allel` (`10.5281/zenodo.597309`).
+/// Reference semantics: `scikit-allel` `allel.windowed_weir_cockerham_fst` (`10.5281/zenodo.597309`).
 #[pyfunction]
 #[pyo3(name = "windowed_weir_cockerham_fst", signature = (calls, subpops, max_allele, pos, start, end, width))]
 #[allow(clippy::too_many_arguments)]
@@ -1662,7 +1662,7 @@ fn py_windowed_weir_cockerham_fst<'py>(
 /// Compute condensed pairwise Hudson's FST between all pairs of population allele-count arrays.
 ///
 /// Citation: Hudson, Slatkin & Maddison (1992), "Estimation of levels of gene flow from DNA sequence data", DOI: `10.1093/genetics/132.2.583`.
-/// Reference semantics: `scikit-allel` (`10.5281/zenodo.597309`).
+/// Reference semantics: `scikit-allel` `allel.hudson_fst` (`10.5281/zenodo.597309`).
 #[pyfunction]
 #[pyo3(name = "all_pairs_fst")]
 fn py_all_pairs_fst<'py>(
@@ -1680,7 +1680,7 @@ fn py_all_pairs_fst<'py>(
 
 /// Detect runs of homozygosity (ROH) for a single sample using a Poisson HMM, returning `(segments, froh)`.
 ///
-/// Reference semantics: `scikit-allel` (`10.5281/zenodo.597309`).
+/// Reference semantics: `scikit-allel` `allel.roh_mhmm` (`10.5281/zenodo.597309`).
 #[pyfunction]
 #[pyo3(name = "find_roh", signature = (dosages, pos, phet_roh=0.001, phet_nonroh=None, transition=1e-6, min_roh=0, contig_size=None))]
 #[allow(clippy::too_many_arguments)]
@@ -1725,7 +1725,7 @@ fn py_find_roh<'py>(
 /// Estimate ancestry-adjusted kinship and IBD sharing `(phi, k0, k2)` via PC-Relate from dosages and top PCs.
 ///
 /// Citation: Conomos et al. (2016), "Model-free estimation of recent genetic relatedness", DOI: `10.1016/j.ajhg.2015.11.022`.
-/// Reference semantics: `sgkit` / GENESIS.
+/// Reference semantics: `sgkit` `pc_relate` / GENESIS `pcrelate`.
 #[pyfunction]
 #[pyo3(name = "pc_relate", signature = (dosages, pcs, maf_thresh=0.01))]
 #[allow(clippy::type_complexity)]
@@ -1851,7 +1851,7 @@ fn py_bcf_qc_scan<'py>(
 /// Stream a BCF region over genomic windows and compute pi, dxy, and Hudson's FST between `pop_a` and `pop_b`.
 ///
 /// Citation: Hudson, Slatkin & Maddison (1992), "Estimation of levels of gene flow from DNA sequence data", DOI: `10.1093/genetics/132.2.583`.
-/// Reference semantics: `scikit-allel` (`10.5281/zenodo.597309`).
+/// Reference semantics: `scikit-allel` `allel.windowed_diversity`, `allel.windowed_divergence`, `allel.windowed_hudson_fst` (`10.5281/zenodo.597309`).
 #[pyfunction]
 #[pyo3(name = "bcf_scan_windows", signature = (path, contig, start, end, width, pop_a, pop_b, pass_only=true, skip_non_snps=false))]
 #[allow(clippy::too_many_arguments)]
@@ -1908,7 +1908,7 @@ fn parse_stat_mode(mode: &str) -> PyResult<StatMode> {
 /// Open a tskit `.trees` kastore file and return summary metadata (sequence length, node/edge/site/mutation/sample counts, UUID, samples).
 ///
 /// Citation: Ralph, Thornton & Kelleher (2020), "Efficiently summarizing relationships in large samples: a general duality between statistics of genealogies and genomes", DOI: `10.1534/genetics.120.303253`.
-/// Reference semantics: `tskit`.
+/// Reference semantics: `tskit` `TreeSequence` metadata properties.
 #[pyfunction]
 #[pyo3(name = "tskit_info")]
 fn py_tskit_info<'py>(py: Python<'py>, path: &str) -> PyResult<Bound<'py, PyDict>> {
@@ -1935,7 +1935,7 @@ fn py_tskit_info<'py>(py: Python<'py>, path: &str) -> PyResult<Bound<'py, PyDict
 /// Compute nucleotide diversity (pi) for each sample set across windows on a tskit `.trees` file (`mode="site"` or `"branch"`).
 ///
 /// Citation: Ralph, Thornton & Kelleher (2020), "Efficiently summarizing relationships in large samples: a general duality between statistics of genealogies and genomes", DOI: `10.1534/genetics.120.303253`.
-/// Reference semantics: `tskit`.
+/// Reference semantics: `tskit` `TreeSequence.diversity`.
 #[pyfunction]
 #[pyo3(name = "tskit_diversity", signature = (path, sample_sets, mode="site", windows=None, span_normalise=true))]
 fn py_tskit_diversity<'py>(
@@ -1963,7 +1963,7 @@ fn py_tskit_diversity<'py>(
 /// Compute pairwise sequence divergence (dxy) for indexed pairs of sample sets on a tskit `.trees` file.
 ///
 /// Citation: Ralph, Thornton & Kelleher (2020), "Efficiently summarizing relationships in large samples: a general duality between statistics of genealogies and genomes", DOI: `10.1534/genetics.120.303253`.
-/// Reference semantics: `tskit`.
+/// Reference semantics: `tskit` `TreeSequence.divergence`.
 #[pyfunction]
 #[pyo3(name = "tskit_divergence", signature = (path, sample_sets, indexes, mode="site", windows=None, span_normalise=true))]
 fn py_tskit_divergence<'py>(
@@ -1992,7 +1992,7 @@ fn py_tskit_divergence<'py>(
 /// Compute FST for indexed pairs of sample sets on a tskit `.trees` file (`mode="site"` or `"branch"`).
 ///
 /// Citation: Ralph, Thornton & Kelleher (2020), "Efficiently summarizing relationships in large samples: a general duality between statistics of genealogies and genomes", DOI: `10.1534/genetics.120.303253`.
-/// Reference semantics: `tskit`.
+/// Reference semantics: `tskit` `TreeSequence.Fst`.
 #[pyfunction]
 #[pyo3(name = "tskit_fst", signature = (path, sample_sets, indexes, mode="site", windows=None))]
 fn py_tskit_fst<'py>(
@@ -2020,7 +2020,7 @@ fn py_tskit_fst<'py>(
 /// Compute segregating sites (or total branch length) for each sample set across windows on a tskit `.trees` file.
 ///
 /// Citation: Ralph, Thornton & Kelleher (2020), "Efficiently summarizing relationships in large samples: a general duality between statistics of genealogies and genomes", DOI: `10.1534/genetics.120.303253`.
-/// Reference semantics: `tskit`.
+/// Reference semantics: `tskit` `TreeSequence.segregating_sites`.
 #[pyfunction]
 #[pyo3(name = "tskit_segregating_sites", signature = (path, sample_sets, mode="site", windows=None, span_normalise=true))]
 fn py_tskit_segregating_sites<'py>(
@@ -2048,7 +2048,7 @@ fn py_tskit_segregating_sites<'py>(
 /// Compute Tajima's D for each sample set across windows on a tskit `.trees` file (`mode="site"` or `"branch"`).
 ///
 /// Citation: Ralph, Thornton & Kelleher (2020), "Efficiently summarizing relationships in large samples: a general duality between statistics of genealogies and genomes", DOI: `10.1534/genetics.120.303253`.
-/// Reference semantics: `tskit`.
+/// Reference semantics: `tskit` `TreeSequence.Tajimas_D`.
 #[pyfunction]
 #[pyo3(name = "tskit_tajimas_d", signature = (path, sample_sets, mode="site", windows=None))]
 fn py_tskit_tajimas_d<'py>(
@@ -2075,7 +2075,7 @@ fn py_tskit_tajimas_d<'py>(
 /// Compute Patterson's f2 statistic for indexed pairs of sample sets on a tskit `.trees` file.
 ///
 /// Citation: Ralph, Thornton & Kelleher (2020), "Efficiently summarizing relationships in large samples: a general duality between statistics of genealogies and genomes", DOI: `10.1534/genetics.120.303253`.
-/// Reference semantics: `tskit`.
+/// Reference semantics: `tskit` `TreeSequence.f2`.
 #[pyfunction]
 #[pyo3(name = "tskit_f2", signature = (path, sample_sets, indexes, mode="site", windows=None, span_normalise=true))]
 fn py_tskit_f2<'py>(
@@ -2104,7 +2104,7 @@ fn py_tskit_f2<'py>(
 /// Compute Patterson's f3 statistic for indexed triples of sample sets on a tskit `.trees` file.
 ///
 /// Citation: Ralph, Thornton & Kelleher (2020), "Efficiently summarizing relationships in large samples: a general duality between statistics of genealogies and genomes", DOI: `10.1534/genetics.120.303253`.
-/// Reference semantics: `tskit`.
+/// Reference semantics: `tskit` `TreeSequence.f3`.
 #[pyfunction]
 #[pyo3(name = "tskit_f3", signature = (path, sample_sets, indexes, mode="site", windows=None, span_normalise=true))]
 fn py_tskit_f3<'py>(
@@ -2133,7 +2133,7 @@ fn py_tskit_f3<'py>(
 /// Compute Patterson's f4 statistic for indexed quadruples of sample sets on a tskit `.trees` file.
 ///
 /// Citation: Ralph, Thornton & Kelleher (2020), "Efficiently summarizing relationships in large samples: a general duality between statistics of genealogies and genomes", DOI: `10.1534/genetics.120.303253`.
-/// Reference semantics: `tskit`.
+/// Reference semantics: `tskit` `TreeSequence.f4`.
 #[pyfunction]
 #[pyo3(name = "tskit_f4", signature = (path, sample_sets, indexes, mode="site", windows=None, span_normalise=true))]
 fn py_tskit_f4<'py>(
@@ -2162,7 +2162,7 @@ fn py_tskit_f4<'py>(
 /// Compute the allele frequency spectrum for a sample set on a tskit `.trees` file (`mode="site"` or `"branch"`).
 ///
 /// Citation: Ralph, Thornton & Kelleher (2020), "Efficiently summarizing relationships in large samples: a general duality between statistics of genealogies and genomes", DOI: `10.1534/genetics.120.303253`.
-/// Reference semantics: `tskit`.
+/// Reference semantics: `tskit` `TreeSequence.allele_frequency_spectrum`.
 #[pyfunction]
 #[pyo3(name = "tskit_afs", signature = (path, sample_set, mode="site", polarised=true, span_normalise=true))]
 fn py_tskit_afs<'py>(
@@ -2186,7 +2186,7 @@ fn py_tskit_afs<'py>(
 /// Extract variant positions and haploid (or paired diploid) genotype dosages from a tskit `.trees` file.
 ///
 /// Citation: Ralph, Thornton & Kelleher (2020), "Efficiently summarizing relationships in large samples: a general duality between statistics of genealogies and genomes", DOI: `10.1534/genetics.120.303253`.
-/// Reference semantics: `tskit`.
+/// Reference semantics: `tskit` `TreeSequence.genotype_matrix`.
 #[pyfunction]
 #[pyo3(name = "tskit_load_dosages", signature = (path, diploid=false))]
 #[allow(clippy::type_complexity)]
@@ -2668,7 +2668,7 @@ fn py_read_gff<'py>(
 /// Run multi-trait OLS linear GWAS with optional covariates on dosages `(n_variants, n_samples)` and traits `y`.
 ///
 /// Returns a dict with `df_complete`, `beta`, `se`, `t_stat`, `p_value`, `n_called`, and `af`.
-/// Reference semantics: `sgkit` / `PLINK 2` (`10.1186/s13742-015-0047-8`).
+/// Reference semantics: `sgkit` `gwas_linear_regression` / `PLINK 2` `--glm` (`10.1186/s13742-015-0047-8`).
 #[pyfunction]
 #[pyo3(name = "gwas_linear", signature = (dosages, y, covars=None))]
 fn py_gwas_linear<'py>(
@@ -2731,7 +2731,7 @@ fn py_gwas_linear<'py>(
 /// Run logistic GWAS with optional Firth bias-reduced fallback on binary trait `y` and optional covariates.
 ///
 /// Citation: Firth (1993), "Bias reduction of maximum likelihood estimates", DOI: `10.1093/biomet/80.1.27`.
-/// Reference semantics: `PLINK 2` (`10.1186/s13742-015-0047-8`) / `sgkit`.
+/// Reference semantics: `PLINK 2` `--glm firth-fallback` (`10.1186/s13742-015-0047-8`).
 #[pyfunction]
 #[pyo3(name = "gwas_logistic", signature = (dosages, y, covars=None, always_firth=false))]
 fn py_gwas_logistic<'py>(
@@ -2819,7 +2819,7 @@ fn py_prs_score<'py>(
 /// Greedily clump association signals using sparse LD edges `(i_idx, j_idx, r2_vals)` and p-value/r^2 thresholds `(p1, p2, r2)`.
 ///
 /// Citation: Rogers & Huff (2009), "Linkage disequilibrium between loci with unknown phase", DOI: `10.1534/genetics.108.093153`.
-/// Reference semantics: `scikit-allel` (`10.5281/zenodo.597309`) / `PLINK 2` (`10.1186/s13742-015-0047-8`).
+/// Reference semantics: `PLINK 2` `--clump` (`10.1186/s13742-015-0047-8`).
 #[pyfunction]
 #[pyo3(name = "ld_clump", signature = (p_values, i_idx, j_idx, r2_vals, p1=5e-8, p2=1e-2, r2=0.1))]
 #[allow(clippy::too_many_arguments)]
@@ -3127,7 +3127,7 @@ fn py_adna_read<'py>(
 /// Compute genomic-block-jackknifed Patterson D(A, B; C, D) statistic returning `estimate`, `se`, `z_score`, `p_value`, `n_sites`, and `n_blocks`.
 ///
 /// Citation: Patterson et al. (2012), "Ancient admixture in human history", DOI: `10.1534/genetics.112.145037`.
-/// Reference semantics: `scikit-allel` / ADMIXTOOLS.
+/// Reference semantics: `ADMIXTOOLS` `qpDstat` / `scikit-allel` `allel.blockwise_patterson_d`.
 #[pyfunction]
 #[pyo3(name = "qp_dstat", signature = (positions, aca, acb, acc, acd, block_size_bp=5_000_000))]
 #[allow(clippy::too_many_arguments)]
@@ -3161,7 +3161,7 @@ fn py_qp_dstat<'py>(
 /// Compute genomic-block-jackknifed Patterson f3(C; A, B) statistic returning `estimate`, `se`, `z_score`, `p_value`, `n_sites`, and `n_blocks`.
 ///
 /// Citation: Patterson et al. (2012), "Ancient admixture in human history", DOI: `10.1534/genetics.112.145037`.
-/// Reference semantics: `scikit-allel` / ADMIXTOOLS.
+/// Reference semantics: `ADMIXTOOLS` `qp3Pop` / `scikit-allel` `allel.blockwise_patterson_f3`.
 #[pyfunction]
 #[pyo3(name = "qp_f3", signature = (positions, acc, aca, acb, block_size_bp=5_000_000))]
 fn py_qp_f3<'py>(
