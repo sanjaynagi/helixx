@@ -23,6 +23,353 @@ pub struct PcRelateResult {
 }
 
 const MAX_STACK_M: usize = 16;
+const FUSED_MAX_SAMPLES: usize = 512;
+const V_TILE: usize = 128;
+const V_TILE_WORDS: usize = V_TILE / 64;
+
+#[inline]
+fn build_row_off(n_samples: usize) -> Vec<usize> {
+    let mut row_off = Vec::with_capacity(n_samples.saturating_sub(1));
+    let mut acc = 0usize;
+    for i in 0..n_samples.saturating_sub(1) {
+        row_off.push(acc);
+        acc += n_samples - 1 - i;
+    }
+    row_off
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+fn count_opp_scalar(h0i: &[u64], h2i: &[u64], h0j: &[u64], h2j: &[u64]) -> u64 {
+    let mut n_opp = 0u64;
+    for w in 0..h0i.len() {
+        n_opp += ((h0i[w] & h2j[w]) | (h2i[w] & h0j[w])).count_ones() as u64;
+    }
+    n_opp
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn count_opp_neon(h0i: &[u64], h2i: &[u64], h0j: &[u64], h2j: &[u64]) -> u64 {
+    use core::arch::aarch64::*;
+    // OpenEvolve (autonomous codex_app_server): vld1q_u8_x4 quad-accumulator into u16
+    // (at most 1024 iterations * 16 = 16384 per lane, widened to u32 before combining pairs).
+    let len = h0i.len();
+    debug_assert!(h2i.len() >= len && h0j.len() >= len && h2j.len() >= len);
+    let mut w = 0usize;
+    let mut total = 0u64;
+
+    unsafe {
+        let a = h0i.as_ptr();
+        let b = h2i.as_ptr();
+        let c = h0j.as_ptr();
+        let d = h2j.as_ptr();
+
+        let count = |a, b, c, d| vcntq_u8(vorrq_u8(vandq_u8(a, d), vandq_u8(b, c)));
+
+        let bulk_end = len & !7;
+        while w < bulk_end {
+            let end = w + (bulk_end - w).min(8192);
+            let mut s0 = vdupq_n_u16(0);
+            let mut s1 = s0;
+            let mut s2 = s0;
+            let mut s3 = s0;
+
+            while w < end {
+                let a = vld1q_u8_x4(a.add(w).cast());
+                let b = vld1q_u8_x4(b.add(w).cast());
+                let c = vld1q_u8_x4(c.add(w).cast());
+                let d = vld1q_u8_x4(d.add(w).cast());
+                s0 = vpadalq_u8(s0, count(a.0, b.0, c.0, d.0));
+                s1 = vpadalq_u8(s1, count(a.1, b.1, c.1, d.1));
+                s2 = vpadalq_u8(s2, count(a.2, b.2, c.2, d.2));
+                s3 = vpadalq_u8(s3, count(a.3, b.3, c.3, d.3));
+                w += 8;
+            }
+
+            let lo = vpaddlq_u16(vaddq_u16(s0, s1));
+            let hi = vpaddlq_u16(vaddq_u16(s2, s3));
+            total += u64::from(vaddvq_u32(vaddq_u32(lo, hi)));
+        }
+
+        let end = len & !1;
+        if w < end {
+            let mut tail = vdupq_n_u8(0);
+            while w < end {
+                tail = vaddq_u8(
+                    tail,
+                    count(
+                        vld1q_u8(a.add(w).cast()),
+                        vld1q_u8(b.add(w).cast()),
+                        vld1q_u8(c.add(w).cast()),
+                        vld1q_u8(d.add(w).cast()),
+                    ),
+                );
+                w += 2;
+            }
+            total += u64::from(vaddlvq_u8(tail));
+        }
+    }
+
+    while w < len {
+        total += u64::from(((h0i[w] & h2j[w]) | (h2i[w] & h0j[w])).count_ones());
+        w += 1;
+    }
+
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn count_opp_avx2(h0i: &[u64], h2i: &[u64], h0j: &[u64], h2j: &[u64]) -> u64 {
+    use core::arch::x86_64::*;
+    let len = h0i.len();
+    let mut w = 0usize;
+    let mut total = 0u64;
+    // SAFETY: Caller verified AVX2; all slices have length `len`.
+    unsafe {
+        let low_mask = _mm256_set1_epi8(0x0f);
+        let zero = _mm256_setzero_si256();
+        let lut = _mm256_setr_epi8(
+            0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2,
+            3, 3, 4,
+        );
+        let mut acc64 = _mm256_setzero_si256();
+        while w + 4 <= len {
+            let mut acc8 = _mm256_setzero_si256();
+            // At most 30 iterations (< 31): 30 * 8 = 240 <= 255 (no u8 overflow before sad_epu8).
+            let batch_end = (w + 120).min(len & !3);
+            while w < batch_end {
+                let a0 = _mm256_loadu_si256(h0i.as_ptr().add(w) as *const __m256i);
+                let a2 = _mm256_loadu_si256(h2i.as_ptr().add(w) as *const __m256i);
+                let b0 = _mm256_loadu_si256(h0j.as_ptr().add(w) as *const __m256i);
+                let b2 = _mm256_loadu_si256(h2j.as_ptr().add(w) as *const __m256i);
+                let x = _mm256_or_si256(_mm256_and_si256(a0, b2), _mm256_and_si256(a2, b0));
+                let lo = _mm256_and_si256(x, low_mask);
+                let hi = _mm256_and_si256(_mm256_srli_epi16(x, 4), low_mask);
+                let cnt =
+                    _mm256_add_epi8(_mm256_shuffle_epi8(lut, lo), _mm256_shuffle_epi8(lut, hi));
+                acc8 = _mm256_add_epi8(acc8, cnt);
+                w += 4;
+            }
+            acc64 = _mm256_add_epi64(acc64, _mm256_sad_epu8(acc8, zero));
+        }
+        let mut lanes = [0u64; 4];
+        _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, acc64);
+        total += lanes[0] + lanes[1] + lanes[2] + lanes[3];
+    }
+    while w < len {
+        total += ((h0i[w] & h2j[w]) | (h2i[w] & h0j[w])).count_ones() as u64;
+        w += 1;
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "popcnt")]
+unsafe fn count_opp_popcnt(h0i: &[u64], h2i: &[u64], h0j: &[u64], h2j: &[u64]) -> u64 {
+    count_opp_scalar(h0i, h2i, h0j, h2j)
+}
+
+#[inline]
+fn count_opp(
+    h0i: &[u64],
+    h2i: &[u64],
+    h0j: &[u64],
+    h2j: &[u64],
+    _use_avx2: bool,
+    _use_popcnt: bool,
+) -> u64 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        count_opp_neon(h0i, h2i, h0j, h2j)
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if _use_avx2 {
+            // SAFETY: runtime-checked AVX2 by caller.
+            unsafe { count_opp_avx2(h0i, h2i, h0j, h2j) }
+        } else if _use_popcnt {
+            // SAFETY: runtime-checked POPCNT by caller.
+            unsafe { count_opp_popcnt(h0i, h2i, h0j, h2j) }
+        } else {
+            count_opp_scalar(h0i, h2i, h0j, h2j)
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        count_opp_scalar(h0i, h2i, h0j, h2j)
+    }
+}
+
+/// Accumulate condensed upper triangle (`i < j`) of `A A^T` for an L2-resident tile
+/// where each row of `a` has stride `stride` and valid prefix length `lv`.
+fn accum_sym_upper_tile(
+    a: &[f64],
+    n_samples: usize,
+    stride: usize,
+    lv: usize,
+    row_off: &[usize],
+    out: &mut [f64],
+    use_avx2: bool,
+) {
+    let mut i0 = 0usize;
+    while i0 + 3 < n_samples {
+        let a0 = &a[i0 * stride..i0 * stride + lv];
+        let a1 = &a[(i0 + 1) * stride..(i0 + 1) * stride + lv];
+        let a2 = &a[(i0 + 2) * stride..(i0 + 2) * stride + lv];
+        let a3 = &a[(i0 + 3) * stride..(i0 + 3) * stride + lv];
+        let mut j = i0;
+        while j + 3 < n_samples {
+            let c0 = &a[j * stride..j * stride + lv];
+            let c1 = &a[(j + 1) * stride..(j + 1) * stride + lv];
+            let c2 = &a[(j + 2) * stride..(j + 2) * stride + lv];
+            let c3 = &a[(j + 3) * stride..(j + 3) * stride + lv];
+            // SAFETY: `use_avx2` comes from runtime feature detection and all slices have len `lv`.
+            let tile =
+                unsafe { crate::gram_tile_4x4_dispatch(a0, a1, a2, a3, c0, c1, c2, c3, use_avx2) };
+            for (r, trow) in tile.iter().enumerate() {
+                let i = i0 + r;
+                if i + 1 >= n_samples {
+                    continue;
+                }
+                let base = row_off[i];
+                for (c, &val) in trow.iter().enumerate() {
+                    let jj = j + c;
+                    if jj > i {
+                        out[base + (jj - i - 1)] += val;
+                    }
+                }
+            }
+            j += 4;
+        }
+        while j < n_samples {
+            let cj = &a[j * stride..j * stride + lv];
+            for r in 0..4 {
+                let i = i0 + r;
+                if j > i {
+                    let ai = &a[i * stride..i * stride + lv];
+                    out[row_off[i] + (j - i - 1)] += crate::dot_f64(ai, cj);
+                }
+            }
+            j += 1;
+        }
+        i0 += 4;
+    }
+    while i0 + 1 < n_samples {
+        let ai = &a[i0 * stride..i0 * stride + lv];
+        let base = row_off[i0];
+        for j in (i0 + 1)..n_samples {
+            let aj = &a[j * stride..j * stride + lv];
+            out[base + (j - i0 - 1)] += crate::dot_f64(ai, aj);
+        }
+        i0 += 1;
+    }
+}
+
+/// Accumulate condensed upper triangle (`i < j`) of `A B^T + B A^T` for an L2-resident tile
+/// where each row of `a` and `b` has stride `stride` and valid prefix length `lv`.
+#[allow(clippy::too_many_arguments)]
+fn accum_sym_cross_upper_tile(
+    a: &[f64],
+    b: &[f64],
+    n_samples: usize,
+    stride: usize,
+    lv: usize,
+    row_off: &[usize],
+    out: &mut [f64],
+    use_avx2: bool,
+) {
+    let mut i0 = 0usize;
+    while i0 + 3 < n_samples {
+        let a0 = &a[i0 * stride..i0 * stride + lv];
+        let a1 = &a[(i0 + 1) * stride..(i0 + 1) * stride + lv];
+        let a2 = &a[(i0 + 2) * stride..(i0 + 2) * stride + lv];
+        let a3 = &a[(i0 + 3) * stride..(i0 + 3) * stride + lv];
+        let b0 = &b[i0 * stride..i0 * stride + lv];
+        let b1 = &b[(i0 + 1) * stride..(i0 + 1) * stride + lv];
+        let b2 = &b[(i0 + 2) * stride..(i0 + 2) * stride + lv];
+        let b3 = &b[(i0 + 3) * stride..(i0 + 3) * stride + lv];
+        let mut j = i0;
+        while j + 3 < n_samples {
+            let ca0 = &a[j * stride..j * stride + lv];
+            let ca1 = &a[(j + 1) * stride..(j + 1) * stride + lv];
+            let ca2 = &a[(j + 2) * stride..(j + 2) * stride + lv];
+            let ca3 = &a[(j + 3) * stride..(j + 3) * stride + lv];
+            let cb0 = &b[j * stride..j * stride + lv];
+            let cb1 = &b[(j + 1) * stride..(j + 1) * stride + lv];
+            let cb2 = &b[(j + 2) * stride..(j + 2) * stride + lv];
+            let cb3 = &b[(j + 3) * stride..(j + 3) * stride + lv];
+            // SAFETY: `use_avx2` comes from runtime feature detection and all slices have len `lv`.
+            let ab = unsafe {
+                crate::gram_tile_4x4_dispatch(a0, a1, a2, a3, cb0, cb1, cb2, cb3, use_avx2)
+            };
+            let ba = unsafe {
+                crate::gram_tile_4x4_dispatch(b0, b1, b2, b3, ca0, ca1, ca2, ca3, use_avx2)
+            };
+            for r in 0..4 {
+                let i = i0 + r;
+                if i + 1 >= n_samples {
+                    continue;
+                }
+                let base = row_off[i];
+                for c in 0..4 {
+                    let jj = j + c;
+                    if jj > i {
+                        out[base + (jj - i - 1)] += ab[r][c] + ba[r][c];
+                    }
+                }
+            }
+            j += 4;
+        }
+        while j < n_samples {
+            let caj = &a[j * stride..j * stride + lv];
+            let cbj = &b[j * stride..j * stride + lv];
+            for r in 0..4 {
+                let i = i0 + r;
+                if j > i {
+                    let ai = &a[i * stride..i * stride + lv];
+                    let bi = &b[i * stride..i * stride + lv];
+                    out[row_off[i] + (j - i - 1)] +=
+                        crate::dot_f64(ai, cbj) + crate::dot_f64(bi, caj);
+                }
+            }
+            j += 1;
+        }
+        i0 += 4;
+    }
+    while i0 + 1 < n_samples {
+        let ai = &a[i0 * stride..i0 * stride + lv];
+        let bi = &b[i0 * stride..i0 * stride + lv];
+        let base = row_off[i0];
+        for j in (i0 + 1)..n_samples {
+            let aj = &a[j * stride..j * stride + lv];
+            let bj = &b[j * stride..j * stride + lv];
+            out[base + (j - i0 - 1)] += crate::dot_f64(ai, bj) + crate::dot_f64(bi, aj);
+        }
+        i0 += 1;
+    }
+}
+
+struct PairAcc {
+    phi_num: Vec<f64>,
+    sd_sum: Vec<f64>,
+    k0_den: Vec<f64>,
+    n_opp: Vec<u64>,
+    any_valid: bool,
+}
+
+impl PairAcc {
+    fn new(pairs: usize) -> Self {
+        Self {
+            phi_num: vec![0.0f64; pairs],
+            sd_sum: vec![0.0f64; pairs],
+            k0_den: vec![0.0f64; pairs],
+            n_opp: vec![0u64; pairs],
+            any_valid: false,
+        }
+    }
+}
 
 /// Solve symmetric positive-definite `A x = b` (`m x m`) via Cholesky decomposition.
 /// Uses caller-supplied scratch slices `l` (`m * m`) and `y` (`m`) — zero allocations.
@@ -302,6 +649,298 @@ pub fn pc_relate(
         ok
     };
 
+    // Detect SIMD features once.
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2_popcnt = is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2_popcnt = false;
+    #[cfg(target_arch = "x86_64")]
+    let use_popcnt = is_x86_feature_detected!("popcnt");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_popcnt = false;
+
+    // Fused L2-resident variant-tiled path for moderate sample counts:
+    // eliminates the ~224 MB `z_all`/`sd_all`/`mu_all` + `z_t`/`sd_t`/`mu2_t`/`q2_t` buffers
+    // and separate transpose pass completely!
+    if n_samples <= FUSED_MAX_SAMPLES {
+        let row_off = build_row_off(n_samples);
+        let run_chunk = |v_start: usize, v_end: usize| -> Result<PairAcc> {
+            let mut acc = PairAcc::new(pairs);
+            let mut z_tile = vec![0.0f64; n_samples * V_TILE];
+            let mut sd_tile = vec![0.0f64; n_samples * V_TILE];
+            let mut m2_tile = vec![0.0f64; n_samples * V_TILE];
+            let mut q2_tile = vec![0.0f64; n_samples * V_TILE];
+            let mut h0_tile = vec![0u64; n_samples * V_TILE_WORDS];
+            let mut h2_tile = vec![0u64; n_samples * V_TILE_WORDS];
+
+            let mut atb_stk = [0.0f64; MAX_STACK_M];
+            let mut atb_heap = if m > MAX_STACK_M {
+                vec![0.0f64; m]
+            } else {
+                Vec::new()
+            };
+            let mut beta_stk = [0.0f64; MAX_STACK_M];
+            let mut beta_heap = if m > MAX_STACK_M {
+                vec![0.0f64; m]
+            } else {
+                Vec::new()
+            };
+            let mut y_stk = [0.0f64; MAX_STACK_M];
+            let mut y_heap = if m > MAX_STACK_M {
+                vec![0.0f64; m]
+            } else {
+                Vec::new()
+            };
+            let mut ata = vec![0.0f64; m * m];
+
+            let mut lv = 0usize;
+
+            let flush_tile = |lv: usize,
+                              z_tile: &[f64],
+                              sd_tile: &[f64],
+                              m2_tile: &[f64],
+                              q2_tile: &[f64],
+                              h0_tile: &[u64],
+                              h2_tile: &[u64],
+                              acc: &mut PairAcc| {
+                if lv == 0 {
+                    return;
+                }
+                acc.any_valid = true;
+                accum_sym_upper_tile(
+                    z_tile,
+                    n_samples,
+                    V_TILE,
+                    lv,
+                    &row_off,
+                    &mut acc.phi_num,
+                    use_avx2,
+                );
+                accum_sym_upper_tile(
+                    sd_tile,
+                    n_samples,
+                    V_TILE,
+                    lv,
+                    &row_off,
+                    &mut acc.sd_sum,
+                    use_avx2,
+                );
+                accum_sym_cross_upper_tile(
+                    m2_tile,
+                    q2_tile,
+                    n_samples,
+                    V_TILE,
+                    lv,
+                    &row_off,
+                    &mut acc.k0_den,
+                    use_avx2,
+                );
+                for i in 0..n_samples.saturating_sub(1) {
+                    let h0i = &h0_tile[i * V_TILE_WORDS..(i + 1) * V_TILE_WORDS];
+                    let h2i = &h2_tile[i * V_TILE_WORDS..(i + 1) * V_TILE_WORDS];
+                    let base = row_off[i];
+                    for (off, j) in ((i + 1)..n_samples).enumerate() {
+                        let h0j = &h0_tile[j * V_TILE_WORDS..(j + 1) * V_TILE_WORDS];
+                        let h2j = &h2_tile[j * V_TILE_WORDS..(j + 1) * V_TILE_WORDS];
+                        acc.n_opp[base + off] +=
+                            count_opp(h0i, h2i, h0j, h2j, use_avx2_popcnt, use_popcnt);
+                    }
+                }
+            };
+
+            for v in v_start..v_end {
+                let row = &dosages[v * n_samples..(v + 1) * n_samples];
+                let atb: &mut [f64] = if m <= MAX_STACK_M {
+                    atb_stk[..m].fill(0.0);
+                    &mut atb_stk[..m]
+                } else {
+                    atb_heap.fill(0.0);
+                    &mut atb_heap
+                };
+                let mut missing = 0usize;
+                for (s, &g) in row.iter().enumerate() {
+                    if g < 0 {
+                        missing += 1;
+                        continue;
+                    }
+                    if g > 2 {
+                        return Err("pc_relate expects diploid dosages in 0, 1, 2, or <0".into());
+                    }
+                    if g == 0 {
+                        continue;
+                    }
+                    let gf = g as f64;
+                    let ds = &design[s * m..(s + 1) * m];
+                    for i in 0..m {
+                        atb[i] += ds[i] * gf;
+                    }
+                }
+                if n_samples - missing <= m {
+                    continue;
+                }
+                let beta: &mut [f64] = if m <= MAX_STACK_M {
+                    &mut beta_stk[..m]
+                } else {
+                    &mut beta_heap
+                };
+                if missing == 0 && full_spd {
+                    let y: &mut [f64] = if m <= MAX_STACK_M {
+                        &mut y_stk[..m]
+                    } else {
+                        &mut y_heap
+                    };
+                    for i in 0..m {
+                        let mut sum = atb[i];
+                        for k in 0..i {
+                            sum -= chol_l[i * m + k] * y[k];
+                        }
+                        y[i] = sum / chol_l[i * m + i];
+                    }
+                    for i in (0..m).rev() {
+                        let mut sum = y[i];
+                        for k in (i + 1)..m {
+                            sum -= chol_l[k * m + i] * beta[k];
+                        }
+                        beta[i] = sum / chol_l[i * m + i];
+                    }
+                } else {
+                    ata.copy_from_slice(&ata_full);
+                    for (s, &g) in row.iter().enumerate() {
+                        if g < 0 {
+                            let ds = &design[s * m..(s + 1) * m];
+                            for i in 0..m {
+                                for j in 0..=i {
+                                    ata[i * m + j] -= ds[i] * ds[j];
+                                }
+                            }
+                        }
+                    }
+                    for i in 0..m {
+                        for j in (i + 1)..m {
+                            ata[i * m + j] = ata[j * m + i];
+                        }
+                    }
+                    if !solve_spd_into(&ata, atb, m, beta) {
+                        continue;
+                    }
+                }
+
+                let wi = lv >> 6;
+                let bit = 1u64 << (lv & 63);
+                for (s, &g) in row.iter().enumerate() {
+                    let dst = s * V_TILE + lv;
+                    if g < 0 {
+                        z_tile[dst] = 0.0;
+                        sd_tile[dst] = 0.0;
+                        m2_tile[dst] = 0.0;
+                        q2_tile[dst] = 0.0;
+                        continue;
+                    }
+                    let ds = &design[s * m..(s + 1) * m];
+                    let mut pred = 0.0f64;
+                    for i in 0..m {
+                        pred += ds[i] * beta[i];
+                    }
+                    let mu = (0.5 * pred).clamp(eps, 1.0 - eps);
+                    let q = 1.0 - mu;
+                    z_tile[dst] = g as f64 - 2.0 * mu;
+                    sd_tile[dst] = (mu * q).sqrt();
+                    m2_tile[dst] = mu * mu;
+                    q2_tile[dst] = q * q;
+                    let b_idx = s * V_TILE_WORDS + wi;
+                    h0_tile[b_idx] |= bit * u64::from(g == 0);
+                    h2_tile[b_idx] |= bit * u64::from(g == 2);
+                }
+                lv += 1;
+                if lv == V_TILE {
+                    flush_tile(
+                        lv, &z_tile, &sd_tile, &m2_tile, &q2_tile, &h0_tile, &h2_tile, &mut acc,
+                    );
+                    lv = 0;
+                    h0_tile.fill(0);
+                    h2_tile.fill(0);
+                }
+            }
+            if lv > 0 {
+                flush_tile(
+                    lv, &z_tile, &sd_tile, &m2_tile, &q2_tile, &h0_tile, &h2_tile, &mut acc,
+                );
+            }
+            Ok(acc)
+        };
+
+        #[cfg(feature = "parallel")]
+        let merged = if n_variants >= 512 {
+            use rayon::prelude::*;
+            let n_threads = rayon::current_num_threads().max(1);
+            let n_chunks = n_threads.min(n_variants.div_ceil(V_TILE));
+            let chunk_len = n_variants.div_ceil(n_chunks);
+            let partials: Result<Vec<PairAcc>> = (0..n_chunks)
+                .into_par_iter()
+                .map(|ci| {
+                    let v0 = ci * chunk_len;
+                    let v1 = (v0 + chunk_len).min(n_variants);
+                    run_chunk(v0, v1)
+                })
+                .collect();
+            let mut partials = partials?;
+            let mut acc = partials.pop().unwrap();
+            for p in partials {
+                acc.any_valid |= p.any_valid;
+                for i in 0..pairs {
+                    acc.phi_num[i] += p.phi_num[i];
+                    acc.sd_sum[i] += p.sd_sum[i];
+                    acc.k0_den[i] += p.k0_den[i];
+                    acc.n_opp[i] += p.n_opp[i];
+                }
+            }
+            acc
+        } else {
+            run_chunk(0, n_variants)?
+        };
+        #[cfg(not(feature = "parallel"))]
+        let merged = run_chunk(0, n_variants)?;
+
+        if !merged.any_valid {
+            return Ok(PcRelateResult {
+                phi: vec![f64::NAN; pairs],
+                k0: vec![f64::NAN; pairs],
+                k2: vec![f64::NAN; pairs],
+            });
+        }
+        let mut phi = vec![0.0f64; pairs];
+        let mut k0 = vec![0.0f64; pairs];
+        let mut k2 = vec![0.0f64; pairs];
+        for p in 0..pairs {
+            let pden = 4.0 * merged.sd_sum[p];
+            let z0d = merged.k0_den[p];
+            let phi_ij = if pden > 0.0 {
+                merged.phi_num[p] / pden
+            } else {
+                f64::NAN
+            };
+            let k0_ij = if z0d > 0.0 {
+                merged.n_opp[p] as f64 / z0d
+            } else {
+                f64::NAN
+            };
+            let k2_ij = if phi_ij.is_finite() && k0_ij.is_finite() {
+                4.0 * phi_ij - 1.0 + k0_ij
+            } else {
+                f64::NAN
+            };
+            phi[p] = phi_ij;
+            k0[p] = k0_ij;
+            k2[p] = k2_ij;
+        }
+        return Ok(PcRelateResult { phi, k0, k2 });
+    }
+
+    // Large-N fallback: full matrix Gram path with NEON/AVX2 popcount kernels.
     // Per-variant OLS fit directly into flat preallocated `(n_variants, n_samples)` buffers
     // — ZERO heap allocations per variant!
     let mut z_all = vec![0.0f64; n_variants * n_samples];
@@ -569,27 +1208,10 @@ pub fn pc_relate(
     let mut k0_den = vec![0.0f64; pairs];
     sym_cross_upper(&mu2_t, &q2_t, n_samples, mv, &mut k0_den);
 
-    // Final condensed upper-triangle pass combining Gram results with popcnt bitboards.
+    // Final condensed upper-triangle pass combining Gram results with SIMD popcnt bitboards.
     // Exact IBD1-adjusted identity from k0 + k1 + k2 = 1 and phi = k1/4 + k2/2:
     //   k2 = 4*phi - 1 + k0
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "popcnt")]
-    unsafe fn count_opp_popcnt(h0i: &[u64], h2i: &[u64], h0j: &[u64], h2j: &[u64]) -> u64 {
-        let mut n_opp = 0u64;
-        for w in 0..h0i.len() {
-            n_opp += ((h0i[w] & h2j[w]) | (h2i[w] & h0j[w])).count_ones() as u64;
-        }
-        n_opp
-    }
-    #[cfg(target_arch = "x86_64")]
-    let use_popcnt = is_x86_feature_detected!("popcnt");
-
-    let mut row_off = Vec::with_capacity(n_samples);
-    let mut acc = 0usize;
-    for i in 0..n_samples.saturating_sub(1) {
-        row_off.push(acc);
-        acc += n_samples - 1 - i;
-    }
+    let row_off = build_row_off(n_samples);
 
     let eval_row = |i: usize| -> (Vec<f64>, Vec<f64>, Vec<f64>) {
         let len = n_samples - 1 - i;
@@ -602,25 +1224,7 @@ pub fn pc_relate(
         for (off, j) in ((i + 1)..n_samples).enumerate() {
             let h0j = &b_hom0[j * n_words..(j + 1) * n_words];
             let h2j = &b_hom2[j * n_words..(j + 1) * n_words];
-            #[cfg(target_arch = "x86_64")]
-            let n_opp = if use_popcnt {
-                // SAFETY: runtime-checked `popcnt` above.
-                unsafe { count_opp_popcnt(h0i, h2i, h0j, h2j) }
-            } else {
-                let mut c = 0u64;
-                for w in 0..n_words {
-                    c += ((h0i[w] & h2j[w]) | (h2i[w] & h0j[w])).count_ones() as u64;
-                }
-                c
-            };
-            #[cfg(not(target_arch = "x86_64"))]
-            let n_opp = {
-                let mut c = 0u64;
-                for w in 0..n_words {
-                    c += ((h0i[w] & h2j[w]) | (h2i[w] & h0j[w])).count_ones() as u64;
-                }
-                c
-            };
+            let n_opp = count_opp(h0i, h2i, h0j, h2j, use_avx2_popcnt, use_popcnt);
             let flat = i * n_samples + j;
             let pnum = phi_num_full[flat];
             let pden = 4.0 * sd_full[flat];

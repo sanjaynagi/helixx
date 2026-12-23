@@ -144,76 +144,121 @@ fn emit_if_valid(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "popcnt")]
-unsafe fn scan_pair_mode_popcnt(
+unsafe fn scan_pair_mode_popcnt<const IBD2: bool>(
     cohort: &DiploidBitboards,
     i: usize,
     j: usize,
-    positions: &[u64],
-    map_cm: Option<&[f64]>,
     params: SegParams,
-    out: &mut Vec<IbdSegment>,
+    cands: &mut Vec<SegCandidate>,
 ) {
-    scan_pair_mode(cohort, i, j, positions, map_cm, params, out);
+    scan_pair_mode::<IBD2>(cohort, i, j, params, cands);
 }
 
 #[inline(always)]
-fn scan_pair_mode(
-    cohort: &DiploidBitboards,
+fn ibis_block_fails<const MODE: u8>(errors: u64, limit: u32) -> bool {
+    // OpenEvolve (autonomous codex_app_server): eliminate `popcnt` when skipping
+    // failing blocks for the common `max_block_errors == 0` or `1` modes.
+    match MODE {
+        0 => errors != 0,
+        1 => (errors & errors.wrapping_sub(1)) != 0,
+        _ => errors.count_ones() > limit,
+    }
+}
+
+#[inline(always)]
+fn ibis_block_errors<const MODE: u8>(errors: u64) -> u32 {
+    match MODE {
+        0 => (errors != 0) as u32,
+        1 => (errors != 0) as u32 + ((errors & errors.wrapping_sub(1)) != 0) as u32,
+        _ => errors.count_ones(),
+    }
+}
+
+#[inline(always)]
+fn scan_pair_mode_dispatch<const IBD2: bool, const MODE: u8>(
+    si: &[[u64; 3]],
+    sj: &[[u64; 3]],
+    nv: usize,
     i: usize,
     j: usize,
-    positions: &[u64],
-    map_cm: Option<&[f64]>,
-    params: SegParams,
-    out: &mut Vec<IbdSegment>,
+    limit: u32,
+    cands: &mut Vec<SegCandidate>,
 ) {
-    let nb = cohort.n_blocks;
-    let nv = cohort.n_variants;
-    let si = cohort.sample(i);
-    let sj = cohort.sample(j);
-
+    let nb = si.len();
     let mut active = false;
     let mut seg_start = 0usize;
     let mut seg_end = 0usize;
     let mut seg_called = 0usize;
     let mut seg_errors = 0usize;
 
-    let ibd2 = params.kind == IbdKind::Ibd2;
     let last_valid_mask = if nv.is_multiple_of(64) {
         u64::MAX
     } else {
         (1u64 << (nv % 64)) - 1
     };
 
-    let start_idx_pair_base = out.len();
-    let mut cands: Vec<SegCandidate> = Vec::new();
-    for b in 0..nb {
-        let valid_mask = if b + 1 == nb {
-            last_valid_mask
-        } else {
-            u64::MAX
-        };
-        let [h0i, h1i, h2i] = si[b];
-        let [h0j, h1j, h2j] = sj[b];
-        // For IBD1, `err_mask` depends only on opposite homozygotes — defer `both` until needed!
-        let (err_mask, errs, pre_both) = if ibd2 {
+    let last = nb - 1;
+    let mut b = 0usize;
+    while b <= last {
+        if !active {
+            // Fast unrolled skip loop over failing interior blocks (valid_mask = u64::MAX).
+            while b < last {
+                let (h0i, h2i, h0j, h2j) = (si[b][0], si[b][2], sj[b][0], sj[b][2]);
+                let em = if IBD2 {
+                    let both = (h0i | si[b][1] | h2i) & (h0j | sj[b][1] | h2j);
+                    ((h0i ^ h0j) | (h2i ^ h2j)) & both
+                } else {
+                    (h0i & h2j) | (h2i & h0j)
+                };
+                if !ibis_block_fails::<MODE>(em, limit) {
+                    break;
+                }
+                b += 1;
+                if b < last {
+                    let (h0i, h2i, h0j, h2j) = (si[b][0], si[b][2], sj[b][0], sj[b][2]);
+                    let em = if IBD2 {
+                        let both = (h0i | si[b][1] | h2i) & (h0j | sj[b][1] | h2j);
+                        ((h0i ^ h0j) | (h2i ^ h2j)) & both
+                    } else {
+                        (h0i & h2j) | (h2i & h0j)
+                    };
+                    if !ibis_block_fails::<MODE>(em, limit) {
+                        break;
+                    }
+                    b += 1;
+                }
+            }
+        }
+        let valid_mask = if b == last { last_valid_mask } else { u64::MAX };
+        let h0i = si[b][0];
+        let h2i = si[b][2];
+        let h0j = sj[b][0];
+        let h2j = sj[b][2];
+        let (err_mask, errs, pre_both) = if IBD2 {
+            let h1i = si[b][1];
+            let h1j = sj[b][1];
             let both = (h0i | h1i | h2i) & (h0j | h1j | h2j) & valid_mask;
             let em = ((h0i ^ h0j) | (h2i ^ h2j)) & both;
-            (em, em.count_ones(), Some(both))
+            (em, ibis_block_errors::<MODE>(em), both)
         } else {
             let em = ((h0i & h2j) | (h2i & h0j)) & valid_mask;
-            (em, em.count_ones(), None)
+            (em, ibis_block_errors::<MODE>(em), 0)
         };
-        if errs > params.max_block_errors && !active {
+        if errs > limit && !active {
+            b += 1;
             continue;
         }
-        let both = match pre_both {
-            Some(v) => v,
-            None => (h0i | h1i | h2i) & (h0j | h1j | h2j) & valid_mask,
+        let both = if IBD2 {
+            pre_both
+        } else {
+            let h1i = si[b][1];
+            let h1j = sj[b][1];
+            (h0i | h1i | h2i) & (h0j | h1j | h2j) & valid_mask
         };
         let block_start = b * 64;
         let block_end = (block_start + 64).min(nv) - 1;
 
-        if errs <= params.max_block_errors {
+        if errs <= limit {
             if !active {
                 active = true;
                 if errs > 0 {
@@ -227,7 +272,6 @@ fn scan_pair_mode(
                             0
                         };
                         seg_called = (both & tail_mask).count_ones() as usize;
-                        // Preserve any additional errors in `tail_mask` when `max_block_errors >= 2`.
                         seg_errors = (err_mask & tail_mask).count_ones() as usize;
                     } else {
                         seg_start = block_start;
@@ -275,6 +319,7 @@ fn scan_pair_mode(
                 seg_errors = 0;
             }
         }
+        b += 1;
     }
     if active {
         cands.push(SegCandidate {
@@ -286,36 +331,62 @@ fn scan_pair_mode(
             n_errors: seg_errors,
         });
     }
+}
+
+#[inline(always)]
+fn scan_pair_mode<const IBD2: bool>(
+    cohort: &DiploidBitboards,
+    i: usize,
+    j: usize,
+    params: SegParams,
+    cands: &mut Vec<SegCandidate>,
+) {
+    let nb = cohort.n_blocks;
+    let nv = cohort.n_variants;
+    let si = cohort.sample(i);
+    let sj = cohort.sample(j);
+    cands.clear();
+    if nb == 0 {
+        return;
+    }
+    match params.max_block_errors {
+        0 => scan_pair_mode_dispatch::<IBD2, 0>(si, sj, nv, i, j, 0, cands),
+        1 => scan_pair_mode_dispatch::<IBD2, 1>(si, sj, nv, i, j, 1, cands),
+        limit => scan_pair_mode_dispatch::<IBD2, 2>(si, sj, nv, i, j, limit, cands),
+    }
     // Merge adjacent raw candidates separated only by an isolated error burst *before*
     // applying minimum length/SNP thresholds (IBIS merging).
     let mut k = 0usize;
     while k + 1 < cands.len() {
         let a = cands[k];
         let b = cands[k + 1];
-        let gap_snps = b.start_idx.saturating_sub(a.end_idx + 1);
+        let gap_start = a.end_idx + 1;
+        let gap_end = b.start_idx;
+        let gap_snps = gap_end.saturating_sub(gap_start);
         if gap_snps <= 128 {
             let mut gap_called = 0usize;
             let mut gap_err = 0usize;
-            for v in (a.end_idx + 1)..b.start_idx {
-                let blk = v / 64;
-                let bit = 1u64 << (v % 64);
-                let [h0i, h1i, h2i] = si[blk];
-                let [h0j, h1j, h2j] = sj[blk];
-                let h0i = h0i & bit;
-                let h1i = h1i & bit;
-                let h2i = h2i & bit;
-                let h0j = h0j & bit;
-                let h1j = h1j & bit;
-                let h2j = h2j & bit;
-                let both = (h0i | h1i | h2i) & (h0j | h1j | h2j);
-                if both != 0 {
-                    gap_called += 1;
-                    let is_err = if ibd2 {
-                        ((h0i ^ h0j) | (h2i ^ h2j)) != 0
+            if gap_start < gap_end {
+                let first_blk = gap_start / 64;
+                let last_blk = (gap_end - 1) / 64;
+                for blk in first_blk..=last_blk {
+                    let lo = if blk == first_blk { gap_start % 64 } else { 0 };
+                    let hi = if blk == last_blk {
+                        (gap_end - 1) % 64
                     } else {
-                        ((h0i & h2j) | (h2i & h0j)) != 0
+                        63
                     };
-                    gap_err += usize::from(is_err);
+                    let mask = (u64::MAX << lo) & (u64::MAX >> (63 - hi));
+                    let [h0i, h1i, h2i] = si[blk];
+                    let [h0j, h1j, h2j] = sj[blk];
+                    let both = (h0i | h1i | h2i) & (h0j | h1j | h2j) & mask;
+                    gap_called += both.count_ones() as usize;
+                    let em = if IBD2 {
+                        ((h0i ^ h0j) | (h2i ^ h2j)) & both
+                    } else {
+                        ((h0i & h2j) | (h2i & h0j)) & both
+                    };
+                    gap_err += em.count_ones() as usize;
                 }
             }
             let total_called = a.n_called + gap_called + b.n_called;
@@ -335,10 +406,6 @@ fn scan_pair_mode(
         }
         k += 1;
     }
-    for cand in cands {
-        emit_if_valid(out, cand, positions, map_cm, params);
-    }
-    let _ = start_idx_pair_base;
 }
 
 /// Detect phase-free IBD1 (and optionally IBD2) segments across all sample pairs.
@@ -402,37 +469,34 @@ pub fn find_ibd(
 
     let scan_i = |i: usize| -> Vec<IbdSegment> {
         let mut local = Vec::new();
+        let mut cands: Vec<SegCandidate> = Vec::new();
         for j in (i + 1)..n_samples {
             #[cfg(target_arch = "x86_64")]
             if use_popcnt {
                 // SAFETY: guarded by runtime `popcnt` detection above.
                 unsafe {
-                    scan_pair_mode_popcnt(&cohort, i, j, positions, options.map_cm, p1, &mut local);
+                    scan_pair_mode_popcnt::<false>(&cohort, i, j, p1, &mut cands);
+                    for &cand in &cands {
+                        emit_if_valid(&mut local, cand, positions, options.map_cm, p1);
+                    }
                     if let Some(params2) = p2 {
-                        scan_pair_mode_popcnt(
-                            &cohort,
-                            i,
-                            j,
-                            positions,
-                            options.map_cm,
-                            params2,
-                            &mut local,
-                        );
+                        scan_pair_mode_popcnt::<true>(&cohort, i, j, params2, &mut cands);
+                        for &cand in &cands {
+                            emit_if_valid(&mut local, cand, positions, options.map_cm, params2);
+                        }
                     }
                 }
                 continue;
             }
-            scan_pair_mode(&cohort, i, j, positions, options.map_cm, p1, &mut local);
+            scan_pair_mode::<false>(&cohort, i, j, p1, &mut cands);
+            for &cand in &cands {
+                emit_if_valid(&mut local, cand, positions, options.map_cm, p1);
+            }
             if let Some(params2) = p2 {
-                scan_pair_mode(
-                    &cohort,
-                    i,
-                    j,
-                    positions,
-                    options.map_cm,
-                    params2,
-                    &mut local,
-                );
+                scan_pair_mode::<true>(&cohort, i, j, params2, &mut cands);
+                for &cand in &cands {
+                    emit_if_valid(&mut local, cand, positions, options.map_cm, params2);
+                }
             }
         }
         pb.inc((n_samples - 1 - i) as u64);

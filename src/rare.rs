@@ -3,8 +3,8 @@
 //! combination (Liu & Xie 2020, *JASA*).
 //!
 //! Plugs directly into [`crate::intervals::Feature`] GFF3/GTF annotations and reuses
-//! `gwas` FWL covariate projection, `symmetric_gram`, and `pca::sym_eigen`.
-use crate::{Result, dot_f64, gwas, intervals::Feature, pca, symmetric_gram};
+//! `gwas` FWL covariate projection and `symmetric_gram`.
+use crate::{Result, dot_f64, gwas, intervals::Feature, symmetric_gram};
 
 /// Result of a gene/region rare-variant Burden or SKAT test.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -94,48 +94,163 @@ pub fn gammaincc(a: f64, x: f64) -> f64 {
 }
 
 /// Tail probability `P(sum_i lambda_i * chi2_1 >= q)` via the 3-moment shifted central
-/// `chi2` approximation (Liu et al. 2009 / Satterthwaite skewness match). Exact for both
-/// rank-1 (`chi2_1`) and equal-eigenvalue (`chi2_k`) spectra.
-fn weighted_chi2_pvalue(q: f64, lambdas: &[f64]) -> f64 {
-    let max_lam = lambdas
-        .iter()
-        .copied()
-        .filter(|&l| l > 0.0 && l.is_finite())
-        .fold(0.0f64, f64::max);
-    if max_lam <= 0.0 {
+/// `chi2` approximation (Liu et al. 2009 / Satterthwaite skewness match) computed directly
+/// from the trace moments `c1 = tr(G)`, `c2 = tr(G^2)`, `c3 = tr(G^3)` of a symmetric PSD
+/// kernel `G`, avoiding an `O(m^3)` eigendecomposition. Exact for both rank-1 (`chi2_1`)
+/// and equal-eigenvalue (`chi2_k`) spectra.
+fn weighted_chi2_from_traces(q: f64, c1: f64, c2: f64, c3: f64) -> f64 {
+    if !c1.is_finite() || !c2.is_finite() || !c3.is_finite() || c1 <= 0.0 || c2 <= 0.0 || c3 <= 0.0
+    {
         return f64::NAN;
     }
     if q <= 0.0 {
         return 1.0;
     }
-    let inv = 1.0 / max_lam;
-    let mut c1 = 0.0f64;
-    let mut c2 = 0.0f64;
-    let mut c3 = 0.0f64;
-    for &lam in lambdas {
-        if lam > 0.0 && lam.is_finite() {
-            let s = lam * inv;
-            let s2 = s * s;
-            c1 += s;
-            c2 += s2;
-            c3 += s2 * s;
-        }
-    }
-    if c1 <= 0.0 || c2 <= 0.0 || c3 <= 0.0 {
-        return f64::NAN;
-    }
-    let qs = q * inv;
     // Match mean, variance, and skewness using shifted central chi^2(df = c2^3 / c3^2).
     let df = (c2 * c2 * c2) / (c3 * c3);
+    if !df.is_finite() || df <= 0.0 {
+        return f64::NAN;
+    }
     let mu_q = c1;
     let sigma_q = (2.0 * c2).sqrt();
     let mu_x = df;
     let sigma_x = (2.0 * df).sqrt();
-    let x = ((qs - mu_q) / sigma_q) * sigma_x + mu_x;
+    let x = ((q - mu_q) / sigma_q) * sigma_x + mu_x;
     if x <= 0.0 {
         1.0
     } else {
         gammaincc(0.5 * df, 0.5 * x)
+    }
+}
+
+/// Compute `weighted_chi2_from_traces` for a symmetric PSD matrix `gram` (`d x d`).
+/// Uses a zero-allocation loop for small `d <= 16` and reuses `symmetric_gram`
+/// (BLIS `6x6` NEON / tiled parallel) for `G^2` when `d > 16`.
+fn weighted_chi2_pvalue_from_gram(q: f64, gram: &mut [f64], d: usize) -> f64 {
+    let mut tr1 = 0.0f64;
+    let mut max_diag = 0.0f64;
+    for i in 0..d {
+        let diag = gram[i * d + i];
+        if diag > 0.0 && diag.is_finite() {
+            tr1 += diag;
+            if diag > max_diag {
+                max_diag = diag;
+            }
+        }
+    }
+    if max_diag <= 0.0 {
+        return f64::NAN;
+    }
+    if q <= 0.0 {
+        return 1.0;
+    }
+
+    // Rescale G in-place only when diagonal magnitude could overflow/underflow G^2 or G^3.
+    let (qs, c1, inv_c2, inv_c3) = if !(1e-40..=1e40).contains(&max_diag) {
+        let inv = 1.0 / max_diag;
+        for v in gram.iter_mut() {
+            *v *= inv;
+        }
+        (q * inv, tr1 * inv, 1.0f64, 1.0f64)
+    } else {
+        let inv = 1.0 / max_diag;
+        let inv2 = inv * inv;
+        (q * inv, tr1 * inv, inv2, inv2 * inv)
+    };
+
+    let (tr2, tr3) = if d <= 16 {
+        let mut t2 = 0.0f64;
+        let mut t3 = 0.0f64;
+        for i in 0..d {
+            let row_i = &gram[i * d..(i + 1) * d];
+            let gii = row_i[i];
+            let diag2 = dot_f64(row_i, row_i);
+            t2 += diag2;
+            t3 += gii * diag2;
+            for j in (i + 1)..d {
+                let row_j = &gram[j * d..(j + 1) * d];
+                t3 += 2.0 * row_i[j] * dot_f64(row_i, row_j);
+            }
+        }
+        (t2, t3)
+    } else {
+        let g2 = symmetric_gram(gram, d, d, 1.0);
+        let mut t2 = 0.0f64;
+        for i in 0..d {
+            t2 += g2[i * d + i];
+        }
+        let t3 = dot_f64(gram, &g2);
+        (t2, t3)
+    };
+
+    weighted_chi2_from_traces(qs, c1, tr2 * inv_c2, tr3 * inv_c3)
+}
+
+/// Cache-friendly blocked transpose of row-major `src` (`n_rows x n_cols`) into `(n_cols x n_rows)`.
+fn transpose_blocked(src: &[f64], n_rows: usize, n_cols: usize) -> Vec<f64> {
+    let mut dst = vec![0.0f64; n_rows * n_cols];
+    const BR: usize = 16;
+    const BC: usize = 64;
+    let mut r0 = 0usize;
+    while r0 < n_rows {
+        let r1 = (r0 + BR).min(n_rows);
+        let mut c0 = 0usize;
+        while c0 < n_cols {
+            let c1 = (c0 + BC).min(n_cols);
+            for r in r0..r1 {
+                let srow = &src[r * n_cols..r * n_cols + c1];
+                for (c, &val) in srow[c0..c1].iter().enumerate() {
+                    dst[(c0 + c) * n_rows + r] = val;
+                }
+            }
+            c0 = c1;
+        }
+        r0 = r1;
+    }
+    dst
+}
+
+/// Compute the 3-moment shifted-`χ²` SKAT p-value directly from row-major `Z` (`kept x n_samples`),
+/// automatically picking the smaller of `Z Z^T` (`kept x kept`) and `Z^T Z` (`n_samples x n_samples`)
+/// and using closed forms for `kept <= 2`.
+fn weighted_chi2_pvalue_from_z(q: f64, z: &[f64], kept: usize, n_samples: usize) -> f64 {
+    if kept == 1 {
+        let lam = dot_f64(z, z);
+        if lam <= 0.0 || !lam.is_finite() {
+            return f64::NAN;
+        }
+        if q <= 0.0 {
+            return 1.0;
+        }
+        return gammaincc(0.5, 0.5 * (q / lam));
+    }
+    if kept == 2 {
+        let r0 = &z[..n_samples];
+        let r1 = &z[n_samples..2 * n_samples];
+        let a = dot_f64(r0, r0);
+        let b = dot_f64(r0, r1);
+        let c = dot_f64(r1, r1);
+        let max_diag = a.max(c);
+        if max_diag <= 0.0 || !max_diag.is_finite() {
+            return f64::NAN;
+        }
+        if q <= 0.0 {
+            return 1.0;
+        }
+        let inv = 1.0 / max_diag;
+        let (a, b, c, qs) = (a * inv, b * inv, c * inv, q * inv);
+        let a2 = a * a + b * b;
+        let b2 = a * b + b * c;
+        let c2 = b * b + c * c;
+        return weighted_chi2_from_traces(qs, a + c, a2 + c2, a * a2 + 2.0 * b * b2 + c * c2);
+    }
+    if kept <= n_samples {
+        let mut gram = symmetric_gram(z, kept, n_samples, 1.0);
+        weighted_chi2_pvalue_from_gram(q, &mut gram, kept)
+    } else {
+        let zt = transpose_blocked(z, kept, n_samples);
+        let mut gram = symmetric_gram(&zt, n_samples, kept, 1.0);
+        weighted_chi2_pvalue_from_gram(q, &mut gram, n_samples)
     }
 }
 
@@ -279,9 +394,14 @@ fn build_rare_z(
     if !maf_max.is_finite() || maf_max < 0.0 {
         return Err("maf_max must be finite and non-negative".into());
     }
-    let mut z = Vec::new();
+    let mut z = if expected <= 8 * 1024 * 1024 {
+        Vec::with_capacity(expected)
+    } else {
+        Vec::new()
+    };
     let mut kept = 0usize;
     let mut buf = vec![0.0f64; n_samples];
+    let n_q = q_cols.len();
 
     for v in 0..n_variants {
         let row = &dosages[v * n_samples..(v + 1) * n_samples];
@@ -319,27 +439,49 @@ fn build_rare_z(
         }
         // Flip high-AF rare-REF variants to minor-allele polarity so Burden aggregates consistently.
         let flip = af > 0.5;
-        let fill = if flip { 2.0 - mean } else { mean };
-        for (dst, &g) in buf.iter_mut().zip(row) {
-            *dst = if g < 0 {
-                fill
-            } else if flip {
-                2.0 - g as f64
-            } else {
-                g as f64
-            };
-        }
-        for q in q_cols {
-            let proj = dot_f64(q, &buf);
-            for (bi, &qi) in buf.iter_mut().zip(q) {
-                *bi -= proj * qi;
+        let has_missing = called != n_samples as u64;
+        if !has_missing && !flip {
+            for (dst, &g) in buf.iter_mut().zip(row) {
+                *dst = g as f64;
+            }
+        } else {
+            let fill = if flip { 2.0 - mean } else { mean };
+            for (dst, &g) in buf.iter_mut().zip(row) {
+                *dst = if g < 0 {
+                    fill
+                } else if flip {
+                    2.0 - g as f64
+                } else {
+                    g as f64
+                };
             }
         }
-        if dot_f64(&buf, &buf) <= 1e-12 {
+        let norm_sq = if n_q == 0 {
+            dot_f64(&buf, &buf)
+        } else {
+            for q in &q_cols[..n_q - 1] {
+                let proj = dot_f64(q, &buf);
+                for (bi, &qi) in buf.iter_mut().zip(q) {
+                    *bi -= proj * qi;
+                }
+            }
+            let q_last = &q_cols[n_q - 1];
+            let proj = dot_f64(q_last, &buf);
+            let mut ss = 0.0f64;
+            for (bi, &qi) in buf.iter_mut().zip(q_last) {
+                let v = *bi - proj * qi;
+                *bi = v;
+                ss += v * v;
+            }
+            ss
+        };
+        if norm_sq <= 1e-12 {
             continue;
         }
-        for x in &buf {
-            z.push(*x * w);
+        let start = z.len();
+        z.resize(start + n_samples, 0.0);
+        for (dst, &x) in z[start..start + n_samples].iter_mut().zip(&buf) {
+            *dst = x * w;
         }
         kept += 1;
     }
@@ -430,9 +572,9 @@ pub fn burden_test(
 
 /// **SKAT** continuous-trait variance-component score test (Wu et al. 2011, *AJHG*).
 ///
-/// Computes `Q = ||Z^T y_perp||² / sigma²_0` and eigenvalues of the `m x m` kernel `Z^T Z`
-/// (reusing [`symmetric_gram`] and `pca::sym_eigen`), returning the 3-moment shifted-`χ²`
-/// p-value (exact for rank-1 and equal-eigenvalue sets).
+/// Computes `Q = ||Z^T y_perp||² / sigma²_0` and the 3-moment shifted-`χ²` p-value
+/// directly from the trace moments of the smaller of `Z Z^T` and `Z^T Z` (reusing
+/// [`symmetric_gram`], exact for rank-1 and equal-eigenvalue sets).
 #[allow(clippy::too_many_arguments)]
 pub fn skat_test(
     dosages: &[i8],
@@ -479,10 +621,7 @@ pub fn skat_test(
         score_sq += s * s;
     }
     let q_stat = score_sq / sigma2;
-    // `Z` is row-major `(kept, n_samples)` so `symmetric_gram` yields the exact `(kept, kept)` kernel.
-    let gram = symmetric_gram(&z, kept, n_samples, 1.0);
-    let evals = pca::sym_eigenvalues_only(gram, kept);
-    let pval = weighted_chi2_pvalue(q_stat, &evals);
+    let pval = weighted_chi2_pvalue_from_z(q_stat, &z, kept, n_samples);
     Ok(SetTestResult {
         n_variants: kept,
         stat: q_stat,
@@ -595,9 +734,7 @@ pub fn scan_genes(
                 score_sq += sc * sc;
             }
             let q_stat = score_sq / sigma2_skat;
-            let gram = symmetric_gram(&z, kept, n_samples, 1.0);
-            let evals = pca::sym_eigenvalues_only(gram, kept);
-            let pval = weighted_chi2_pvalue(q_stat, &evals);
+            let pval = weighted_chi2_pvalue_from_z(q_stat, &z, kept, n_samples);
             SetTestResult {
                 n_variants: kept,
                 stat: q_stat,

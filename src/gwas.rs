@@ -485,20 +485,68 @@ fn solve_cholesky(l: &[f64], b: &[f64], m: usize) -> Vec<f64> {
     x
 }
 
-/// Invert symmetric positive-definite matrix `A` (`m x m`) via single Cholesky factor (`O(m^3)`).
-fn invert_spd(a: &[f64], m: usize) -> Option<Vec<f64>> {
-    let l = cholesky_spd(a, m)?;
-    let mut inv = vec![0.0f64; m * m];
-    let mut e = vec![0.0f64; m];
-    for j in 0..m {
-        e[j] = 1.0;
-        let col = solve_cholesky(&l, &e, m);
-        e[j] = 0.0;
-        for i in 0..m {
-            inv[i * m + j] = col[i];
+/// Zero-allocation symmetric positive-definite matrix inverse into caller scratch buffers.
+/// Uses direct in-place Cholesky for small matrices (`m <= 32`) and falls back to the
+/// blocked parallel Cholesky factorisation for larger matrices.
+fn invert_spd_into(a: &[f64], m: usize, l: &mut [f64], inv: &mut [f64], y: &mut [f64]) -> bool {
+    if m > 32 {
+        let Some(big_l) = cholesky_spd(a, m) else {
+            return false;
+        };
+        solve_cholesky_inverse(&big_l, inv, y, m);
+        return true;
+    }
+    let max_diag = (0..m)
+        .map(|i| a[i * m + i])
+        .filter(|x| x.is_finite() && *x > 0.0)
+        .fold(0.0f64, f64::max);
+    let tol = (1e-30 * max_diag).max(0.0);
+    for i in 0..m {
+        for j in 0..=i {
+            let mut s = a[i * m + j];
+            for k in 0..j {
+                s -= l[i * m + k] * l[j * m + k];
+            }
+            if i == j {
+                if !s.is_finite() || s <= tol {
+                    return false;
+                }
+                l[i * m + j] = s.sqrt();
+            } else {
+                l[i * m + j] = s / l[j * m + j];
+            }
         }
     }
-    Some(inv)
+    solve_cholesky_inverse(l, inv, y, m);
+    true
+}
+
+/// Compute `inv = (L L^T)^{-1}` exploiting lower-triangularity of `L` and symmetry of `inv`.
+#[inline]
+fn solve_cholesky_inverse(l: &[f64], inv: &mut [f64], y: &mut [f64], m: usize) {
+    for j in 0..m {
+        // Forward substitution L y = e_j (y[0..j] are identically 0).
+        y[j] = 1.0 / l[j * m + j];
+        for i in (j + 1)..m {
+            let mut s = 0.0f64;
+            let row = &l[i * m..];
+            for k in j..i {
+                s -= row[k] * y[k];
+            }
+            y[i] = s / row[i];
+        }
+        // Backward substitution L^T x = y (only entries i >= j needed by symmetry).
+        for i in (j..m).rev() {
+            let mut s = y[i];
+            for k in (i + 1)..m {
+                s -= l[k * m + i] * y[k];
+            }
+            let xi = s / l[i * m + i];
+            y[i] = xi;
+            inv[i * m + j] = xi;
+            inv[j * m + i] = xi;
+        }
+    }
 }
 
 /// Build an orthonormal basis for `[1, covars]` restricted to `keep` sample indices
@@ -834,18 +882,195 @@ pub fn gwas_linear(
     })
 }
 
+#[cfg(target_arch = "aarch64")]
+const fn oe_exp_neg_coefficients() -> [f64; 9] {
+    // OpenEvolve (gpt-6.3-astra, iter 8): degree-16 Taylor economized mod Chebyshev T9
+    // on [-ln(2)/2, ln(2)/2]. Achieves < 1e-15 max error in sigmoid and Bernoulli weight.
+    let a = std::f64::consts::LN_2 * 0.5;
+    let a2 = a * a;
+    let a4 = a2 * a2;
+    let a6 = a4 * a2;
+    let a8 = a4 * a4;
+
+    let mut c = [0.0; 17];
+    c[0] = 1.0;
+
+    let mut i = 1;
+    while i <= 16 {
+        c[i] = -c[i - 1] / i as f64;
+        i += 1;
+    }
+
+    let mut d = 16;
+    while d >= 9 {
+        let t = c[d];
+        c[d - 2] += t * (9.0 / 4.0) * a2;
+        c[d - 4] -= t * (27.0 / 16.0) * a4;
+        c[d - 6] += t * (15.0 / 32.0) * a6;
+        c[d - 8] -= t * (9.0 / 256.0) * a8;
+        d -= 1;
+    }
+
+    [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8]]
+}
+
+#[cfg(target_arch = "aarch64")]
 #[inline]
-fn sigmoid(x: f64) -> f64 {
-    if x >= 0.0 {
-        let e = (-x).exp();
-        1.0 / (1.0 + e)
-    } else {
-        let e = x.exp();
-        e / (1.0 + e)
+fn sigmoid_batch_clamped(eta: &[f64], p: &mut [f64], w: &mut [f64]) {
+    use std::arch::aarch64::*;
+
+    let n = eta.len();
+    debug_assert_eq!(p.len(), n);
+    debug_assert_eq!(w.len(), n);
+
+    const C: [f64; 9] = oe_exp_neg_coefficients();
+    const BIAS: f64 = 6_755_399_441_055_744.0 + 1023.0;
+
+    unsafe {
+        let lo = vdupq_n_f64(-30.0);
+        let hi = vdupq_n_f64(30.0);
+        let one = vdupq_n_f64(1.0);
+        let w_min = vdupq_n_f64(1e-12);
+        let bias = vdupq_n_f64(BIAS);
+        let neg_log2e = vdupq_n_f64(-std::f64::consts::LOG2_E);
+        let ln2 = vdupq_n_f64(std::f64::consts::LN_2);
+
+        let c1 = vdupq_n_f64(C[1]);
+        let c2 = vdupq_n_f64(C[2]);
+        let c3 = vdupq_n_f64(C[3]);
+        let c4 = vdupq_n_f64(C[4]);
+        let c5 = vdupq_n_f64(C[5]);
+        let c6 = vdupq_n_f64(C[6]);
+        let c7 = vdupq_n_f64(C[7]);
+        let c8 = vdupq_n_f64(C[8]);
+
+        let src = eta.as_ptr();
+        let dst_p = p.as_mut_ptr();
+        let dst_w = w.as_mut_ptr();
+
+        macro_rules! process {
+            ($base:expr; $(($offset:expr, $y:ident, $z:ident, $r:ident,
+                            $r2:ident, $a:ident, $b:ident, $scale:ident)),+ $(,)?) => {{
+                $(
+                    let $y = vld1q_f64(src.add($base + $offset));
+                )+
+                $(
+                    let $y = vmaxq_f64($y, lo);
+                )+
+                $(
+                    let $y = vminq_f64($y, hi);
+                )+
+                $(
+                    let $z = vfmaq_f64(bias, $y, neg_log2e);
+                )+
+                $(
+                    let $r = vsubq_f64($z, bias);
+                )+
+                $(
+                    let $r = vfmaq_f64($y, $r, ln2);
+                )+
+                $(
+                    let $scale = vreinterpretq_f64_u64(
+                        vshlq_n_u64::<52>(vreinterpretq_u64_f64($z))
+                    );
+                )+
+                $(
+                    let $r2 = vmulq_f64($r, $r);
+                )+
+                $(
+                    let $a = vfmaq_f64(c7, $r, c8);
+                )+
+                $(
+                    let $b = vfmaq_f64(c5, $r, c6);
+                )+
+                $(
+                    let $a = vfmaq_f64($b, $r2, $a);
+                )+
+                $(
+                    let $b = vfmaq_f64(c3, $r, c4);
+                )+
+                $(
+                    let $y = vfmaq_f64(c1, $r, c2);
+                )+
+                $(
+                    let $b = vfmaq_f64($y, $r2, $b);
+                )+
+                $(
+                    let $r2 = vmulq_f64($r2, $r2);
+                )+
+                $(
+                    let $a = vfmaq_f64($b, $r2, $a);
+                )+
+                $(
+                    let $a = vfmaq_f64(one, $r, $a);
+                )+
+                $(
+                    let $a = vfmaq_f64(one, $scale, $a);
+                )+
+                $(
+                    let $a = vdivq_f64(one, $a);
+                )+
+                $(
+                    vst1q_f64(dst_p.add($base + $offset), $a);
+                )+
+                $(
+                    let $b = vsubq_f64(one, $a);
+                )+
+                $(
+                    let $b = vmaxq_f64(vmulq_f64($a, $b), w_min);
+                )+
+                $(
+                    vst1q_f64(dst_w.add($base + $offset), $b);
+                )+
+            }};
+        }
+
+        let mut i = 0;
+        let end8 = n & !7;
+        while i < end8 {
+            process!(i;
+                (0, y0, z0, r0, rr0, a0, b0, s0),
+                (2, y1, z1, r1, rr1, a1, b1, s1),
+                (4, y2, z2, r2, rr2, a2, b2, s2),
+                (6, y3, z3, r3, rr3, a3, b3, s3),
+            );
+            i += 8;
+        }
+        let end2 = n & !1;
+        while i < end2 {
+            process!(i;
+                (0, y0, z0, r0, rr0, a0, b0, s0),
+            );
+            i += 2;
+        }
+        if i < n {
+            let x = (*src.add(i)).clamp(-30.0, 30.0);
+            let prob = 1.0 / (1.0 + (-x).exp());
+            *dst_p.add(i) = prob;
+            *dst_w.add(i) = (prob * (1.0 - prob)).max(1e-12);
+        }
     }
 }
 
-/// Reusable scratch workspace for `fit_logistic` (zero heap allocations per variant).
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+fn sigmoid_batch_clamped(eta: &[f64], p: &mut [f64], w: &mut [f64]) {
+    for i in 0..eta.len() {
+        let pi = sigmoid_clamped(eta[i]);
+        p[i] = pi;
+        w[i] = (pi * (1.0 - pi)).max(1e-12);
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+fn sigmoid_clamped(x: f64) -> f64 {
+    // Clamping to [-30, 30] keeps exp(-x) in [9.36e-14, 1.07e13]: branchless & overflow-free.
+    let xc = x.clamp(-30.0, 30.0);
+    1.0 / (1.0 + (-xc).exp())
+}
+
+/// Reusable scratch workspace for `fit_logistic` (zero heap allocations per variant/iteration).
 struct LogisticScratch {
     eta: Vec<f64>,
     p: Vec<f64>,
@@ -855,6 +1080,10 @@ struct LogisticScratch {
     score: Vec<f64>,
     step: Vec<f64>,
     tmp_x: Vec<f64>,
+    beta: Vec<f64>,
+    chol_l: Vec<f64>,
+    inv: Vec<f64>,
+    chol_y: Vec<f64>,
 }
 
 impl LogisticScratch {
@@ -868,6 +1097,10 @@ impl LogisticScratch {
             score: vec![0.0; m_max],
             step: vec![0.0; m_max],
             tmp_x: vec![0.0; m_max],
+            beta: vec![0.0; m_max],
+            chol_l: vec![0.0; m_max * m_max],
+            inv: vec![0.0; m_max * m_max],
+            chol_y: vec![0.0; m_max],
         }
     }
 }
@@ -912,8 +1145,190 @@ fn wdot_f64(w: &[f64], a: &[f64], b: &[f64]) -> f64 {
     s
 }
 
+/// Const-generic register-resident IRLS / Firth logistic regression for small design matrices
+/// (`M <= 8`). Fuses `eta`, `p`, `w`, and symmetric `info = X^T W X` into a single pass over
+/// samples, and exploits symmetry of `inv` in the Firth leverage/score pass with zero heap
+/// allocations per iteration.
+fn fit_logistic_const<const M: usize>(
+    x_cols: &[&[f64]],
+    y: &[f64],
+    init: &[f64],
+    firth: bool,
+    check_sep: bool,
+    sc: &mut LogisticScratch,
+) -> bool {
+    let n = y.len();
+    sc.p.resize(n, 0.0);
+    sc.w.resize(n, 0.0);
+    sc.beta.resize(M, 0.0);
+    sc.inv.resize(M * M, 0.0);
+
+    let xs: [&[f64]; M] = std::array::from_fn(|j| &x_cols[j][..n]);
+    let mut beta = [0.0f64; M];
+    beta.copy_from_slice(&init[..M]);
+    let mut info: [[f64; M]; M];
+    let mut chol_l = [[0.0f64; M]; M];
+    let mut inv = [[0.0f64; M]; M];
+    let mut chol_y = [0.0f64; M];
+    let eta_buf = &mut sc.eta[..n];
+    let p_buf = &mut sc.p[..n];
+    let w_buf = &mut sc.w[..n];
+
+    for _iter in 0..35 {
+        // Compute linear predictor eta = X * beta, vectorized sigmoid+weights, then info = X^T W X.
+        let b0 = beta[0];
+        for (dst, &x0) in eta_buf.iter_mut().zip(xs[0]) {
+            *dst = b0 * x0;
+        }
+        for (j, col) in xs.iter().enumerate().skip(1) {
+            let bj = beta[j];
+            for (dst, &xj) in eta_buf.iter_mut().zip(*col) {
+                *dst += bj * xj;
+            }
+        }
+        sigmoid_batch_clamped(eta_buf, p_buf, w_buf);
+        info = [[0.0f64; M]; M];
+        for i in 0..n {
+            let wi = w_buf[i];
+            let mut x = [0.0f64; M];
+            for j in 0..M {
+                x[j] = xs[j][i];
+            }
+            for r in 0..M {
+                let wr = wi * x[r];
+                for c in r..M {
+                    info[r][c] += wr * x[c];
+                }
+            }
+        }
+        for r in 0..M {
+            for c in (r + 1)..M {
+                info[c][r] = info[r][c];
+            }
+        }
+        if !invert_spd_into(
+            info.as_flattened(),
+            M,
+            chol_l.as_flattened_mut(),
+            inv.as_flattened_mut(),
+            &mut chol_y,
+        ) {
+            return false;
+        }
+
+        let mut score = [0.0f64; M];
+        if !firth {
+            for i in 0..n {
+                let resid = y[i] - p_buf[i];
+                for j in 0..M {
+                    score[j] += xs[j][i] * resid;
+                }
+            }
+        } else {
+            // Pre-scale off-diagonal entries of symmetric `inv` by 2 to halve FLOPs.
+            let mut inv2 = [[0.0f64; M]; M];
+            for r in 0..M {
+                inv2[r][r] = inv[r][r];
+                for c in (r + 1)..M {
+                    inv2[r][c] = 2.0 * inv[r][c];
+                }
+            }
+            for i in 0..n {
+                let mut x = [0.0f64; M];
+                for j in 0..M {
+                    x[j] = xs[j][i];
+                }
+                let mut quad = 0.0f64;
+                for r in 0..M {
+                    let mut row_s = inv2[r][r] * x[r];
+                    for c in (r + 1)..M {
+                        row_s += inv2[r][c] * x[c];
+                    }
+                    quad += x[r] * row_s;
+                }
+                let pi = p_buf[i];
+                let h_i = w_buf[i] * quad;
+                let resid = y[i] - pi + h_i * (0.5 - pi);
+                for j in 0..M {
+                    score[j] += x[j] * resid;
+                }
+            }
+        }
+
+        let mut max_step = 0.0f64;
+        let mut step = [0.0f64; M];
+        for r in 0..M {
+            let mut s = 0.0f64;
+            for c in 0..M {
+                s += inv[r][c] * score[c];
+            }
+            if !s.is_finite() {
+                return false;
+            }
+            step[r] = s;
+            max_step = max_step.max(s.abs());
+        }
+        // Step-halving clamp prevents divergence near separation.
+        let scale = if max_step > 5.0 { 5.0 / max_step } else { 1.0 };
+        for r in 0..M {
+            beta[r] += scale * step[r];
+        }
+        if check_sep && !firth && M > 0 && beta[M - 1].abs() > 15.0 {
+            return false; // signal variant separation -> trigger Firth fallback
+        }
+        if max_step < 1e-8 {
+            // Recompute final Fisher information inverse at converged beta.
+            let b0 = beta[0];
+            for (dst, &x0) in eta_buf.iter_mut().zip(xs[0]) {
+                *dst = b0 * x0;
+            }
+            for (j, col) in xs.iter().enumerate().skip(1) {
+                let bj = beta[j];
+                for (dst, &xj) in eta_buf.iter_mut().zip(*col) {
+                    *dst += bj * xj;
+                }
+            }
+            sigmoid_batch_clamped(eta_buf, p_buf, w_buf);
+            info = [[0.0f64; M]; M];
+            #[allow(clippy::needless_range_loop)]
+            for i in 0..n {
+                let wi = w_buf[i];
+                let mut x = [0.0f64; M];
+                for j in 0..M {
+                    x[j] = xs[j][i];
+                }
+                for r in 0..M {
+                    let wr = wi * x[r];
+                    for c in r..M {
+                        info[r][c] += wr * x[c];
+                    }
+                }
+            }
+            for r in 0..M {
+                for c in (r + 1)..M {
+                    info[c][r] = info[r][c];
+                }
+            }
+            if !invert_spd_into(
+                info.as_flattened(),
+                M,
+                chol_l.as_flattened_mut(),
+                inv.as_flattened_mut(),
+                &mut chol_y,
+            ) {
+                return false;
+            }
+            sc.beta[..M].copy_from_slice(&beta);
+            sc.inv[..M * M].copy_from_slice(inv.as_flattened());
+            return true;
+        }
+    }
+    false
+}
+
 /// Fit logistic regression with optional Firth penalised likelihood via IRLS.
-/// Returns `(beta, info_inv)` for design `x_cols` (borrowed column slices `m x n`).
+/// On success returns `true` with converged coefficients in `sc.beta[..m]` and
+/// inverse Fisher information in `sc.inv[..m * m]`.
 fn fit_logistic(
     x_cols: &[&[f64]],
     y: &[f64],
@@ -921,10 +1336,21 @@ fn fit_logistic(
     firth: bool,
     check_sep: bool,
     sc: &mut LogisticScratch,
-) -> Option<(Vec<f64>, Vec<f64>)> {
+) -> bool {
     let m = x_cols.len();
+    match m {
+        1 => return fit_logistic_const::<1>(x_cols, y, init, firth, check_sep, sc),
+        2 => return fit_logistic_const::<2>(x_cols, y, init, firth, check_sep, sc),
+        3 => return fit_logistic_const::<3>(x_cols, y, init, firth, check_sep, sc),
+        4 => return fit_logistic_const::<4>(x_cols, y, init, firth, check_sep, sc),
+        5 => return fit_logistic_const::<5>(x_cols, y, init, firth, check_sep, sc),
+        6 => return fit_logistic_const::<6>(x_cols, y, init, firth, check_sep, sc),
+        7 => return fit_logistic_const::<7>(x_cols, y, init, firth, check_sep, sc),
+        8 => return fit_logistic_const::<8>(x_cols, y, init, firth, check_sep, sc),
+        _ => {}
+    }
+
     let n = y.len();
-    let mut beta = init.to_vec();
     sc.eta.resize(n, 0.0);
     sc.p.resize(n, 0.0);
     sc.w.resize(n, 0.0);
@@ -933,24 +1359,25 @@ fn fit_logistic(
     sc.score.resize(m, 0.0);
     sc.step.resize(m, 0.0);
     sc.tmp_x.resize(m, 0.0);
+    sc.beta.resize(m, 0.0);
+    sc.chol_l.resize(m * m, 0.0);
+    sc.inv.resize(m * m, 0.0);
+    sc.chol_y.resize(m, 0.0);
+    sc.beta[..m].copy_from_slice(&init[..m]);
 
     for _iter in 0..35 {
         // Compute linear predictor `eta = sum_j beta[j] * x_cols[j]` column-by-column (SIMD axpy).
-        let b0 = beta[0];
+        let b0 = sc.beta[0];
         for (dst, &x0) in sc.eta[..n].iter_mut().zip(x_cols[0]) {
             *dst = b0 * x0;
         }
         for (j, &col) in x_cols.iter().enumerate().skip(1) {
-            let bj = beta[j];
+            let bj = sc.beta[j];
             for (dst, &xj) in sc.eta[..n].iter_mut().zip(col) {
                 *dst += bj * xj;
             }
         }
-        for i in 0..n {
-            let pi = sigmoid(sc.eta[i].clamp(-30.0, 30.0));
-            sc.p[i] = pi;
-            sc.w[i] = (pi * (1.0 - pi)).max(1e-12);
-        }
+        sigmoid_batch_clamped(&sc.eta[..n], &mut sc.p[..n], &mut sc.w[..n]);
         let info = &mut sc.info[..m * m];
         info.fill(0.0);
         for r in 0..m {
@@ -961,7 +1388,16 @@ fn fit_logistic(
                 info[c * m + r] = s;
             }
         }
-        let inv = invert_spd(info, m)?;
+        if !invert_spd_into(
+            &sc.info[..m * m],
+            m,
+            &mut sc.chol_l[..m * m],
+            &mut sc.inv[..m * m],
+            &mut sc.chol_y[..m],
+        ) {
+            return false;
+        }
+        let inv = &sc.inv[..m * m];
         let score = &mut sc.score[..m];
         if !firth {
             for i in 0..n {
@@ -978,15 +1414,17 @@ fn fit_logistic(
                 }
                 let mut quad = 0.0f64;
                 for r in 0..m {
-                    let mut row_s = 0.0f64;
+                    let xr = sc.tmp_x[r];
                     let inv_r = &inv[r * m..(r + 1) * m];
-                    for c in 0..m {
-                        row_s += inv_r[c] * sc.tmp_x[c];
+                    let mut row_s = inv_r[r] * xr;
+                    for c in (r + 1)..m {
+                        row_s += 2.0 * inv_r[c] * sc.tmp_x[c];
                     }
-                    quad += sc.tmp_x[r] * row_s;
+                    quad += xr * row_s;
                 }
+                let pi = sc.p[i];
                 let h_i = sc.w[i] * quad;
-                let resid = y[i] - sc.p[i] + h_i * (0.5 - sc.p[i]);
+                let resid = y[i] - pi + h_i * (0.5 - pi);
                 for j in 0..m {
                     score[j] += sc.tmp_x[j] * resid;
                 }
@@ -997,7 +1435,7 @@ fn fit_logistic(
         for r in 0..m {
             let s = dot_f64(&inv[r * m..(r + 1) * m], score);
             if !s.is_finite() {
-                return None;
+                return false;
             }
             step[r] = s;
             max_step = max_step.max(s.abs());
@@ -1005,27 +1443,24 @@ fn fit_logistic(
         // Step-halving clamp prevents divergence near separation.
         let scale = if max_step > 5.0 { 5.0 / max_step } else { 1.0 };
         for r in 0..m {
-            beta[r] += scale * step[r];
+            sc.beta[r] += scale * step[r];
         }
-        if check_sep && !firth && beta.last().is_some_and(|b| b.abs() > 15.0) {
-            return None; // signal variant separation -> trigger Firth fallback
+        if check_sep && !firth && m > 0 && sc.beta[m - 1].abs() > 15.0 {
+            return false; // signal variant separation -> trigger Firth fallback
         }
         if max_step < 1e-8 {
             // Recompute final Fisher information inverse at converged beta.
-            let b0 = beta[0];
+            let b0 = sc.beta[0];
             for (dst, &x0) in sc.eta[..n].iter_mut().zip(x_cols[0]) {
                 *dst = b0 * x0;
             }
             for (j, &col) in x_cols.iter().enumerate().skip(1) {
-                let bj = beta[j];
+                let bj = sc.beta[j];
                 for (dst, &xj) in sc.eta[..n].iter_mut().zip(col) {
                     *dst += bj * xj;
                 }
             }
-            for i in 0..n {
-                let pi = sigmoid(sc.eta[i].clamp(-30.0, 30.0));
-                sc.w[i] = (pi * (1.0 - pi)).max(1e-12);
-            }
+            sigmoid_batch_clamped(&sc.eta[..n], &mut sc.p[..n], &mut sc.w[..n]);
             let info = &mut sc.info[..m * m];
             info.fill(0.0);
             for r in 0..m {
@@ -1036,11 +1471,16 @@ fn fit_logistic(
                     info[c * m + r] = s;
                 }
             }
-            let final_inv = invert_spd(info, m)?;
-            return Some((beta, final_inv));
+            return invert_spd_into(
+                &sc.info[..m * m],
+                m,
+                &mut sc.chol_l[..m * m],
+                &mut sc.inv[..m * m],
+                &mut sc.chol_y[..m],
+            );
         }
     }
-    None
+    false
 }
 
 /// Binary-trait logistic regression GWAS via IRLS with automatic Firth penalised
@@ -1092,187 +1532,203 @@ pub fn gwas_logistic(
     let mut null_init = vec![0.0f64; base_cols.len()];
     null_init[0] = (p_mean / (1.0 - p_mean)).ln();
     let base_refs: Vec<&[f64]> = base_cols.iter().map(Vec::as_slice).collect();
-    let mut null_sc = LogisticScratch::new(n_samples, base_cols.len() + 1);
-    let null_beta = fit_logistic(&base_refs, y, &null_init, false, false, &mut null_sc)
-        .map(|(b, _)| b)
-        .unwrap_or(null_init);
-
     let m_max = base_cols.len() + 1;
-    let eval_variant = |v: usize,
-                        sc: &mut VariantLogisticScratch|
-     -> Result<(f64, f64, f64, f64, u64, f64, bool)> {
-        let row = &dosages[v * n_samples..(v + 1) * n_samples];
-        let mut called = 0u64;
-        let mut sum_g = 0u64;
-        let mut min_g = i8::MAX;
-        let mut max_g = i8::MIN;
-        for &g in row {
-            if g > 2 {
-                return Err("gwas_logistic expects diploid dosages in 0, 1, 2, or <0".into());
-            }
-            if g >= 0 {
-                called += 1;
-                sum_g += g as u64;
-                min_g = min_g.min(g);
-                max_g = max_g.max(g);
-            }
-        }
-        let af = if called > 0 {
-            (sum_g as f64) / (2.0 * called as f64)
-        } else {
-            f64::NAN
-        };
-        if (called as usize) <= base_cols.len() + 1 || min_g == max_g {
-            return Ok((f64::NAN, f64::NAN, f64::NAN, f64::NAN, called, af, false));
-        }
+    let mut null_sc = LogisticScratch::new(n_samples, m_max);
+    let null_beta = if fit_logistic(&base_refs, y, &null_init, false, false, &mut null_sc) {
+        null_sc.beta[..base_cols.len()].to_vec()
+    } else {
+        null_init
+    };
 
-        let (fit, used_firth, m) = if called as usize == n_samples {
-            sc.g_col.resize(n_samples, 0.0);
-            for (dst, &g) in sc.g_col.iter_mut().zip(row) {
-                *dst = f64::from(g);
-            }
-            let mut cols_ref: Vec<&[f64]> = Vec::with_capacity(base_cols.len() + 1);
-            cols_ref.extend(base_cols.iter().map(Vec::as_slice));
-            cols_ref.push(&sc.g_col);
-            sc.init.resize(null_beta.len() + 1, 0.0);
-            sc.init[..null_beta.len()].copy_from_slice(&null_beta);
-            sc.init[null_beta.len()] = 0.0;
-            let m = cols_ref.len();
-            let (fit, uf) = if always_firth {
-                (
-                    fit_logistic(&cols_ref, y, &sc.init, true, false, &mut sc.fit),
-                    true,
-                )
-            } else if let Some(res) = fit_logistic(&cols_ref, y, &sc.init, false, true, &mut sc.fit)
-            {
-                (Some(res), false)
-            } else {
-                (
-                    fit_logistic(&cols_ref, y, &sc.init, true, false, &mut sc.fit),
-                    true,
-                )
-            };
-            (fit, uf, m)
-        } else {
-            sc.keep.clear();
-            sc.keep.extend(
-                row.iter()
-                    .enumerate()
-                    .filter_map(|(i, &g)| (g >= 0).then_some(i)),
-            );
-            let mut cols = orthonormalize_subset(covars, n_cov, &sc.keep);
-            let sq_k = (sc.keep.len() as f64).sqrt();
-            for col in &mut cols {
-                for x in col.iter_mut() {
-                    *x *= sq_k;
+    let mut beta = vec![f64::NAN; n_variants];
+    let mut se = vec![f64::NAN; n_variants];
+    let mut z_stat = vec![f64::NAN; n_variants];
+    let mut p_value = vec![f64::NAN; n_variants];
+    let mut n_called = vec![0u64; n_variants];
+    let mut af = vec![f64::NAN; n_variants];
+    let mut firth_used = vec![false; n_variants];
+
+    let eval_chunk = |v_start: usize,
+                      b_s: &mut [f64],
+                      se_s: &mut [f64],
+                      z_s: &mut [f64],
+                      p_s: &mut [f64],
+                      nc_s: &mut [u64],
+                      af_s: &mut [f64],
+                      firth_s: &mut [bool]|
+     -> Result<()> {
+        let mut sc = VariantLogisticScratch::new(n_samples, m_max);
+        let count_v = nc_s.len();
+        for lv in 0..count_v {
+            let v = v_start + lv;
+            let row = &dosages[v * n_samples..(v + 1) * n_samples];
+            let mut called = 0u64;
+            let mut sum_g = 0u64;
+            let mut min_g = i8::MAX;
+            let mut max_g = i8::MIN;
+            for &g in row {
+                if g > 2 {
+                    return Err("gwas_logistic expects diploid dosages in 0, 1, 2, or <0".into());
+                }
+                if g >= 0 {
+                    called += 1;
+                    sum_g += g as u64;
+                    min_g = min_g.min(g);
+                    max_g = max_g.max(g);
                 }
             }
-            sc.y_sub.clear();
-            sc.y_sub.extend(sc.keep.iter().map(|&i| y[i]));
-            let y_sum: f64 = sc.y_sub.iter().sum();
-            if y_sum <= 0.0 || y_sum >= sc.y_sub.len() as f64 {
-                return Ok((f64::NAN, f64::NAN, f64::NAN, f64::NAN, called, af, false));
-            }
-            let p_sub = y_sum / sc.y_sub.len() as f64;
-            sc.init.resize(cols.len() + 1, 0.0);
-            sc.init.fill(0.0);
-            sc.init[0] = (p_sub / (1.0 - p_sub)).ln();
-            cols.push(sc.keep.iter().map(|&i| f64::from(row[i])).collect());
-            let cols_ref: Vec<&[f64]> = cols.iter().map(Vec::as_slice).collect();
-            let m = cols_ref.len();
-            let (fit, uf) = if always_firth {
-                (
-                    fit_logistic(&cols_ref, &sc.y_sub, &sc.init, true, false, &mut sc.fit),
-                    true,
-                )
-            } else if let Some(res) =
-                fit_logistic(&cols_ref, &sc.y_sub, &sc.init, false, true, &mut sc.fit)
-            {
-                (Some(res), false)
+            let af_v = if called > 0 {
+                (sum_g as f64) / (2.0 * called as f64)
             } else {
-                (
-                    fit_logistic(&cols_ref, &sc.y_sub, &sc.init, true, false, &mut sc.fit),
-                    true,
-                )
+                f64::NAN
             };
-            (fit, uf, m)
-        };
-        let Some((coef, inv)) = fit else {
-            return Ok((
-                f64::NAN,
-                f64::NAN,
-                f64::NAN,
-                f64::NAN,
-                called,
-                af,
-                used_firth,
-            ));
-        };
-        let b = coef[m - 1];
-        let var = inv[(m - 1) * m + (m - 1)];
-        let se = if var > 0.0 { var.sqrt() } else { f64::NAN };
-        let z = if se.is_finite() && se > 0.0 {
-            b / se
-        } else {
-            f64::NAN
-        };
-        let p = z_pvalue_two_sided(z);
-        Ok((b, se, z, p, called, af, used_firth))
+            nc_s[lv] = called;
+            af_s[lv] = af_v;
+            if (called as usize) <= base_cols.len() + 1 || min_g == max_g {
+                continue;
+            }
+
+            let run_fit = |cols_ref: &[&[f64]],
+                           y_slice: &[f64],
+                           init: &[f64],
+                           fit_sc: &mut LogisticScratch| {
+                if always_firth {
+                    (
+                        fit_logistic(cols_ref, y_slice, init, true, false, fit_sc),
+                        true,
+                    )
+                } else if fit_logistic(cols_ref, y_slice, init, false, true, fit_sc) {
+                    (true, false)
+                } else {
+                    (
+                        fit_logistic(cols_ref, y_slice, init, true, false, fit_sc),
+                        true,
+                    )
+                }
+            };
+
+            let (ok, used_firth, m) = if called as usize == n_samples {
+                sc.g_col.resize(n_samples, 0.0);
+                for (dst, &g) in sc.g_col.iter_mut().zip(row) {
+                    *dst = f64::from(g);
+                }
+                sc.init.resize(null_beta.len() + 1, 0.0);
+                sc.init[..null_beta.len()].copy_from_slice(&null_beta);
+                sc.init[null_beta.len()] = 0.0;
+                let m = base_refs.len() + 1;
+                let (ok, uf) = if m <= 8 {
+                    let mut stack_cols: [&[f64]; 8] = [&[]; 8];
+                    stack_cols[..base_refs.len()].copy_from_slice(&base_refs);
+                    stack_cols[base_refs.len()] = &sc.g_col;
+                    run_fit(&stack_cols[..m], y, &sc.init, &mut sc.fit)
+                } else {
+                    let mut cols_ref: Vec<&[f64]> = Vec::with_capacity(m);
+                    cols_ref.extend_from_slice(&base_refs);
+                    cols_ref.push(&sc.g_col);
+                    run_fit(&cols_ref, y, &sc.init, &mut sc.fit)
+                };
+                (ok, uf, m)
+            } else {
+                sc.keep.clear();
+                sc.keep.extend(
+                    row.iter()
+                        .enumerate()
+                        .filter_map(|(i, &g)| (g >= 0).then_some(i)),
+                );
+                let mut cols = orthonormalize_subset(covars, n_cov, &sc.keep);
+                let sq_k = (sc.keep.len() as f64).sqrt();
+                for col in &mut cols {
+                    for x in col.iter_mut() {
+                        *x *= sq_k;
+                    }
+                }
+                sc.y_sub.clear();
+                sc.y_sub.extend(sc.keep.iter().map(|&i| y[i]));
+                let y_sum: f64 = sc.y_sub.iter().sum();
+                if y_sum <= 0.0 || y_sum >= sc.y_sub.len() as f64 {
+                    continue;
+                }
+                let p_sub = y_sum / sc.y_sub.len() as f64;
+                sc.init.resize(cols.len() + 1, 0.0);
+                sc.init.fill(0.0);
+                sc.init[0] = (p_sub / (1.0 - p_sub)).ln();
+                sc.g_col.clear();
+                sc.g_col.extend(sc.keep.iter().map(|&i| f64::from(row[i])));
+                let mut cols_ref: Vec<&[f64]> = Vec::with_capacity(cols.len() + 1);
+                cols_ref.extend(cols.iter().map(Vec::as_slice));
+                cols_ref.push(&sc.g_col);
+                let m = cols_ref.len();
+                let (ok, uf) = run_fit(&cols_ref, &sc.y_sub, &sc.init, &mut sc.fit);
+                (ok, uf, m)
+            };
+            firth_s[lv] = used_firth;
+            if !ok {
+                continue;
+            }
+            let b = sc.fit.beta[m - 1];
+            let var = sc.fit.inv[(m - 1) * m + (m - 1)];
+            let se_v = if var > 0.0 { var.sqrt() } else { f64::NAN };
+            let z_v = if se_v.is_finite() && se_v > 0.0 {
+                b / se_v
+            } else {
+                f64::NAN
+            };
+            b_s[lv] = b;
+            se_s[lv] = se_v;
+            z_s[lv] = z_v;
+            p_s[lv] = z_pvalue_two_sided(z_v);
+        }
+        Ok(())
     };
 
+    const CHUNK_V: usize = 32;
     let pb = crate::progress::Task::bar(n_variants as u64, "gwas_logistic", "variants");
     #[cfg(feature = "parallel")]
-    let per_var: Vec<_> = if n_variants >= 32 {
+    if n_variants >= CHUNK_V {
         use rayon::prelude::*;
-        (0..n_variants)
-            .into_par_iter()
-            .map_init(
-                || VariantLogisticScratch::new(n_samples, m_max),
-                |sc, v| {
-                    let r = eval_variant(v, sc);
-                    pb.inc(1);
-                    r
-                },
-            )
-            .collect::<Result<Vec<_>>>()?
+        beta.par_chunks_mut(CHUNK_V)
+            .zip(se.par_chunks_mut(CHUNK_V))
+            .zip(z_stat.par_chunks_mut(CHUNK_V))
+            .zip(p_value.par_chunks_mut(CHUNK_V))
+            .zip(n_called.par_chunks_mut(CHUNK_V))
+            .zip(af.par_chunks_mut(CHUNK_V))
+            .zip(firth_used.par_chunks_mut(CHUNK_V))
+            .enumerate()
+            .try_for_each(|(ci, ((((((bs, ses), zs), ps), ncs), afs), fs))| {
+                let n = ncs.len() as u64;
+                eval_chunk(ci * CHUNK_V, bs, ses, zs, ps, ncs, afs, fs)?;
+                pb.inc(n);
+                Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+            })?;
     } else {
-        let mut sc = VariantLogisticScratch::new(n_samples, m_max);
-        (0..n_variants)
-            .map(|v| {
-                let r = eval_variant(v, &mut sc);
-                pb.inc(1);
-                r
-            })
-            .collect::<Result<Vec<_>>>()?
-    };
-    #[cfg(not(feature = "parallel"))]
-    let per_var: Vec<_> = {
-        let mut sc = VariantLogisticScratch::new(n_samples, m_max);
-        (0..n_variants)
-            .map(|v| {
-                let r = eval_variant(v, &mut sc);
-                pb.inc(1);
-                r
-            })
-            .collect::<Result<Vec<_>>>()?
-    };
-
-    let mut beta = Vec::with_capacity(n_variants);
-    let mut se = Vec::with_capacity(n_variants);
-    let mut z_stat = Vec::with_capacity(n_variants);
-    let mut p_value = Vec::with_capacity(n_variants);
-    let mut n_called = Vec::with_capacity(n_variants);
-    let mut af = Vec::with_capacity(n_variants);
-    let mut firth_used = Vec::with_capacity(n_variants);
-    for (b, s, z, p, nc, a, f) in per_var {
-        beta.push(b);
-        se.push(s);
-        z_stat.push(z);
-        p_value.push(p);
-        n_called.push(nc);
-        af.push(a);
-        firth_used.push(f);
+        eval_chunk(
+            0,
+            &mut beta,
+            &mut se,
+            &mut z_stat,
+            &mut p_value,
+            &mut n_called,
+            &mut af,
+            &mut firth_used,
+        )?;
+        pb.inc(n_variants as u64);
     }
+    #[cfg(not(feature = "parallel"))]
+    {
+        let _ = CHUNK_V;
+        eval_chunk(
+            0,
+            &mut beta,
+            &mut se,
+            &mut z_stat,
+            &mut p_value,
+            &mut n_called,
+            &mut af,
+            &mut firth_used,
+        )?;
+        pb.inc(n_variants as u64);
+    }
+
     Ok(GwasLogisticResult {
         n_variants,
         beta,

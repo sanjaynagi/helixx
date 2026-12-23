@@ -31,26 +31,90 @@ fn validate_matrix(data: &[i8], n_variants: usize, n_cols: usize) -> Result<()> 
 }
 
 /// Cache-blocked `(32x32)` transpose from `(n_variants, n_cols)` to `(n_cols, n_variants)`.
+/// Parallelises across output column strips when `parallel` is enabled and the matrix is large.
 fn transpose(data: &[i8], n_variants: usize, n_cols: usize) -> Vec<u8> {
     let mut out = vec![0u8; n_variants * n_cols];
     const T: usize = 32;
-    let mut r0 = 0usize;
-    while r0 < n_variants {
-        let r1 = (r0 + T).min(n_variants);
-        let mut c0 = 0usize;
-        while c0 < n_cols {
-            let c1 = (c0 + T).min(n_cols);
+    let fill_strip = |c0: usize, strip: &mut [u8]| {
+        let strip_cols = strip.len() / n_variants;
+        let mut r0 = 0usize;
+        while r0 < n_variants {
+            let r1 = (r0 + T).min(n_variants);
             for r in r0..r1 {
-                let row = &data[r * n_cols..];
-                for c in c0..c1 {
-                    out[c * n_variants + r] = row[c] as u8;
+                let row = &data[r * n_cols + c0..r * n_cols + c0 + strip_cols];
+                for (lc, &val) in row.iter().enumerate() {
+                    strip[lc * n_variants + r] = val as u8;
                 }
             }
-            c0 = c1;
+            r0 = r1;
         }
-        r0 = r1;
+    };
+    if n_variants == 0 || n_cols == 0 {
+        return out;
+    }
+    #[cfg(feature = "parallel")]
+    if n_variants.saturating_mul(n_cols) >= 65_536 && n_cols >= T {
+        use rayon::prelude::*;
+        out.par_chunks_mut(T * n_variants)
+            .enumerate()
+            .for_each(|(si, strip)| fill_strip(si * T, strip));
+        return out;
+    }
+    for (si, strip) in out.chunks_mut(T * n_variants).enumerate() {
+        fill_strip(si * T, strip);
     }
     out
+}
+
+/// Cache-blocked `(32x32)` transpose returning `None` if any element is negative (`< 0`).
+/// Fuses missing-call detection into the transpose pass to avoid a separate full-matrix scan.
+fn transpose_checked(data: &[i8], n_variants: usize, n_cols: usize) -> Option<Vec<u8>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut out = vec![0u8; n_variants * n_cols];
+    if n_variants == 0 || n_cols == 0 {
+        return Some(out);
+    }
+    const T: usize = 32;
+    let has_neg = AtomicBool::new(false);
+    let fill_strip = |c0: usize, strip: &mut [u8]| {
+        if has_neg.load(Ordering::Relaxed) {
+            return;
+        }
+        let strip_cols = strip.len() / n_variants;
+        let mut r0 = 0usize;
+        while r0 < n_variants {
+            let r1 = (r0 + T).min(n_variants);
+            let mut neg_acc = 0u8;
+            for r in r0..r1 {
+                let row = &data[r * n_cols + c0..r * n_cols + c0 + strip_cols];
+                for (lc, &val) in row.iter().enumerate() {
+                    let b = val as u8;
+                    neg_acc |= b;
+                    strip[lc * n_variants + r] = b;
+                }
+            }
+            if (neg_acc & 0x80) != 0 {
+                has_neg.store(true, Ordering::Relaxed);
+                return;
+            }
+            r0 = r1;
+        }
+    };
+    #[cfg(feature = "parallel")]
+    if n_variants.saturating_mul(n_cols) >= 65_536 && n_cols >= T {
+        use rayon::prelude::*;
+        out.par_chunks_mut(T * n_variants)
+            .enumerate()
+            .for_each(|(si, strip)| fill_strip(si * T, strip));
+        return (!has_neg.load(Ordering::Relaxed)).then_some(out);
+    }
+    for (si, strip) in out.chunks_mut(T * n_variants).enumerate() {
+        fill_strip(si * T, strip);
+        if has_neg.load(Ordering::Relaxed) {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 /// Fast non-cryptographic hasher for contiguous haplotype/genotype slices.
@@ -83,7 +147,6 @@ fn identity_stats<'a>(
     start: usize,
     stop: usize,
     counts: &mut FxMap<&'a [u8], u64>,
-    freqs: &mut Vec<f64>,
 ) -> (f64, f64, f64, f64) {
     if n_cols == 0 || start >= stop {
         return (f64::NAN, f64::NAN, f64::NAN, f64::NAN);
@@ -93,38 +156,44 @@ fn identity_stats<'a>(
         let slice = &transposed[c * n_variants + start..c * n_variants + stop];
         *counts.entry(slice).or_insert(0) += 1;
     }
+    let mut c0 = 0u64;
+    let mut c1 = 0u64;
+    let mut c2 = 0u64;
+    let mut sum_sq = 0u128;
+    for &v in counts.values() {
+        let vu = v as u128;
+        sum_sq += vu * vu;
+        if v >= c0 {
+            c2 = c1;
+            c1 = c0;
+            c0 = v;
+        } else if v >= c1 {
+            c2 = c1;
+            c1 = v;
+        } else if v > c2 {
+            c2 = v;
+        }
+    }
+    let c0u = c0 as u128;
+    let c1u = c1 as u128;
+    let c2u = c2 as u128;
     let inv = 1.0 / (n_cols as f64);
-    freqs.clear();
-    freqs.extend(counts.values().map(|&v| (v as f64) * inv));
-    freqs.sort_unstable_by(|a, b| b.total_cmp(a));
-    let s1: f64 = freqs.iter().map(|&f| f * f).sum();
-    let f0 = freqs.first().copied().unwrap_or(0.0);
-    let f1 = freqs.get(1).copied().unwrap_or(0.0);
-    let f2 = freqs.get(2).copied().unwrap_or(0.0);
-    let s12 = (f0 + f1) * (f0 + f1) + freqs.iter().skip(2).map(|&f| f * f).sum::<f64>();
-    let s123 = (f0 + f1 + f2) * (f0 + f1 + f2) + freqs.iter().skip(3).map(|&f| f * f).sum::<f64>();
-    let s2_s1 = (s1 - f0 * f0) / s1;
+    let inv_sq = inv * inv;
+    let s1 = (sum_sq as f64) * inv_sq;
+    let s12 = ((sum_sq + 2 * c0u * c1u) as f64) * inv_sq;
+    let s123 = ((sum_sq + 2 * (c0u * c1u + c0u * c2u + c1u * c2u)) as f64) * inv_sq;
+    let s2_s1 = ((sum_sq - c0u * c0u) as f64) / (sum_sq as f64);
     (s1, s12, s123, s2_s1)
 }
 
 /// Garud's H statistics over a phased haplotype matrix of shape `(n_variants, n_haplotypes)`.
 pub fn garud_h(haplotypes: &[i8], n_variants: usize, n_haplotypes: usize) -> Result<Garud> {
     validate_matrix(haplotypes, n_variants, n_haplotypes)?;
-    if haplotypes.iter().any(|&v| v < 0) {
-        return Err("missing calls are not supported by garud_h".into());
-    }
-    let t = transpose(haplotypes, n_variants, n_haplotypes);
+    let t = transpose_checked(haplotypes, n_variants, n_haplotypes)
+        .ok_or("missing calls are not supported by garud_h")?;
     let mut counts = FxMap::with_capacity_and_hasher(n_haplotypes, Default::default());
-    let mut freqs = Vec::with_capacity(n_haplotypes);
-    let (h1, h12, h123, h2_h1) = identity_stats(
-        &t,
-        n_variants,
-        n_haplotypes,
-        0,
-        n_variants,
-        &mut counts,
-        &mut freqs,
-    );
+    let (h1, h12, h123, h2_h1) =
+        identity_stats(&t, n_variants, n_haplotypes, 0, n_variants, &mut counts);
     Ok(Garud {
         h1,
         h12,
@@ -145,13 +214,14 @@ pub fn moving_garud_h(
     if size == 0 || step == 0 {
         return Err("window size and step must be positive".into());
     }
-    if haplotypes.iter().any(|&v| v < 0) {
-        return Err("missing calls are not supported by garud_h".into());
-    }
     if n_variants < size {
+        if haplotypes.iter().any(|&v| v < 0) {
+            return Err("missing calls are not supported by garud_h".into());
+        }
         return Ok(Vec::new());
     }
-    let t = transpose(haplotypes, n_variants, n_haplotypes);
+    let t = transpose_checked(haplotypes, n_variants, n_haplotypes)
+        .ok_or("missing calls are not supported by garud_h")?;
     let n_win = (n_variants - size) / step + 1;
     let pb = crate::progress::Task::bar(n_win as u64, "moving_garud_h", "windows");
     #[cfg(feature = "parallel")]
@@ -160,23 +230,11 @@ pub fn moving_garud_h(
         let out: Vec<Garud> = (0..n_win)
             .into_par_iter()
             .map_init(
-                || {
-                    (
-                        FxMap::with_capacity_and_hasher(n_haplotypes, Default::default()),
-                        Vec::with_capacity(n_haplotypes),
-                    )
-                },
-                |(counts, freqs), wi| {
+                || FxMap::with_capacity_and_hasher(n_haplotypes, Default::default()),
+                |counts, wi| {
                     let start = wi * step;
-                    let (h1, h12, h123, h2_h1) = identity_stats(
-                        &t,
-                        n_variants,
-                        n_haplotypes,
-                        start,
-                        start + size,
-                        counts,
-                        freqs,
-                    );
+                    let (h1, h12, h123, h2_h1) =
+                        identity_stats(&t, n_variants, n_haplotypes, start, start + size, counts);
                     pb.inc(1);
                     Garud {
                         h1,
@@ -191,7 +249,6 @@ pub fn moving_garud_h(
     }
     let mut out = Vec::with_capacity(n_win);
     let mut counts = FxMap::with_capacity_and_hasher(n_haplotypes, Default::default());
-    let mut freqs = Vec::with_capacity(n_haplotypes);
     for wi in 0..n_win {
         let start = wi * step;
         let (h1, h12, h123, h2_h1) = identity_stats(
@@ -201,7 +258,6 @@ pub fn moving_garud_h(
             start,
             start + size,
             &mut counts,
-            &mut freqs,
         );
         pb.inc(1);
         out.push(Garud {
@@ -218,21 +274,11 @@ pub fn moving_garud_h(
 /// matrix of shape `(n_variants, n_samples)`.
 pub fn garud_g(dosages: &[i8], n_variants: usize, n_samples: usize) -> Result<GarudG> {
     validate_matrix(dosages, n_variants, n_samples)?;
-    if dosages.iter().any(|&v| v < 0) {
-        return Err("missing calls are not supported by garud_g".into());
-    }
-    let t = transpose(dosages, n_variants, n_samples);
+    let t = transpose_checked(dosages, n_variants, n_samples)
+        .ok_or("missing calls are not supported by garud_g")?;
     let mut counts = FxMap::with_capacity_and_hasher(n_samples, Default::default());
-    let mut freqs = Vec::with_capacity(n_samples);
-    let (g1, g12, g123, g2_g1) = identity_stats(
-        &t,
-        n_variants,
-        n_samples,
-        0,
-        n_variants,
-        &mut counts,
-        &mut freqs,
-    );
+    let (g1, g12, g123, g2_g1) =
+        identity_stats(&t, n_variants, n_samples, 0, n_variants, &mut counts);
     Ok(GarudG {
         g1,
         g12,
@@ -253,13 +299,14 @@ pub fn moving_garud_g(
     if size == 0 || step == 0 {
         return Err("window size and step must be positive".into());
     }
-    if dosages.iter().any(|&v| v < 0) {
-        return Err("missing calls are not supported by garud_g".into());
-    }
     if n_variants < size {
+        if dosages.iter().any(|&v| v < 0) {
+            return Err("missing calls are not supported by garud_g".into());
+        }
         return Ok(Vec::new());
     }
-    let t = transpose(dosages, n_variants, n_samples);
+    let t = transpose_checked(dosages, n_variants, n_samples)
+        .ok_or("missing calls are not supported by garud_g")?;
     let n_win = (n_variants - size) / step + 1;
     let pb = crate::progress::Task::bar(n_win as u64, "moving_garud_g", "windows");
     #[cfg(feature = "parallel")]
@@ -268,23 +315,11 @@ pub fn moving_garud_g(
         let out: Vec<GarudG> = (0..n_win)
             .into_par_iter()
             .map_init(
-                || {
-                    (
-                        FxMap::with_capacity_and_hasher(n_samples, Default::default()),
-                        Vec::with_capacity(n_samples),
-                    )
-                },
-                |(counts, freqs), wi| {
+                || FxMap::with_capacity_and_hasher(n_samples, Default::default()),
+                |counts, wi| {
                     let start = wi * step;
-                    let (g1, g12, g123, g2_g1) = identity_stats(
-                        &t,
-                        n_variants,
-                        n_samples,
-                        start,
-                        start + size,
-                        counts,
-                        freqs,
-                    );
+                    let (g1, g12, g123, g2_g1) =
+                        identity_stats(&t, n_variants, n_samples, start, start + size, counts);
                     pb.inc(1);
                     GarudG {
                         g1,
@@ -299,18 +334,10 @@ pub fn moving_garud_g(
     }
     let mut out = Vec::with_capacity(n_win);
     let mut counts = FxMap::with_capacity_and_hasher(n_samples, Default::default());
-    let mut freqs = Vec::with_capacity(n_samples);
     for wi in 0..n_win {
         let start = wi * step;
-        let (g1, g12, g123, g2_g1) = identity_stats(
-            &t,
-            n_variants,
-            n_samples,
-            start,
-            start + size,
-            &mut counts,
-            &mut freqs,
-        );
+        let (g1, g12, g123, g2_g1) =
+            identity_stats(&t, n_variants, n_samples, start, start + size, &mut counts);
         pb.inc(1);
         out.push(GarudG {
             g1,

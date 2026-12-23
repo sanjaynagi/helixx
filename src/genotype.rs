@@ -171,17 +171,15 @@ impl WeirCockerham {
     }
 }
 
-/// Diploid Weir & Cockerham (1984) FST variance components matching
-/// `scikit-allel.weir_cockerham_fst`.
-///
-/// `calls` has shape `(n_variants, n_samples, 2)` in row-major order.
-pub fn weir_cockerham_fst(
+type WcFlat = (usize, Vec<f64>, Vec<f64>, Vec<f64>);
+
+fn weir_cockerham_fst_flat(
     calls: &[i8],
     n_variants: usize,
     n_samples: usize,
     subpops: &[&[usize]],
     max_allele: usize,
-) -> Result<WeirCockerham> {
+) -> Result<WcFlat> {
     validate_shape(calls, n_variants, n_samples, 2)?;
     let r = subpops.len();
     if r < 2 {
@@ -205,49 +203,77 @@ pub fn weir_cockerham_fst(
     let n_alleles = max_allele
         .checked_add(1)
         .ok_or("max_allele overflow in weir_cockerham_fst")?;
+    let total = n_variants
+        .checked_mul(n_alleles)
+        .ok_or("output size overflow in weir_cockerham_fst")?;
     let rf = r as f64;
     let stride = n_samples * 2;
+    let mut a_flat = vec![0.0f64; total];
+    let mut b_flat = vec![0.0f64; total];
+    let mut c_flat = vec![0.0f64; total];
+
     let eval_row = |row: &[i8],
                     ac: &mut [u64],
                     an: &mut [u64],
                     n_pop: &mut [f64],
                     het_allele: &mut [u64],
-                    ac_total: &mut [u64]|
-     -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-        ac.fill(0);
-        an.fill(0);
-        het_allele.fill(0);
-        ac_total.fill(0);
-
-        for (p_idx, pop) in subpops.iter().enumerate() {
-            let ac_row = &mut ac[p_idx * n_alleles..(p_idx + 1) * n_alleles];
-            if n_alleles == 2 {
+                    ac_total: &mut [u64],
+                    a_row: &mut [f64],
+                    b_row: &mut [f64],
+                    c_row: &mut [f64]| {
+        if n_alleles == 2 {
+            let mut tot0 = 0u64;
+            let mut tot1 = 0u64;
+            let mut het0 = 0u64;
+            let mut het1 = 0u64;
+            for (p_idx, pop) in subpops.iter().enumerate() {
                 let mut a0 = 0u64;
                 let mut a1 = 0u64;
+                let mut h0 = 0u64;
+                let mut h1 = 0u64;
                 for &s in *pop {
-                    let g0 = row[s * 2];
-                    let g1 = row[s * 2 + 1];
+                    let idx = s * 2;
+                    let g0 = row[idx];
+                    let g1 = row[idx + 1];
                     let v0 = u64::from(g0 == 0);
                     let v1 = u64::from(g0 == 1);
                     let w0 = u64::from(g1 == 0);
                     let w1 = u64::from(g1 == 1);
-                    a0 += v0 + w0;
-                    a1 += v1 + w1;
+                    let c0 = v0 + w0;
+                    let c1 = v1 + w1;
+                    a0 += c0;
+                    a1 += c1;
                     // Count het when paired with any distinct valid allele (matching n_alleles > 2).
-                    if g0 >= 0 && g1 >= 0 && g0 != g1 {
-                        het_allele[0] += v0 + w0;
-                        het_allele[1] += v1 + w1;
-                    }
+                    let is_het = u64::from(g0 >= 0 && g1 >= 0 && g0 != g1);
+                    h0 += is_het & c0;
+                    h1 += is_het & c1;
                 }
-                ac_row[0] = a0;
-                ac_row[1] = a1;
-                ac_total[0] += a0;
-                ac_total[1] += a1;
-                an[p_idx] = a0 + a1;
-            } else {
+                let ac_off = p_idx * 2;
+                ac[ac_off] = a0;
+                ac[ac_off + 1] = a1;
+                tot0 += a0;
+                tot1 += a1;
+                het0 += h0;
+                het1 += h1;
+                let an_p = a0 + a1;
+                an[p_idx] = an_p;
+                n_pop[p_idx] = (an_p / 2) as f64;
+            }
+            ac_total[0] = tot0;
+            ac_total[1] = tot1;
+            het_allele[0] = het0;
+            het_allele[1] = het1;
+        } else {
+            ac.fill(0);
+            an.fill(0);
+            het_allele.fill(0);
+            ac_total.fill(0);
+            for (p_idx, pop) in subpops.iter().enumerate() {
+                let ac_row = &mut ac[p_idx * n_alleles..(p_idx + 1) * n_alleles];
                 for &s in *pop {
-                    let g0 = row[s * 2];
-                    let g1 = row[s * 2 + 1];
+                    let idx = s * 2;
+                    let g0 = row[idx];
+                    let g1 = row[idx + 1];
                     if g0 >= 0 && (g0 as usize) < n_alleles {
                         ac_row[g0 as usize] += 1;
                         ac_total[g0 as usize] += 1;
@@ -267,8 +293,8 @@ pub fn weir_cockerham_fst(
                         }
                     }
                 }
+                n_pop[p_idx] = (an[p_idx] / 2) as f64;
             }
-            n_pop[p_idx] = (an[p_idx] / 2) as f64;
         }
 
         let n_total: f64 = n_pop.iter().sum();
@@ -276,10 +302,11 @@ pub fn weir_cockerham_fst(
         let n_sq_sum: f64 = n_pop.iter().map(|&x| x * x).sum();
         let n_c = (n_total - (n_sq_sum / n_total)) / (rf - 1.0);
         let an_total: u64 = an.iter().sum();
-
-        let mut a_row = vec![0.0f64; n_alleles];
-        let mut b_row = vec![0.0f64; n_alleles];
-        let mut c_row = vec![0.0f64; n_alleles];
+        let n_bar_m1 = n_bar - 1.0;
+        let inv_n_bar_m1 = 1.0 / n_bar_m1;
+        let n_bar_over_n_c = n_bar / n_c;
+        let n_bar_over_n_bar_m1 = n_bar / n_bar_m1;
+        let s_sq_denom = n_bar * (rf - 1.0);
 
         for k in 0..n_alleles {
             let p_bar = if an_total > 0 {
@@ -297,7 +324,7 @@ pub fn weir_cockerham_fst(
                 let diff = p - p_bar;
                 s_sq_num += n_pop[p_idx] * diff * diff;
             }
-            let s_sq = s_sq_num / (n_bar * (rf - 1.0));
+            let s_sq = s_sq_num / s_sq_denom;
             let h_bar = if n_total > 0.0 {
                 het_allele[k] as f64 / n_total
             } else {
@@ -305,21 +332,48 @@ pub fn weir_cockerham_fst(
             };
             let p_term = p_bar * (1.0 - p_bar);
             let pop_term = (rf - 1.0) * s_sq / rf;
-            a_row[k] = (n_bar / n_c)
-                * (s_sq - (1.0 / (n_bar - 1.0)) * (p_term - pop_term - (h_bar / 4.0)));
-            b_row[k] = (n_bar / (n_bar - 1.0))
+            a_row[k] = n_bar_over_n_c * (s_sq - inv_n_bar_m1 * (p_term - pop_term - (h_bar / 4.0)));
+            b_row[k] = n_bar_over_n_bar_m1
                 * (p_term - pop_term - (((2.0 * n_bar) - 1.0) * h_bar / (4.0 * n_bar)));
             c_row[k] = h_bar / 2.0;
         }
-        (a_row, b_row, c_row)
+    };
+
+    let run_serial = |a_out: &mut [f64], b_out: &mut [f64], c_out: &mut [f64]| {
+        let mut ac = vec![0u64; r * n_alleles];
+        let mut an = vec![0u64; r];
+        let mut n_pop = vec![0.0f64; r];
+        let mut het_allele = vec![0u64; n_alleles];
+        let mut ac_total = vec![0u64; n_alleles];
+        for (((row, a_row), b_row), c_row) in calls
+            .chunks_exact(stride)
+            .zip(a_out.chunks_exact_mut(n_alleles))
+            .zip(b_out.chunks_exact_mut(n_alleles))
+            .zip(c_out.chunks_exact_mut(n_alleles))
+        {
+            eval_row(
+                row,
+                &mut ac,
+                &mut an,
+                &mut n_pop,
+                &mut het_allele,
+                &mut ac_total,
+                a_row,
+                b_row,
+                c_row,
+            );
+        }
     };
 
     #[cfg(feature = "parallel")]
-    let rows: Vec<(Vec<f64>, Vec<f64>, Vec<f64>)> = if n_variants >= 256 {
+    if n_variants >= 256 {
         use rayon::prelude::*;
         calls
             .par_chunks_exact(stride)
-            .map_init(
+            .zip(a_flat.par_chunks_exact_mut(n_alleles))
+            .zip(b_flat.par_chunks_exact_mut(n_alleles))
+            .zip(c_flat.par_chunks_exact_mut(n_alleles))
+            .for_each_init(
                 || {
                     (
                         vec![0u64; r * n_alleles],
@@ -329,62 +383,46 @@ pub fn weir_cockerham_fst(
                         vec![0u64; n_alleles],
                     )
                 },
-                |(ac, an, n_pop, het_allele, ac_total), row| {
-                    eval_row(row, ac, an, n_pop, het_allele, ac_total)
+                |(ac, an, n_pop, het_allele, ac_total), (((row, a_row), b_row), c_row)| {
+                    eval_row(
+                        row, ac, an, n_pop, het_allele, ac_total, a_row, b_row, c_row,
+                    );
                 },
-            )
-            .collect()
+            );
     } else {
-        let mut ac = vec![0u64; r * n_alleles];
-        let mut an = vec![0u64; r];
-        let mut n_pop = vec![0.0f64; r];
-        let mut het_allele = vec![0u64; n_alleles];
-        let mut ac_total = vec![0u64; n_alleles];
-        calls
-            .chunks_exact(stride)
-            .map(|row| {
-                eval_row(
-                    row,
-                    &mut ac,
-                    &mut an,
-                    &mut n_pop,
-                    &mut het_allele,
-                    &mut ac_total,
-                )
-            })
-            .collect()
-    };
-    #[cfg(not(feature = "parallel"))]
-    let rows: Vec<(Vec<f64>, Vec<f64>, Vec<f64>)> = {
-        let mut ac = vec![0u64; r * n_alleles];
-        let mut an = vec![0u64; r];
-        let mut n_pop = vec![0.0f64; r];
-        let mut het_allele = vec![0u64; n_alleles];
-        let mut ac_total = vec![0u64; n_alleles];
-        calls
-            .chunks_exact(stride)
-            .map(|row| {
-                eval_row(
-                    row,
-                    &mut ac,
-                    &mut an,
-                    &mut n_pop,
-                    &mut het_allele,
-                    &mut ac_total,
-                )
-            })
-            .collect()
-    };
-
-    let mut a_out = Vec::with_capacity(n_variants);
-    let mut b_out = Vec::with_capacity(n_variants);
-    let mut c_out = Vec::with_capacity(n_variants);
-    for (a_row, b_row, c_row) in rows {
-        a_out.push(a_row);
-        b_out.push(b_row);
-        c_out.push(c_row);
+        run_serial(&mut a_flat, &mut b_flat, &mut c_flat);
     }
+    #[cfg(not(feature = "parallel"))]
+    run_serial(&mut a_flat, &mut b_flat, &mut c_flat);
 
+    Ok((n_alleles, a_flat, b_flat, c_flat))
+}
+
+/// Diploid Weir & Cockerham (1984) FST variance components matching
+/// `scikit-allel.weir_cockerham_fst`.
+///
+/// `calls` has shape `(n_variants, n_samples, 2)` in row-major order.
+pub fn weir_cockerham_fst(
+    calls: &[i8],
+    n_variants: usize,
+    n_samples: usize,
+    subpops: &[&[usize]],
+    max_allele: usize,
+) -> Result<WeirCockerham> {
+    let (n_alleles, a_flat, b_flat, c_flat) =
+        weir_cockerham_fst_flat(calls, n_variants, n_samples, subpops, max_allele)?;
+    let a_out = a_flat
+        .chunks_exact(n_alleles)
+        .map(|row| row.to_vec())
+        .collect();
+    let b_out = b_flat
+        .chunks_exact(n_alleles)
+        .map(|row| row.to_vec())
+        .collect();
+    let c_out = c_flat
+        .chunks_exact(n_alleles)
+        .map(|row| row.to_vec())
+        .collect();
     Ok(WeirCockerham {
         a: a_out,
         b: b_out,
@@ -413,7 +451,8 @@ pub fn windowed_weir_cockerham_fst(
     if positions.windows(2).any(|w| w[1] < w[0]) {
         return Err("positions must be sorted ascending".into());
     }
-    let wc = weir_cockerham_fst(calls, n_variants, n_samples, subpops, max_allele)?;
+    let (n_alleles, a_flat, b_flat, c_flat) =
+        weir_cockerham_fst_flat(calls, n_variants, n_samples, subpops, max_allele)?;
     let mut out = Vec::new();
     let mut w_start = start;
     let mut lo = positions.partition_point(|&p| p < start);
@@ -423,7 +462,12 @@ pub fn windowed_weir_cockerham_fst(
         let mut num = 0.0f64;
         let mut den = 0.0f64;
         for site in lo..hi {
-            for ((&a, &b), &c) in wc.a[site].iter().zip(&wc.b[site]).zip(&wc.c[site]) {
+            let off = site * n_alleles;
+            for ((&a, &b), &c) in a_flat[off..off + n_alleles]
+                .iter()
+                .zip(&b_flat[off..off + n_alleles])
+                .zip(&c_flat[off..off + n_alleles])
+            {
                 let s = a + b + c;
                 if a.is_finite() && s.is_finite() {
                     num += a;

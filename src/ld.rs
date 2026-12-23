@@ -331,12 +331,14 @@ impl DosageBitboards {
         let mut valid = vec![0u64; n_variants * words];
         let mut complete = vec![true; n_variants];
         let mut sums = vec![(0i64, 0i64, 0.0f64); n_variants];
-        let mut cohort_complete = true;
         let ns_i64 = n_samples as i64;
-        for v in 0..n_variants {
+        let pack_row = |v: usize,
+                        dst_h: &mut [[u64; 2]],
+                        dst_v: &mut [u64],
+                        comp_out: &mut bool,
+                        sum_out: &mut (i64, i64, f64)|
+         -> bool {
             let row = &dosages[v * n_samples..(v + 1) * n_samples];
-            let dst_h = &mut h12[v * words..(v + 1) * words];
-            let dst_v = &mut valid[v * words..(v + 1) * words];
             let mut all_valid = true;
             let mut c1 = 0i64;
             let mut c2 = 0i64;
@@ -346,7 +348,7 @@ impl DosageBitboards {
                 let mut hom2 = 0u64;
                 for (bit_i, &g) in chunk.iter().enumerate() {
                     if g > 2 {
-                        return None;
+                        return false;
                     }
                     let bit = 1u64 << bit_i;
                     if g >= 0 {
@@ -362,10 +364,7 @@ impl DosageBitboards {
                 c1 += het.count_ones() as i64;
                 c2 += hom2.count_ones() as i64;
             }
-            if !all_valid {
-                cohort_complete = false;
-            }
-            complete[v] = all_valid;
+            *comp_out = all_valid;
             let sx = c1 + 2 * c2;
             let sxx = c1 + 4 * c2;
             let vx = (ns_i64 * sxx - sx * sx) as f64;
@@ -374,8 +373,62 @@ impl DosageBitboards {
             } else {
                 0.0
             };
-            sums[v] = (sx, sxx, inv_sd);
+            *sum_out = (sx, sxx, inv_sd);
+            true
+        };
+        #[cfg(feature = "parallel")]
+        let ok = if n_variants >= 256 {
+            use rayon::prelude::*;
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let ok_flag = AtomicBool::new(true);
+            h12.par_chunks_mut(words)
+                .zip(valid.par_chunks_mut(words))
+                .zip(complete.par_iter_mut())
+                .zip(sums.par_iter_mut())
+                .enumerate()
+                .for_each(|(v, (((dh, dv), co), so))| {
+                    if !pack_row(v, dh, dv, co, so) {
+                        ok_flag.store(false, Ordering::Relaxed);
+                    }
+                });
+            ok_flag.load(Ordering::Relaxed)
+        } else {
+            let mut ok = true;
+            for v in 0..n_variants {
+                if !pack_row(
+                    v,
+                    &mut h12[v * words..(v + 1) * words],
+                    &mut valid[v * words..(v + 1) * words],
+                    &mut complete[v],
+                    &mut sums[v],
+                ) {
+                    ok = false;
+                    break;
+                }
+            }
+            ok
+        };
+        #[cfg(not(feature = "parallel"))]
+        let ok = {
+            let mut ok = true;
+            for v in 0..n_variants {
+                if !pack_row(
+                    v,
+                    &mut h12[v * words..(v + 1) * words],
+                    &mut valid[v * words..(v + 1) * words],
+                    &mut complete[v],
+                    &mut sums[v],
+                ) {
+                    ok = false;
+                    break;
+                }
+            }
+            ok
+        };
+        if !ok {
+            return None;
         }
+        let cohort_complete = complete.iter().all(|&c| c);
         if cohort_complete {
             valid = Vec::new();
         }
@@ -824,13 +877,51 @@ pub fn locate_unlinked(
         let mut prev_stop = 0usize;
         while start < n_variants {
             let stop = (start + size).min(n_variants);
-            for i in start..stop {
+            // Phase 1: Prune newly entered variants `j ∈ [prev_stop, stop)` against already
+            // finalised active variants `i ∈ [start, prev_stop)`. Every `j` is completely
+            // independent and stops at the first linked `i` (exact greedy semantics!).
+            if prev_stop > start && stop > prev_stop {
+                let active_i: Vec<usize> = (start..prev_stop).filter(|&i| keep[i]).collect();
+                if !active_i.is_empty() {
+                    let check_j = |j: usize, slot: &mut bool| {
+                        for &i in &active_i {
+                            let r = if bb.all_complete {
+                                bb.pair_r_complete(i, j, use_popcnt)
+                            } else {
+                                bb.pair_r(i, j, use_popcnt)
+                            };
+                            if r.is_finite() && r * r > threshold {
+                                *slot = false;
+                                break;
+                            }
+                        }
+                    };
+                    #[cfg(feature = "parallel")]
+                    if stop - prev_stop >= 16 && active_i.len() >= 16 {
+                        use rayon::prelude::*;
+                        keep[prev_stop..stop]
+                            .par_iter_mut()
+                            .enumerate()
+                            .for_each(|(off, slot)| check_j(prev_stop + off, slot));
+                    } else {
+                        for (off, slot) in keep[prev_stop..stop].iter_mut().enumerate() {
+                            check_j(prev_stop + off, slot);
+                        }
+                    }
+                    #[cfg(not(feature = "parallel"))]
+                    for (off, slot) in keep[prev_stop..stop].iter_mut().enumerate() {
+                        check_j(prev_stop + off, slot);
+                    }
+                }
+            }
+            // Phase 2: Sequential greedy pruning inside the new tail `[prev_stop, stop)`.
+            let tail_start = start.max(prev_stop);
+            for i in tail_start..stop {
                 if !keep[i] {
                     continue;
                 }
-                let j_start = (i + 1).max(prev_stop);
                 if bb.all_complete {
-                    for (j, slot) in keep.iter_mut().enumerate().take(stop).skip(j_start) {
+                    for (j, slot) in keep.iter_mut().enumerate().take(stop).skip(i + 1) {
                         if !*slot {
                             continue;
                         }
@@ -840,7 +931,7 @@ pub fn locate_unlinked(
                         }
                     }
                 } else {
-                    for (j, slot) in keep.iter_mut().enumerate().take(stop).skip(j_start) {
+                    for (j, slot) in keep.iter_mut().enumerate().take(stop).skip(i + 1) {
                         if !*slot {
                             continue;
                         }
@@ -998,6 +1089,168 @@ fn phased_stats_from_counts(n: u64, c_i: u64, c_j: u64, n11: u64) -> PhasedLd {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn phased_n11_complete_avx2(a: &[u64], b: &[u64]) -> u64 {
+    use core::arch::x86_64::*;
+    let len = a.len().min(b.len());
+    let mut a_ptr = a.as_ptr() as *const __m256i;
+    let mut b_ptr = b.as_ptr() as *const __m256i;
+    let mut rem_vecs = len / 4;
+    let mut total = 0u64;
+
+    // 4-bit nibble popcount lookup table (duplicated across both 128-bit lanes).
+    let lut = _mm256_setr_epi8(
+        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3,
+        3, 4,
+    );
+    let low_mask = _mm256_set1_epi8(0x0f);
+    let zero = _mm256_setzero_si256();
+
+    // Each iteration adds at most 8 per u8 lane (4 low nibble + 4 high nibble).
+    // Batching `iters <= 30` (< 31) guarantees max 240 <= 255 with no u8 overflow.
+    while rem_vecs > 0 {
+        let iters = rem_vecs.min(30);
+        let mut local = zero;
+        for _ in 0..iters {
+            // SAFETY: `rem_vecs = len / 4`, so `a_ptr` and `b_ptr` stay inside `a[..len]` and `b[..len]`.
+            let va = unsafe { _mm256_loadu_si256(a_ptr) };
+            let vb = unsafe { _mm256_loadu_si256(b_ptr) };
+            let v = _mm256_and_si256(va, vb);
+            let lo = _mm256_and_si256(v, low_mask);
+            let hi = _mm256_and_si256(_mm256_srli_epi16(v, 4), low_mask);
+            let cnt = _mm256_add_epi8(_mm256_shuffle_epi8(lut, lo), _mm256_shuffle_epi8(lut, hi));
+            local = _mm256_add_epi8(local, cnt);
+            a_ptr = unsafe { a_ptr.add(1) };
+            b_ptr = unsafe { b_ptr.add(1) };
+        }
+        let sad = _mm256_sad_epu8(local, zero);
+        let lo128 = _mm256_castsi256_si128(sad);
+        let hi128 = _mm256_extracti128_si256(sad, 1);
+        let sum128 = _mm_add_epi64(lo128, hi128);
+        let mut lanes = [0u64; 2];
+        // SAFETY: `lanes` holds 16 bytes for the unaligned 128-bit store.
+        unsafe { _mm_storeu_si128(lanes.as_mut_ptr() as *mut __m128i, sum128) };
+        total += lanes[0] + lanes[1];
+        rem_vecs -= iters;
+    }
+
+    let tail_start = (len / 4) * 4;
+    for i in tail_start..len {
+        total += (a[i] & b[i]).count_ones() as u64;
+    }
+    total
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+fn phased_n11_complete_neon(a: &[u64], b: &[u64]) -> u64 {
+    use core::arch::aarch64::*;
+
+    // OpenEvolve (autonomous codex_app_server): 8-accumulator vaddq_u8 inner batch
+    // (31 iters max per byte lane: 31 * 8 = 248 <= 255) widened into u16 (16 batches max:
+    // 16 * 3968 = 63488 <= 65535), plus fast path for len == 32 and bitmask tail.
+    let len = a.len().min(b.len());
+    let mut left = a.as_ptr().cast::<u8>();
+    let mut right = b.as_ptr().cast::<u8>();
+
+    unsafe {
+        macro_rules! count {
+            ($offset:expr) => {
+                vcntq_u8(vandq_u8(
+                    vld1q_u8(left.add($offset)),
+                    vld1q_u8(right.add($offset)),
+                ))
+            };
+        }
+
+        macro_rules! count_four {
+            ($base:expr) => {
+                vaddq_u8(
+                    vaddq_u8(count!($base), count!($base + 16)),
+                    vaddq_u8(count!($base + 32), count!($base + 48)),
+                )
+            };
+        }
+
+        if len == 16 {
+            let low = count_four!(0);
+            let high = count_four!(64);
+            return u64::from(vaddlvq_u8(vaddq_u8(low, high)));
+        }
+
+        if len == 32 {
+            let low = vaddq_u8(count_four!(0), count_four!(64));
+            let high = vaddq_u8(count_four!(128), count_four!(192));
+            return u64::from(vaddlvq_u8(vaddq_u8(low, high)));
+        }
+
+        let zero = vdupq_n_u8(0);
+        let mut blocks = len / 16;
+        let mut total = 0u64;
+
+        while blocks != 0 {
+            let mut group = blocks.min(496);
+            blocks -= group;
+            let mut wide = vdupq_n_u16(0);
+
+            while group != 0 {
+                let batch = group.min(31);
+                group -= batch;
+                let (mut s0, mut s1, mut s2, mut s3) = (zero, zero, zero, zero);
+                let (mut s4, mut s5, mut s6, mut s7) = (zero, zero, zero, zero);
+
+                for _ in 0..batch {
+                    s0 = vaddq_u8(s0, count!(0));
+                    s1 = vaddq_u8(s1, count!(16));
+                    s2 = vaddq_u8(s2, count!(32));
+                    s3 = vaddq_u8(s3, count!(48));
+                    s4 = vaddq_u8(s4, count!(64));
+                    s5 = vaddq_u8(s5, count!(80));
+                    s6 = vaddq_u8(s6, count!(96));
+                    s7 = vaddq_u8(s7, count!(112));
+                    left = left.add(128);
+                    right = right.add(128);
+                }
+
+                let p0 = vpadalq_u8(vpaddlq_u8(s0), s1);
+                let p1 = vpadalq_u8(vpaddlq_u8(s2), s3);
+                let p2 = vpadalq_u8(vpaddlq_u8(s4), s5);
+                let p3 = vpadalq_u8(vpaddlq_u8(s6), s7);
+                let batch_sum = vaddq_u16(vaddq_u16(p0, p1), vaddq_u16(p2, p3));
+                wide = vaddq_u16(wide, batch_sum);
+            }
+
+            total += u64::from(vaddlvq_u16(wide));
+        }
+
+        if len & 14 != 0 {
+            let mut tail = zero;
+            if len & 8 != 0 {
+                tail = count_four!(0);
+                left = left.add(64);
+                right = right.add(64);
+            }
+            if len & 4 != 0 {
+                tail = vaddq_u8(tail, vaddq_u8(count!(0), count!(16)));
+                left = left.add(32);
+                right = right.add(32);
+            }
+            if len & 2 != 0 {
+                tail = vaddq_u8(tail, count!(0));
+            }
+            total += u64::from(vaddlvq_u8(tail));
+        }
+
+        if len & 1 != 0 {
+            total +=
+                u64::from((*a.get_unchecked(len - 1) & *b.get_unchecked(len - 1)).count_ones());
+        }
+
+        total
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "popcnt")]
 unsafe fn phased_n11_complete_popcnt(a: &[u64], b: &[u64]) -> u64 {
     let mut n11 = 0u64;
@@ -1043,10 +1296,14 @@ struct HaplotypeBitboards {
     has_missing: bool,
     #[cfg(target_arch = "x86_64")]
     use_popcnt: bool,
+    #[cfg(target_arch = "x86_64")]
+    use_avx2: bool,
 }
 
 impl HaplotypeBitboards {
     fn pack(haplotypes: &[i8], n_variants: usize, n_haplotypes: usize) -> Result<Self> {
+        use core::sync::atomic::{AtomicBool, Ordering};
+
         let expected = n_variants
             .checked_mul(n_haplotypes)
             .ok_or("haplotype matrix shape overflow")?;
@@ -1054,53 +1311,91 @@ impl HaplotypeBitboards {
             return Err("invalid haplotype matrix shape".into());
         }
         let n_blocks = n_haplotypes.div_ceil(64);
-        let has_missing = haplotypes.iter().any(|&h| h < 0);
-        if haplotypes.iter().any(|&h| h > 1) {
+        let total_blocks = n_variants * n_blocks;
+        let mut alt = vec![0u64; total_blocks];
+        let mut valid = vec![0u64; total_blocks];
+        let mut alt_counts = vec![0u64; n_variants];
+        let has_missing = AtomicBool::new(false);
+        let invalid = AtomicBool::new(false);
+
+        let pack_row = |row: &[i8], a_dst: &mut [u64], v_dst: &mut [u64], ac_dst: &mut u64| {
+            if invalid.load(Ordering::Relaxed) {
+                return;
+            }
+            let mut row_missing = false;
+            let mut row_invalid = false;
+            let mut total_alt = 0u64;
+            for ((ab_dst, vb_dst), chunk) in
+                a_dst.iter_mut().zip(v_dst.iter_mut()).zip(row.chunks(64))
+            {
+                let mut ab = 0u64;
+                let mut vb = 0u64;
+                for (k, &h) in chunk.iter().enumerate() {
+                    let bit = 1u64 << k;
+                    if h == 1 {
+                        ab |= bit;
+                        vb |= bit;
+                    } else if h == 0 {
+                        vb |= bit;
+                    } else if h < 0 {
+                        row_missing = true;
+                    } else {
+                        row_invalid = true;
+                    }
+                }
+                *ab_dst = ab;
+                *vb_dst = vb;
+                total_alt += ab.count_ones() as u64;
+            }
+            if row_missing {
+                has_missing.store(true, Ordering::Relaxed);
+            }
+            if row_invalid {
+                invalid.store(true, Ordering::Relaxed);
+            }
+            *ac_dst = total_alt;
+        };
+
+        if n_blocks > 0 && n_variants > 0 {
+            #[cfg(feature = "parallel")]
+            if n_variants >= 64 {
+                use rayon::prelude::*;
+                alt.par_chunks_mut(n_blocks)
+                    .zip(valid.par_chunks_mut(n_blocks))
+                    .zip(alt_counts.par_iter_mut())
+                    .zip(haplotypes.par_chunks(n_haplotypes))
+                    .for_each(|(((a_dst, v_dst), ac_dst), row)| {
+                        pack_row(row, a_dst, v_dst, ac_dst);
+                    });
+            } else {
+                for (((a_dst, v_dst), ac_dst), row) in alt
+                    .chunks_mut(n_blocks)
+                    .zip(valid.chunks_mut(n_blocks))
+                    .zip(alt_counts.iter_mut())
+                    .zip(haplotypes.chunks(n_haplotypes))
+                {
+                    pack_row(row, a_dst, v_dst, ac_dst);
+                }
+            }
+            #[cfg(not(feature = "parallel"))]
+            for (((a_dst, v_dst), ac_dst), row) in alt
+                .chunks_mut(n_blocks)
+                .zip(valid.chunks_mut(n_blocks))
+                .zip(alt_counts.iter_mut())
+                .zip(haplotypes.chunks(n_haplotypes))
+            {
+                pack_row(row, a_dst, v_dst, ac_dst);
+            }
+        }
+
+        if invalid.load(Ordering::Relaxed) {
             return Err("phased haplotype LD expects binary alleles in 0, 1, or <0".into());
         }
-        let mut alt = vec![0u64; n_variants * n_blocks];
-        let mut valid = if has_missing {
-            vec![0u64; n_variants * n_blocks]
+        let has_missing = has_missing.load(Ordering::Relaxed);
+        if has_missing {
+            alt_counts = Vec::new();
         } else {
-            Vec::new()
-        };
-        let mut alt_counts = if has_missing {
-            Vec::new()
-        } else {
-            vec![0u64; n_variants]
-        };
-        for v in 0..n_variants {
-            let row = &haplotypes[v * n_haplotypes..(v + 1) * n_haplotypes];
-            let a_dst = &mut alt[v * n_blocks..(v + 1) * n_blocks];
-            let mut total_alt = 0u64;
-            if has_missing {
-                let v_dst = &mut valid[v * n_blocks..(v + 1) * n_blocks];
-                for (b, chunk) in row.chunks(64).enumerate() {
-                    let mut ab = 0u64;
-                    let mut vb = 0u64;
-                    for (k, &h) in chunk.iter().enumerate() {
-                        let bit = 1u64 << k;
-                        if h == 1 {
-                            ab |= bit;
-                            vb |= bit;
-                        } else if h == 0 {
-                            vb |= bit;
-                        }
-                    }
-                    a_dst[b] = ab;
-                    v_dst[b] = vb;
-                }
-            } else {
-                for (b, chunk) in row.chunks(64).enumerate() {
-                    let mut ab = 0u64;
-                    for (k, &h) in chunk.iter().enumerate() {
-                        ab |= u64::from(h == 1) << k;
-                    }
-                    a_dst[b] = ab;
-                    total_alt += ab.count_ones() as u64;
-                }
-                alt_counts[v] = total_alt;
-            }
+            valid = Vec::new();
         }
         Ok(Self {
             n_haplotypes,
@@ -1111,6 +1406,8 @@ impl HaplotypeBitboards {
             has_missing,
             #[cfg(target_arch = "x86_64")]
             use_popcnt: is_x86_feature_detected!("popcnt"),
+            #[cfg(target_arch = "x86_64")]
+            use_avx2: is_x86_feature_detected!("avx2"),
         })
     }
 
@@ -1121,7 +1418,10 @@ impl HaplotypeBitboards {
         let aj = &self.alt[j * nb..(j + 1) * nb];
         if !self.has_missing {
             #[cfg(target_arch = "x86_64")]
-            let n11 = if self.use_popcnt {
+            let n11 = if self.use_avx2 {
+                // SAFETY: runtime-verified `avx2` in `pack`.
+                unsafe { phased_n11_complete_avx2(ai, aj) }
+            } else if self.use_popcnt {
                 // SAFETY: runtime-verified `popcnt` in `pack`.
                 unsafe { phased_n11_complete_popcnt(ai, aj) }
             } else {
@@ -1130,7 +1430,12 @@ impl HaplotypeBitboards {
                     .map(|(&x, &y)| (x & y).count_ones() as u64)
                     .sum()
             };
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            let n11 = phased_n11_complete_neon(ai, aj);
+            #[cfg(not(any(
+                target_arch = "x86_64",
+                all(target_arch = "aarch64", target_feature = "neon")
+            )))]
             let n11: u64 = ai
                 .iter()
                 .zip(aj)

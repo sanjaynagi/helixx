@@ -1431,7 +1431,8 @@ pub(crate) fn sym_eigen(mut a: Vec<f64>, m: usize) -> (Vec<f64>, Vec<f64>) {
 }
 
 /// Fast eigenvalues-only solver (`dsytrd(8)` + `tqli_evals_only`, skipping all Q accumulation
-/// and Givens eigenvector updates). Used by `rare::skat_test` and `rare::scan_genes`.
+/// and Givens eigenvector updates). Retained for future spectral callers.
+#[allow(dead_code)]
 pub(crate) fn sym_eigenvalues_only(mut a: Vec<f64>, m: usize) -> Vec<f64> {
     if m == 0 {
         return Vec::new();

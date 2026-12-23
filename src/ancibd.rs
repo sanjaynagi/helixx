@@ -147,30 +147,112 @@ impl SymTransition {
     /// Forward transition multiply `out = state * T` (for row vector `state`).
     #[inline(always)]
     fn forward(&self, s: [f64; 5]) -> [f64; 5] {
-        let ibd_sum = s[1] + s[2] + s[3] + s[4];
+        let s14 = s[1] + s[4];
+        let s23 = s[2] + s[3];
+        let ibd_sum = s14 + s23;
         let o0 = s[0] * self.t00 + ibd_sum * self.tk0;
         let base = s[0] * self.t0k;
+        let c14 = base + s14 * self.p_one;
+        let c23 = base + s23 * self.p_one;
         [
             o0,
-            base + s[1] * self.p_stay + (s[2] + s[3]) * self.p_one + s[4] * self.p_two,
-            base + s[2] * self.p_stay + (s[1] + s[4]) * self.p_one + s[3] * self.p_two,
-            base + s[3] * self.p_stay + (s[1] + s[4]) * self.p_one + s[2] * self.p_two,
-            base + s[4] * self.p_stay + (s[2] + s[3]) * self.p_one + s[1] * self.p_two,
+            c23 + s[1] * self.p_stay + s[4] * self.p_two,
+            c14 + s[2] * self.p_stay + s[3] * self.p_two,
+            c14 + s[3] * self.p_stay + s[2] * self.p_two,
+            c23 + s[4] * self.p_stay + s[1] * self.p_two,
         ]
     }
 
     /// Backward transition multiply `out = T * beta` (for column vector `beta`).
     #[inline(always)]
     fn backward(&self, b: [f64; 5]) -> [f64; 5] {
-        let ibd_sum = b[1] + b[2] + b[3] + b[4];
+        let b14 = b[1] + b[4];
+        let b23 = b[2] + b[3];
+        let ibd_sum = b14 + b23;
         let o0 = self.t00 * b[0] + self.t0k * ibd_sum;
         let base = self.tk0 * b[0];
+        let c14 = base + self.p_one * b14;
+        let c23 = base + self.p_one * b23;
         [
             o0,
-            base + self.p_stay * b[1] + self.p_one * (b[2] + b[3]) + self.p_two * b[4],
-            base + self.p_stay * b[2] + self.p_one * (b[1] + b[4]) + self.p_two * b[3],
-            base + self.p_stay * b[3] + self.p_one * (b[1] + b[4]) + self.p_two * b[2],
-            base + self.p_stay * b[4] + self.p_one * (b[2] + b[3]) + self.p_two * b[1],
+            c23 + self.p_stay * b[1] + self.p_two * b[4],
+            c14 + self.p_stay * b[2] + self.p_two * b[3],
+            c14 + self.p_stay * b[3] + self.p_two * b[2],
+            c23 + self.p_stay * b[4] + self.p_two * b[1],
+        ]
+    }
+
+    #[inline(always)]
+    fn forward_x2(&self, s: [[f64; 2]; 5]) -> [[f64; 2]; 5] {
+        let s14_0 = s[1][0] + s[4][0];
+        let s14_1 = s[1][1] + s[4][1];
+        let s23_0 = s[2][0] + s[3][0];
+        let s23_1 = s[2][1] + s[3][1];
+        let ibd0 = s14_0 + s23_0;
+        let ibd1 = s14_1 + s23_1;
+        let o0_0 = s[0][0] * self.t00 + ibd0 * self.tk0;
+        let o0_1 = s[0][1] * self.t00 + ibd1 * self.tk0;
+        let b0 = s[0][0] * self.t0k;
+        let b1 = s[0][1] * self.t0k;
+        let c14_0 = b0 + s14_0 * self.p_one;
+        let c14_1 = b1 + s14_1 * self.p_one;
+        let c23_0 = b0 + s23_0 * self.p_one;
+        let c23_1 = b1 + s23_1 * self.p_one;
+        [
+            [o0_0, o0_1],
+            [
+                c23_0 + s[1][0] * self.p_stay + s[4][0] * self.p_two,
+                c23_1 + s[1][1] * self.p_stay + s[4][1] * self.p_two,
+            ],
+            [
+                c14_0 + s[2][0] * self.p_stay + s[3][0] * self.p_two,
+                c14_1 + s[2][1] * self.p_stay + s[3][1] * self.p_two,
+            ],
+            [
+                c14_0 + s[3][0] * self.p_stay + s[2][0] * self.p_two,
+                c14_1 + s[3][1] * self.p_stay + s[2][1] * self.p_two,
+            ],
+            [
+                c23_0 + s[4][0] * self.p_stay + s[1][0] * self.p_two,
+                c23_1 + s[4][1] * self.p_stay + s[1][1] * self.p_two,
+            ],
+        ]
+    }
+
+    #[inline(always)]
+    fn backward_x2(&self, b: [[f64; 2]; 5]) -> [[f64; 2]; 5] {
+        let b14_0 = b[1][0] + b[4][0];
+        let b14_1 = b[1][1] + b[4][1];
+        let b23_0 = b[2][0] + b[3][0];
+        let b23_1 = b[2][1] + b[3][1];
+        let ibd0 = b14_0 + b23_0;
+        let ibd1 = b14_1 + b23_1;
+        let o0_0 = self.t00 * b[0][0] + self.t0k * ibd0;
+        let o0_1 = self.t00 * b[0][1] + self.t0k * ibd1;
+        let base0 = self.tk0 * b[0][0];
+        let base1 = self.tk0 * b[0][1];
+        let c14_0 = base0 + self.p_one * b14_0;
+        let c14_1 = base1 + self.p_one * b14_1;
+        let c23_0 = base0 + self.p_one * b23_0;
+        let c23_1 = base1 + self.p_one * b23_1;
+        [
+            [o0_0, o0_1],
+            [
+                c23_0 + self.p_stay * b[1][0] + self.p_two * b[4][0],
+                c23_1 + self.p_stay * b[1][1] + self.p_two * b[4][1],
+            ],
+            [
+                c14_0 + self.p_stay * b[2][0] + self.p_two * b[3][0],
+                c14_1 + self.p_stay * b[2][1] + self.p_two * b[3][1],
+            ],
+            [
+                c14_0 + self.p_stay * b[3][0] + self.p_two * b[2][0],
+                c14_1 + self.p_stay * b[3][1] + self.p_two * b[2][1],
+            ],
+            [
+                c23_0 + self.p_stay * b[4][0] + self.p_two * b[1][0],
+                c23_1 + self.p_stay * b[4][1] + self.p_two * b[1][1],
+            ],
         ]
     }
 }
@@ -222,6 +304,24 @@ fn stationary_prior(opts: &AncIbdOptions) -> [f64; 5] {
     [p0, pk, pk, pk, pk]
 }
 
+#[inline(always)]
+fn encode_hap_inv(u: f64, lc: LocusPackConst, err: f64, one_minus_err: f64) -> [f64; 2] {
+    if !u.is_finite() || !(0.0..=1.0).contains(&u) || lc.p <= 0.0 || lc.q <= 0.0 {
+        return [lc.sq_q, lc.sq_p];
+    }
+    let l0 = (1.0 - u) * lc.inv_q;
+    let l1 = u * lc.inv_p;
+    let l0_e = one_minus_err * l0 + err * l1;
+    let l1_e = err * l0 + one_minus_err * l1;
+    let m = lc.q * l0_e + lc.p * l1_e;
+    if !m.is_finite() || m <= 0.0 {
+        [lc.sq_q, lc.sq_p]
+    } else {
+        let inv = 1.0 / m;
+        [lc.sq_q * l0_e * inv, lc.sq_p * l1_e * inv]
+    }
+}
+
 /// Pre-pack a single **posterior** haplotype probability `u = P(h = 1 | D)` into
 /// `[sqrt(q) * L0_e / m, sqrt(p) * L1_e / m]` (or `[sqrt(q), sqrt(p)]` for missing/non-finite
 /// inputs) where `L = [(1-u)/q, u/p]` divides out the allele-frequency prior via Bayes' rule.
@@ -230,21 +330,42 @@ fn stationary_prior(opts: &AncIbdOptions) -> [f64; 5] {
 /// for any `p` and any `err`, and hard calls at `err == 0` yield exact HWE ratios `1/q, 1/p, 0`.
 #[inline(always)]
 fn encode_hap(u: f64, p: f64, q: f64, sq_p: f64, sq_q: f64, err: f64) -> [f64; 2] {
-    if !u.is_finite() || !(0.0..=1.0).contains(&u) || p <= 0.0 || q <= 0.0 {
-        return [sq_q, sq_p];
-    }
-    let l0 = (1.0 - u) / q;
-    let l1 = u / p;
-    let c = 1.0 - err;
-    let l0_e = c * l0 + err * l1;
-    let l1_e = err * l0 + c * l1;
-    let m = q * l0_e + p * l1_e;
-    if !m.is_finite() || m <= 0.0 {
-        [sq_q, sq_p]
-    } else {
-        let inv = 1.0 / m;
-        [sq_q * l0_e * inv, sq_p * l1_e * inv]
-    }
+    let lc = LocusPackConst {
+        p,
+        q,
+        inv_p: 1.0 / p,
+        inv_q: 1.0 / q,
+        sq_p,
+        sq_q,
+    };
+    encode_hap_inv(u, lc, err, 1.0 - err)
+}
+
+/// Per-locus constants shared across all samples during packing.
+#[derive(Clone, Copy)]
+struct LocusPackConst {
+    p: f64,
+    q: f64,
+    inv_p: f64,
+    inv_q: f64,
+    sq_p: f64,
+    sq_q: f64,
+}
+
+fn precompute_pack_consts(af: &[f64]) -> Vec<LocusPackConst> {
+    af.iter()
+        .map(|&p| {
+            let q = 1.0 - p;
+            LocusPackConst {
+                p,
+                q,
+                inv_p: 1.0 / p,
+                inv_q: 1.0 / q,
+                sq_p: p.sqrt(),
+                sq_q: q.sqrt(),
+            }
+        })
+        .collect()
 }
 
 /// Pack `(n_variants, 2 * n_samples)` row-major haplotype probabilities into sample-major
@@ -257,18 +378,32 @@ fn pack_hap_sample_major(
 ) -> Vec<[f64; 4]> {
     let nv = af.len();
     let stride = 2 * n_samples;
+    let c = 1.0 - err;
+    let consts = precompute_pack_consts(af);
     let mut packed = vec![[0.0f64; 4]; n_samples * nv];
-    for l in 0..nv {
-        let p = af[l];
-        let q = 1.0 - p;
-        let sq_p = p.sqrt();
-        let sq_q = q.sqrt();
-        let row = &hap_probs[l * stride..(l + 1) * stride];
-        for s in 0..n_samples {
-            let [a0, a1] = encode_hap(row[2 * s], p, q, sq_p, sq_q, err);
-            let [b0, b1] = encode_hap(row[2 * s + 1], p, q, sq_p, sq_q, err);
-            packed[s * nv + l] = [a0, a1, b0, b1];
+
+    let pack_sample = |s: usize, dst: &mut [[f64; 4]]| {
+        let base = 2 * s;
+        for l in 0..nv {
+            let lc = consts[l];
+            let idx = l * stride + base;
+            let [a0, a1] = encode_hap_inv(hap_probs[idx], lc, err, c);
+            let [b0, b1] = encode_hap_inv(hap_probs[idx + 1], lc, err, c);
+            dst[l] = [a0, a1, b0, b1];
         }
+    };
+
+    #[cfg(feature = "parallel")]
+    if n_samples >= 4 {
+        use rayon::prelude::*;
+        packed
+            .par_chunks_mut(nv)
+            .enumerate()
+            .for_each(|(s, dst)| pack_sample(s, dst));
+        return packed;
+    }
+    for (s, dst) in packed.chunks_mut(nv).enumerate() {
+        pack_sample(s, dst);
     }
     packed
 }
@@ -282,17 +417,18 @@ fn pack_hap_sample_major(
 fn pack_gp_sample_major(gp: &[f64], af: &[f64], n_samples: usize, err: f64) -> Vec<[f64; 2]> {
     let nv = af.len();
     let stride = 3 * n_samples;
+    let c = 1.0 - err;
+    let consts = precompute_pack_consts(af);
     let mut packed = vec![[0.0f64; 2]; n_samples * nv];
-    for l in 0..nv {
-        let p = af[l];
-        let q = 1.0 - p;
-        let sq_p = p.sqrt();
-        let sq_q = q.sqrt();
-        let row = &gp[l * stride..(l + 1) * stride];
-        for s in 0..n_samples {
-            let g0 = row[3 * s];
-            let g1 = row[3 * s + 1];
-            let g2 = row[3 * s + 2];
+
+    let pack_sample = |s: usize, dst: &mut [[f64; 2]]| {
+        let base = 3 * s;
+        for l in 0..nv {
+            let lc = consts[l];
+            let idx = l * stride + base;
+            let g0 = gp[idx];
+            let g1 = gp[idx + 1];
+            let g2 = gp[idx + 2];
             if !g0.is_finite()
                 || !g1.is_finite()
                 || !g2.is_finite()
@@ -300,19 +436,119 @@ fn pack_gp_sample_major(gp: &[f64], af: &[f64], n_samples: usize, err: f64) -> V
                 || g1 < 0.0
                 || g2 < 0.0
             {
-                packed[s * nv + l] = [sq_q, sq_p];
+                dst[l] = [lc.sq_q, lc.sq_p];
                 continue;
             }
             let gs = g0 + g1 + g2;
             if gs <= 0.0 {
-                packed[s * nv + l] = [sq_q, sq_p];
+                dst[l] = [lc.sq_q, lc.sq_p];
                 continue;
             }
             let a_alt = (0.5 * g1 + g2) / gs;
-            packed[s * nv + l] = encode_hap(a_alt, p, q, sq_p, sq_q, err);
+            dst[l] = encode_hap_inv(a_alt, lc, err, c);
         }
+    };
+
+    #[cfg(feature = "parallel")]
+    if n_samples >= 4 {
+        use rayon::prelude::*;
+        packed
+            .par_chunks_mut(nv)
+            .enumerate()
+            .for_each(|(s, dst)| pack_sample(s, dst));
+        return packed;
+    }
+    for (s, dst) in packed.chunks_mut(nv).enumerate() {
+        pack_sample(s, dst);
     }
     packed
+}
+
+/// Call IBD segments from `(locus_idx, post)` hits collected in descending locus order.
+/// Returns `true` if any qualifying merged segment contained an internal gap (so caller
+/// should recompute exact full posteriors for that rare pair to match `call_segments` bit-for-bit).
+fn call_segments_from_hits(
+    i: usize,
+    j: usize,
+    hits_desc: &[(usize, f64)],
+    positions: &[u64],
+    map_cm: &[f64],
+    opts: &AncIbdOptions,
+    out: &mut Vec<AncIbdSegment>,
+) -> bool {
+    if hits_desc.is_empty() {
+        return false;
+    }
+    let start_len = out.len();
+    let mut iter = hits_desc.iter().rev();
+    let &(first_l, first_p) = iter.next().unwrap();
+    let mut cur_s = first_l;
+    let mut cur_e = first_l;
+    let mut max_p = first_p;
+    let mut sum_p = first_p;
+    let mut hit_count = 1usize;
+
+    for &(l, p) in iter {
+        if map_cm[l] - map_cm[cur_e] <= opts.max_gap_cm {
+            cur_e = l;
+            if p > max_p {
+                max_p = p;
+            }
+            sum_p += p;
+            hit_count += 1;
+        } else {
+            let n_snps = cur_e - cur_s + 1;
+            let len_cm = map_cm[cur_e] - map_cm[cur_s];
+            if n_snps >= opts.min_snps && len_cm >= opts.min_cm {
+                if hit_count != n_snps {
+                    out.truncate(start_len);
+                    return true;
+                }
+                out.push(AncIbdSegment {
+                    sample_a: i,
+                    sample_b: j,
+                    start_idx: cur_s,
+                    end_idx: cur_e,
+                    start_pos: positions[cur_s],
+                    end_pos: positions[cur_e],
+                    start_cm: map_cm[cur_s],
+                    end_cm: map_cm[cur_e],
+                    length_cm: len_cm,
+                    n_snps,
+                    max_post: max_p,
+                    mean_post: sum_p / n_snps as f64,
+                });
+            }
+            cur_s = l;
+            cur_e = l;
+            max_p = p;
+            sum_p = p;
+            hit_count = 1;
+        }
+    }
+    let n_snps = cur_e - cur_s + 1;
+    let len_cm = map_cm[cur_e] - map_cm[cur_s];
+    if n_snps >= opts.min_snps && len_cm >= opts.min_cm {
+        if hit_count != n_snps {
+            out.truncate(start_len);
+            return true;
+        }
+        out.push(AncIbdSegment {
+            sample_a: i,
+            sample_b: j,
+            start_idx: cur_s,
+            end_idx: cur_e,
+            start_pos: positions[cur_s],
+            end_pos: positions[cur_e],
+            start_cm: map_cm[cur_s],
+            end_cm: map_cm[cur_e],
+            length_cm: len_cm,
+            n_snps,
+            max_post: max_p,
+            mean_post: sum_p / n_snps as f64,
+        });
+    }
+    false
 }
 
 fn call_segments(
@@ -386,8 +622,113 @@ fn call_segments(
     }
 }
 
-/// Branchless Forward–Backward over pre-packed sample-major phased haplotypes.
-/// Returns `true` if any marker reached `post_thresh` (lets callers skip `call_segments`).
+/// Full-posterior Forward–Backward over pre-packed sample-major unphased diploid `GP`
+/// (rare fallback when a merged segment contains an internal gap).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn forward_backward_gp_packed(
+    si: &[[f64; 2]],
+    sj: &[[f64; 2]],
+    trans: &[SymTransition],
+    prior: [f64; 5],
+    alpha: &mut [[f64; 5]],
+    post_out: &mut [f64],
+) {
+    let m = trans.len();
+    if m == 0 {
+        return;
+    }
+    let si = &si[..m];
+    let sj = &sj[..m];
+    let alpha = &mut alpha[..m];
+    let post_out = &mut post_out[..m];
+    let mut cur = prior;
+    {
+        let [g0, g1] = si[0];
+        let [h0, h1] = sj[0];
+        let er = g0 * h0 + g1 * h1;
+        cur[1] *= er;
+        cur[2] *= er;
+        cur[3] *= er;
+        cur[4] *= er;
+        let s = cur[0] + cur[1] + cur[2] + cur[3] + cur[4];
+        if !(1e-100..=1e100).contains(&s) {
+            if s > 0.0 && s.is_finite() {
+                let inv = 1.0 / s;
+                for x in &mut cur {
+                    *x *= inv;
+                }
+            } else {
+                cur = prior;
+            }
+        }
+        alpha[0] = cur;
+    }
+    for l in 1..m {
+        cur = trans[l].forward(cur);
+        let [g0, g1] = si[l];
+        let [h0, h1] = sj[l];
+        let er = g0 * h0 + g1 * h1;
+        cur[1] *= er;
+        cur[2] *= er;
+        cur[3] *= er;
+        cur[4] *= er;
+        let s = cur[0] + cur[1] + cur[2] + cur[3] + cur[4];
+        if !(1e-100..=1e100).contains(&s) {
+            if s > 0.0 && s.is_finite() {
+                let inv = 1.0 / s;
+                for x in &mut cur {
+                    *x *= inv;
+                }
+            } else {
+                cur = prior;
+            }
+        }
+        alpha[l] = cur;
+    }
+
+    let mut beta = [1.0f64; 5];
+    for l in (1..m).rev() {
+        let a = alpha[l];
+        let g0 = a[0] * beta[0];
+        let gi = a[1] * beta[1] + a[2] * beta[2] + a[3] * beta[3] + a[4] * beta[4];
+        let tot = g0 + gi;
+        post_out[l] = if tot > 0.0 { gi / tot } else { 0.0 };
+        let [g0e, g1e] = si[l];
+        let [h0e, h1e] = sj[l];
+        let er = g0e * h0e + g1e * h1e;
+        let eb = [
+            beta[0],
+            er * beta[1],
+            er * beta[2],
+            er * beta[3],
+            er * beta[4],
+        ];
+        let mut next_b = trans[l].backward(eb);
+        let s = next_b[0] + next_b[1] + next_b[2] + next_b[3] + next_b[4];
+        if !(1e-100..=1e100).contains(&s) {
+            if s > 0.0 && s.is_finite() {
+                let inv = 1.0 / s;
+                for x in &mut next_b {
+                    *x *= inv;
+                }
+                beta = next_b;
+            } else {
+                beta = [1.0; 5];
+            }
+        } else {
+            beta = next_b;
+        }
+    }
+    let a = alpha[0];
+    let g0 = a[0] * beta[0];
+    let gi = a[1] * beta[1] + a[2] * beta[2] + a[3] * beta[3] + a[4] * beta[4];
+    let tot = g0 + gi;
+    post_out[0] = if tot > 0.0 { gi / tot } else { 0.0 };
+}
+
+/// Branchless Forward–Backward over pre-packed sample-major phased haplotypes,
+/// writing all per-marker posteriors into `post_out` (used by `ancibd_posteriors_hap`).
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn forward_backward_hap_packed(
@@ -395,17 +736,581 @@ fn forward_backward_hap_packed(
     sj: &[[f64; 4]],
     trans: &[SymTransition],
     prior: [f64; 5],
+    alpha: &mut [[f64; 5]],
+    post_out: &mut [f64],
+) {
+    let m = trans.len();
+    if m == 0 {
+        return;
+    }
+    let si = &si[..m];
+    let sj = &sj[..m];
+    let alpha = &mut alpha[..m];
+    let post_out = &mut post_out[..m];
+    let mut cur = prior;
+    {
+        let [u00, u01, u10, u11] = si[0];
+        let [v00, v01, v10, v11] = sj[0];
+        cur[1] *= u00 * v00 + u01 * v01;
+        cur[2] *= u00 * v10 + u01 * v11;
+        cur[3] *= u10 * v00 + u11 * v01;
+        cur[4] *= u10 * v10 + u11 * v11;
+        let s = cur[0] + cur[1] + cur[2] + cur[3] + cur[4];
+        if !(1e-100..=1e100).contains(&s) {
+            if s > 0.0 && s.is_finite() {
+                let inv = 1.0 / s;
+                for x in &mut cur {
+                    *x *= inv;
+                }
+            } else {
+                cur = prior;
+            }
+        }
+        alpha[0] = cur;
+    }
+    for l in 1..m {
+        cur = trans[l].forward(cur);
+        let [u00, u01, u10, u11] = si[l];
+        let [v00, v01, v10, v11] = sj[l];
+        cur[1] *= u00 * v00 + u01 * v01;
+        cur[2] *= u00 * v10 + u01 * v11;
+        cur[3] *= u10 * v00 + u11 * v01;
+        cur[4] *= u10 * v10 + u11 * v11;
+        let s = cur[0] + cur[1] + cur[2] + cur[3] + cur[4];
+        if !(1e-100..=1e100).contains(&s) {
+            if s > 0.0 && s.is_finite() {
+                let inv = 1.0 / s;
+                for x in &mut cur {
+                    *x *= inv;
+                }
+            } else {
+                cur = prior;
+            }
+        }
+        alpha[l] = cur;
+    }
+
+    let mut beta = [1.0f64; 5];
+    for l in (1..m).rev() {
+        let a = alpha[l];
+        let g0 = a[0] * beta[0];
+        let gi = a[1] * beta[1] + a[2] * beta[2] + a[3] * beta[3] + a[4] * beta[4];
+        let tot = g0 + gi;
+        post_out[l] = if tot > 0.0 { gi / tot } else { 0.0 };
+        let [u00, u01, u10, u11] = si[l];
+        let [v00, v01, v10, v11] = sj[l];
+        let e1 = u00 * v00 + u01 * v01;
+        let e2 = u00 * v10 + u01 * v11;
+        let e3 = u10 * v00 + u11 * v01;
+        let e4 = u10 * v10 + u11 * v11;
+        let eb = [
+            beta[0],
+            e1 * beta[1],
+            e2 * beta[2],
+            e3 * beta[3],
+            e4 * beta[4],
+        ];
+        let mut next_b = trans[l].backward(eb);
+        let s = next_b[0] + next_b[1] + next_b[2] + next_b[3] + next_b[4];
+        if !(1e-100..=1e100).contains(&s) {
+            if s > 0.0 && s.is_finite() {
+                let inv = 1.0 / s;
+                for x in &mut next_b {
+                    *x *= inv;
+                }
+                beta = next_b;
+            } else {
+                beta = [1.0; 5];
+            }
+        } else {
+            beta = next_b;
+        }
+    }
+    let a = alpha[0];
+    let g0 = a[0] * beta[0];
+    let gi = a[1] * beta[1] + a[2] * beta[2] + a[3] * beta[3] + a[4] * beta[4];
+    let tot = g0 + gi;
+    post_out[0] = if tot > 0.0 { gi / tot } else { 0.0 };
+}
+
+/// 2-pair lockstep Forward–Backward over pre-packed sample-major phased haplotypes.
+/// Shares loads of `si[l]` and `trans[l]` across two target samples `(j0, j1)` and
+/// exposes 2× independent FP dependency chains to saturate Apple M4 / modern OoO pipelines.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn forward_backward_hap_hits_x2(
+    si: &[[f64; 4]],
+    sj0: &[[f64; 4]],
+    sj1: &[[f64; 4]],
+    trans: &[SymTransition],
+    prior: [f64; 5],
+    post_thresh: f64,
+    alpha_x2: &mut [[[f64; 2]; 5]],
+    emit_x2: &mut [[[f64; 2]; 4]],
+    hits0_desc: &mut Vec<(usize, f64)>,
+    hits1_desc: &mut Vec<(usize, f64)>,
+) {
+    let m = trans.len();
+    hits0_desc.clear();
+    hits1_desc.clear();
+    if m == 0 {
+        return;
+    }
+    let si = &si[..m];
+    let sj0 = &sj0[..m];
+    let sj1 = &sj1[..m];
+    let alpha_x2 = &mut alpha_x2[..m];
+    let emit_x2 = &mut emit_x2[..m];
+    let mut cur = [
+        [prior[0], prior[0]],
+        [prior[1], prior[1]],
+        [prior[2], prior[2]],
+        [prior[3], prior[3]],
+        [prior[4], prior[4]],
+    ];
+    {
+        let [u00, u01, u10, u11] = si[0];
+        let [v00, v01, v10, v11] = sj0[0];
+        let [w00, w01, w10, w11] = sj1[0];
+        let e1_0 = u00 * v00 + u01 * v01;
+        let e2_0 = u00 * v10 + u01 * v11;
+        let e3_0 = u10 * v00 + u11 * v01;
+        let e4_0 = u10 * v10 + u11 * v11;
+        let e1_1 = u00 * w00 + u01 * w01;
+        let e2_1 = u00 * w10 + u01 * w11;
+        let e3_1 = u10 * w00 + u11 * w01;
+        let e4_1 = u10 * w10 + u11 * w11;
+        emit_x2[0] = [[e1_0, e1_1], [e2_0, e2_1], [e3_0, e3_1], [e4_0, e4_1]];
+        cur[1][0] *= e1_0;
+        cur[2][0] *= e2_0;
+        cur[3][0] *= e3_0;
+        cur[4][0] *= e4_0;
+        cur[1][1] *= e1_1;
+        cur[2][1] *= e2_1;
+        cur[3][1] *= e3_1;
+        cur[4][1] *= e4_1;
+        let s0 = cur[0][0] + cur[1][0] + cur[2][0] + cur[3][0] + cur[4][0];
+        let s1 = cur[0][1] + cur[1][1] + cur[2][1] + cur[3][1] + cur[4][1];
+        if !(1e-100..=1e100).contains(&s0) {
+            if s0 > 0.0 && s0.is_finite() {
+                let inv = 1.0 / s0;
+                for x in &mut cur {
+                    x[0] *= inv;
+                }
+            } else {
+                for (k, x) in cur.iter_mut().enumerate() {
+                    x[0] = prior[k];
+                }
+            }
+        }
+        if !(1e-100..=1e100).contains(&s1) {
+            if s1 > 0.0 && s1.is_finite() {
+                let inv = 1.0 / s1;
+                for x in &mut cur {
+                    x[1] *= inv;
+                }
+            } else {
+                for (k, x) in cur.iter_mut().enumerate() {
+                    x[1] = prior[k];
+                }
+            }
+        }
+        alpha_x2[0] = cur;
+    }
+    for l in 1..m {
+        cur = trans[l].forward_x2(cur);
+        let [u00, u01, u10, u11] = si[l];
+        let [v00, v01, v10, v11] = sj0[l];
+        let [w00, w01, w10, w11] = sj1[l];
+        let e1_0 = u00 * v00 + u01 * v01;
+        let e2_0 = u00 * v10 + u01 * v11;
+        let e3_0 = u10 * v00 + u11 * v01;
+        let e4_0 = u10 * v10 + u11 * v11;
+        let e1_1 = u00 * w00 + u01 * w01;
+        let e2_1 = u00 * w10 + u01 * w11;
+        let e3_1 = u10 * w00 + u11 * w01;
+        let e4_1 = u10 * w10 + u11 * w11;
+        emit_x2[l] = [[e1_0, e1_1], [e2_0, e2_1], [e3_0, e3_1], [e4_0, e4_1]];
+        cur[1][0] *= e1_0;
+        cur[2][0] *= e2_0;
+        cur[3][0] *= e3_0;
+        cur[4][0] *= e4_0;
+        cur[1][1] *= e1_1;
+        cur[2][1] *= e2_1;
+        cur[3][1] *= e3_1;
+        cur[4][1] *= e4_1;
+        let s0 = cur[0][0] + cur[1][0] + cur[2][0] + cur[3][0] + cur[4][0];
+        let s1 = cur[0][1] + cur[1][1] + cur[2][1] + cur[3][1] + cur[4][1];
+        if !(1e-100..=1e100).contains(&s0) {
+            if s0 > 0.0 && s0.is_finite() {
+                let inv = 1.0 / s0;
+                for x in &mut cur {
+                    x[0] *= inv;
+                }
+            } else {
+                for (k, x) in cur.iter_mut().enumerate() {
+                    x[0] = prior[k];
+                }
+            }
+        }
+        if !(1e-100..=1e100).contains(&s1) {
+            if s1 > 0.0 && s1.is_finite() {
+                let inv = 1.0 / s1;
+                for x in &mut cur {
+                    x[1] *= inv;
+                }
+            } else {
+                for (k, x) in cur.iter_mut().enumerate() {
+                    x[1] = prior[k];
+                }
+            }
+        }
+        alpha_x2[l] = cur;
+    }
+
+    let lhs_w = 1.0 - post_thresh + 1e-12;
+    let rhs_w = (post_thresh - 1e-12).max(0.0);
+    let mut beta = [[1.0f64; 2]; 5];
+    for l in (1..m).rev() {
+        let a = alpha_x2[l];
+        let g0_0 = a[0][0] * beta[0][0];
+        let gi_0 = a[1][0] * beta[1][0]
+            + a[2][0] * beta[2][0]
+            + a[3][0] * beta[3][0]
+            + a[4][0] * beta[4][0];
+        let g0_1 = a[0][1] * beta[0][1];
+        let gi_1 = a[1][1] * beta[1][1]
+            + a[2][1] * beta[2][1]
+            + a[3][1] * beta[3][1]
+            + a[4][1] * beta[4][1];
+        if gi_0 * lhs_w >= g0_0 * rhs_w {
+            let tot = g0_0 + gi_0;
+            let p_ibd = if tot > 0.0 { gi_0 / tot } else { 0.0 };
+            if p_ibd >= post_thresh {
+                hits0_desc.push((l, p_ibd));
+            }
+        }
+        if gi_1 * lhs_w >= g0_1 * rhs_w {
+            let tot = g0_1 + gi_1;
+            let p_ibd = if tot > 0.0 { gi_1 / tot } else { 0.0 };
+            if p_ibd >= post_thresh {
+                hits1_desc.push((l, p_ibd));
+            }
+        }
+        let em = emit_x2[l];
+        let eb = [
+            beta[0],
+            [em[0][0] * beta[1][0], em[0][1] * beta[1][1]],
+            [em[1][0] * beta[2][0], em[1][1] * beta[2][1]],
+            [em[2][0] * beta[3][0], em[2][1] * beta[3][1]],
+            [em[3][0] * beta[4][0], em[3][1] * beta[4][1]],
+        ];
+        let mut next_b = trans[l].backward_x2(eb);
+        let s0 = next_b[0][0] + next_b[1][0] + next_b[2][0] + next_b[3][0] + next_b[4][0];
+        let s1 = next_b[0][1] + next_b[1][1] + next_b[2][1] + next_b[3][1] + next_b[4][1];
+        if !(1e-100..=1e100).contains(&s0) {
+            if s0 > 0.0 && s0.is_finite() {
+                let inv = 1.0 / s0;
+                for x in &mut next_b {
+                    x[0] *= inv;
+                }
+            } else {
+                for x in &mut next_b {
+                    x[0] = 1.0;
+                }
+            }
+        }
+        if !(1e-100..=1e100).contains(&s1) {
+            if s1 > 0.0 && s1.is_finite() {
+                let inv = 1.0 / s1;
+                for x in &mut next_b {
+                    x[1] *= inv;
+                }
+            } else {
+                for x in &mut next_b {
+                    x[1] = 1.0;
+                }
+            }
+        }
+        beta = next_b;
+    }
+    let a = alpha_x2[0];
+    let g0_0 = a[0][0] * beta[0][0];
+    let gi_0 =
+        a[1][0] * beta[1][0] + a[2][0] * beta[2][0] + a[3][0] * beta[3][0] + a[4][0] * beta[4][0];
+    let g0_1 = a[0][1] * beta[0][1];
+    let gi_1 =
+        a[1][1] * beta[1][1] + a[2][1] * beta[2][1] + a[3][1] * beta[3][1] + a[4][1] * beta[4][1];
+    if gi_0 * lhs_w >= g0_0 * rhs_w {
+        let tot = g0_0 + gi_0;
+        let p_ibd = if tot > 0.0 { gi_0 / tot } else { 0.0 };
+        if p_ibd >= post_thresh {
+            hits0_desc.push((0, p_ibd));
+        }
+    }
+    if gi_1 * lhs_w >= g0_1 * rhs_w {
+        let tot = g0_1 + gi_1;
+        let p_ibd = if tot > 0.0 { gi_1 / tot } else { 0.0 };
+        if p_ibd >= post_thresh {
+            hits1_desc.push((0, p_ibd));
+        }
+    }
+}
+
+/// 2-pair lockstep Forward–Backward over pre-packed sample-major unphased diploid `GP`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn forward_backward_gp_hits_x2(
+    si: &[[f64; 2]],
+    sj0: &[[f64; 2]],
+    sj1: &[[f64; 2]],
+    trans: &[SymTransition],
+    prior: [f64; 5],
+    post_thresh: f64,
+    alpha_x2: &mut [[[f64; 2]; 5]],
+    emit_x2: &mut [[f64; 2]],
+    hits0_desc: &mut Vec<(usize, f64)>,
+    hits1_desc: &mut Vec<(usize, f64)>,
+) {
+    let m = trans.len();
+    hits0_desc.clear();
+    hits1_desc.clear();
+    if m == 0 {
+        return;
+    }
+    let si = &si[..m];
+    let sj0 = &sj0[..m];
+    let sj1 = &sj1[..m];
+    let alpha_x2 = &mut alpha_x2[..m];
+    let emit_x2 = &mut emit_x2[..m];
+    let mut cur = [
+        [prior[0], prior[0]],
+        [prior[1], prior[1]],
+        [prior[2], prior[2]],
+        [prior[3], prior[3]],
+        [prior[4], prior[4]],
+    ];
+    {
+        let [g0, g1] = si[0];
+        let [h00, h01] = sj0[0];
+        let [h10, h11] = sj1[0];
+        let er0 = g0 * h00 + g1 * h01;
+        let er1 = g0 * h10 + g1 * h11;
+        emit_x2[0] = [er0, er1];
+        for x in &mut cur[1..5] {
+            x[0] *= er0;
+            x[1] *= er1;
+        }
+        let s0 = cur[0][0] + cur[1][0] + cur[2][0] + cur[3][0] + cur[4][0];
+        let s1 = cur[0][1] + cur[1][1] + cur[2][1] + cur[3][1] + cur[4][1];
+        if !(1e-100..=1e100).contains(&s0) {
+            if s0 > 0.0 && s0.is_finite() {
+                let inv = 1.0 / s0;
+                for x in &mut cur {
+                    x[0] *= inv;
+                }
+            } else {
+                for (k, x) in cur.iter_mut().enumerate() {
+                    x[0] = prior[k];
+                }
+            }
+        }
+        if !(1e-100..=1e100).contains(&s1) {
+            if s1 > 0.0 && s1.is_finite() {
+                let inv = 1.0 / s1;
+                for x in &mut cur {
+                    x[1] *= inv;
+                }
+            } else {
+                for (k, x) in cur.iter_mut().enumerate() {
+                    x[1] = prior[k];
+                }
+            }
+        }
+        alpha_x2[0] = cur;
+    }
+    for l in 1..m {
+        cur = trans[l].forward_x2(cur);
+        let [g0, g1] = si[l];
+        let [h00, h01] = sj0[l];
+        let [h10, h11] = sj1[l];
+        let er0 = g0 * h00 + g1 * h01;
+        let er1 = g0 * h10 + g1 * h11;
+        emit_x2[l] = [er0, er1];
+        for x in &mut cur[1..5] {
+            x[0] *= er0;
+            x[1] *= er1;
+        }
+        let s0 = cur[0][0] + cur[1][0] + cur[2][0] + cur[3][0] + cur[4][0];
+        let s1 = cur[0][1] + cur[1][1] + cur[2][1] + cur[3][1] + cur[4][1];
+        if !(1e-100..=1e100).contains(&s0) {
+            if s0 > 0.0 && s0.is_finite() {
+                let inv = 1.0 / s0;
+                for x in &mut cur {
+                    x[0] *= inv;
+                }
+            } else {
+                for (k, x) in cur.iter_mut().enumerate() {
+                    x[0] = prior[k];
+                }
+            }
+        }
+        if !(1e-100..=1e100).contains(&s1) {
+            if s1 > 0.0 && s1.is_finite() {
+                let inv = 1.0 / s1;
+                for x in &mut cur {
+                    x[1] *= inv;
+                }
+            } else {
+                for (k, x) in cur.iter_mut().enumerate() {
+                    x[1] = prior[k];
+                }
+            }
+        }
+        alpha_x2[l] = cur;
+    }
+
+    let lhs_w = 1.0 - post_thresh + 1e-12;
+    let rhs_w = (post_thresh - 1e-12).max(0.0);
+    let mut beta = [[1.0f64; 2]; 5];
+    for l in (1..m).rev() {
+        let a = alpha_x2[l];
+        let g0_0 = a[0][0] * beta[0][0];
+        let gi_0 = a[1][0] * beta[1][0]
+            + a[2][0] * beta[2][0]
+            + a[3][0] * beta[3][0]
+            + a[4][0] * beta[4][0];
+        let g0_1 = a[0][1] * beta[0][1];
+        let gi_1 = a[1][1] * beta[1][1]
+            + a[2][1] * beta[2][1]
+            + a[3][1] * beta[3][1]
+            + a[4][1] * beta[4][1];
+        if gi_0 * lhs_w >= g0_0 * rhs_w {
+            let tot = g0_0 + gi_0;
+            let p_ibd = if tot > 0.0 { gi_0 / tot } else { 0.0 };
+            if p_ibd >= post_thresh {
+                hits0_desc.push((l, p_ibd));
+            }
+        }
+        if gi_1 * lhs_w >= g0_1 * rhs_w {
+            let tot = g0_1 + gi_1;
+            let p_ibd = if tot > 0.0 { gi_1 / tot } else { 0.0 };
+            if p_ibd >= post_thresh {
+                hits1_desc.push((l, p_ibd));
+            }
+        }
+        let [er0, er1] = emit_x2[l];
+        let eb = [
+            beta[0],
+            [er0 * beta[1][0], er1 * beta[1][1]],
+            [er0 * beta[2][0], er1 * beta[2][1]],
+            [er0 * beta[3][0], er1 * beta[3][1]],
+            [er0 * beta[4][0], er1 * beta[4][1]],
+        ];
+        let mut next_b = trans[l].backward_x2(eb);
+        let s0 = next_b[0][0] + next_b[1][0] + next_b[2][0] + next_b[3][0] + next_b[4][0];
+        let s1 = next_b[0][1] + next_b[1][1] + next_b[2][1] + next_b[3][1] + next_b[4][1];
+        if !(1e-100..=1e100).contains(&s0) {
+            if s0 > 0.0 && s0.is_finite() {
+                let inv = 1.0 / s0;
+                for x in &mut next_b {
+                    x[0] *= inv;
+                }
+            } else {
+                for x in &mut next_b {
+                    x[0] = 1.0;
+                }
+            }
+        }
+        if !(1e-100..=1e100).contains(&s1) {
+            if s1 > 0.0 && s1.is_finite() {
+                let inv = 1.0 / s1;
+                for x in &mut next_b {
+                    x[1] *= inv;
+                }
+            } else {
+                for x in &mut next_b {
+                    x[1] = 1.0;
+                }
+            }
+        }
+        beta = next_b;
+    }
+    let a = alpha_x2[0];
+    let g0_0 = a[0][0] * beta[0][0];
+    let gi_0 =
+        a[1][0] * beta[1][0] + a[2][0] * beta[2][0] + a[3][0] * beta[3][0] + a[4][0] * beta[4][0];
+    let g0_1 = a[0][1] * beta[0][1];
+    let gi_1 =
+        a[1][1] * beta[1][1] + a[2][1] * beta[2][1] + a[3][1] * beta[3][1] + a[4][1] * beta[4][1];
+    if gi_0 * lhs_w >= g0_0 * rhs_w {
+        let tot = g0_0 + gi_0;
+        let p_ibd = if tot > 0.0 { gi_0 / tot } else { 0.0 };
+        if p_ibd >= post_thresh {
+            hits0_desc.push((0, p_ibd));
+        }
+    }
+    if gi_1 * lhs_w >= g0_1 * rhs_w {
+        let tot = g0_1 + gi_1;
+        let p_ibd = if tot > 0.0 { gi_1 / tot } else { 0.0 };
+        if p_ibd >= post_thresh {
+            hits1_desc.push((0, p_ibd));
+        }
+    }
+}
+
+/// Sparse-hit Forward–Backward over pre-packed sample-major phased haplotypes.
+/// Reuses `alpha` and `emit` scratch buffers, eliminates the `post` buffer, and skips
+/// ~99% of backward-pass FP divisions by testing `gi * lhs_w >= g0 * rhs_w` before dividing.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn forward_backward_hap_hits(
+    si: &[[f64; 4]],
+    sj: &[[f64; 4]],
+    trans: &[SymTransition],
+    prior: [f64; 5],
     post_thresh: f64,
     alpha: &mut [[f64; 5]],
     emit: &mut [[f64; 4]],
-    post_out: &mut [f64],
-) -> bool {
+    hits_desc: &mut Vec<(usize, f64)>,
+) {
     let m = trans.len();
+    hits_desc.clear();
+    if m == 0 {
+        return;
+    }
+    let si = &si[..m];
+    let sj = &sj[..m];
+    let alpha = &mut alpha[..m];
+    let emit = &mut emit[..m];
     let mut cur = prior;
-    for l in 0..m {
-        if l > 0 {
-            cur = trans[l].forward(cur);
+    {
+        let [u00, u01, u10, u11] = si[0];
+        let [v00, v01, v10, v11] = sj[0];
+        let e1 = u00 * v00 + u01 * v01;
+        let e2 = u00 * v10 + u01 * v11;
+        let e3 = u10 * v00 + u11 * v01;
+        let e4 = u10 * v10 + u11 * v11;
+        emit[0] = [e1, e2, e3, e4];
+        cur[1] *= e1;
+        cur[2] *= e2;
+        cur[3] *= e3;
+        cur[4] *= e4;
+        let s = cur[0] + cur[1] + cur[2] + cur[3] + cur[4];
+        if !(1e-100..=1e100).contains(&s) {
+            if s > 0.0 && s.is_finite() {
+                let inv = 1.0 / s;
+                for x in &mut cur {
+                    *x *= inv;
+                }
+            } else {
+                cur = prior;
+            }
         }
+        alpha[0] = cur;
+    }
+    for l in 1..m {
+        cur = trans[l].forward(cur);
         let [u00, u01, u10, u11] = si[l];
         let [v00, v01, v10, v11] = sj[l];
         let e1 = u00 * v00 + u01 * v01;
@@ -432,49 +1337,62 @@ fn forward_backward_hap_packed(
         alpha[l] = cur;
     }
 
+    // Division-free conservative filter: `gi / (g0 + gi) >= post_thresh` implies
+    // `gi * (1 - post_thresh + eps) >= g0 * (post_thresh - eps)` (for `post_thresh > 0`).
+    let lhs_w = 1.0 - post_thresh + 1e-12;
+    let rhs_w = (post_thresh - 1e-12).max(0.0);
     let mut beta = [1.0f64; 5];
-    let mut any_hit = false;
-    for l in (0..m).rev() {
+    for l in (1..m).rev() {
         let a = alpha[l];
         let g0 = a[0] * beta[0];
         let gi = a[1] * beta[1] + a[2] * beta[2] + a[3] * beta[3] + a[4] * beta[4];
-        let tot = g0 + gi;
-        let p_ibd = if tot > 0.0 { gi / tot } else { 0.0 };
-        post_out[l] = p_ibd;
-        any_hit |= p_ibd >= post_thresh;
-        if l > 0 {
-            let [e1, e2, e3, e4] = emit[l];
-            let eb = [
-                beta[0],
-                e1 * beta[1],
-                e2 * beta[2],
-                e3 * beta[3],
-                e4 * beta[4],
-            ];
-            let mut next_b = trans[l].backward(eb);
-            let s = next_b[0] + next_b[1] + next_b[2] + next_b[3] + next_b[4];
-            if !(1e-100..=1e100).contains(&s) {
-                if s > 0.0 && s.is_finite() {
-                    let inv = 1.0 / s;
-                    for x in &mut next_b {
-                        *x *= inv;
-                    }
-                    beta = next_b;
-                } else {
-                    beta = [1.0; 5];
-                }
-            } else {
-                beta = next_b;
+        if gi * lhs_w >= g0 * rhs_w {
+            let tot = g0 + gi;
+            let p_ibd = if tot > 0.0 { gi / tot } else { 0.0 };
+            if p_ibd >= post_thresh {
+                hits_desc.push((l, p_ibd));
             }
         }
+        let [e1, e2, e3, e4] = emit[l];
+        let eb = [
+            beta[0],
+            e1 * beta[1],
+            e2 * beta[2],
+            e3 * beta[3],
+            e4 * beta[4],
+        ];
+        let mut next_b = trans[l].backward(eb);
+        let s = next_b[0] + next_b[1] + next_b[2] + next_b[3] + next_b[4];
+        if !(1e-100..=1e100).contains(&s) {
+            if s > 0.0 && s.is_finite() {
+                let inv = 1.0 / s;
+                for x in &mut next_b {
+                    *x *= inv;
+                }
+                beta = next_b;
+            } else {
+                beta = [1.0; 5];
+            }
+        } else {
+            beta = next_b;
+        }
     }
-    any_hit
+    let a = alpha[0];
+    let g0 = a[0] * beta[0];
+    let gi = a[1] * beta[1] + a[2] * beta[2] + a[3] * beta[3] + a[4] * beta[4];
+    if gi * lhs_w >= g0 * rhs_w {
+        let tot = g0 + gi;
+        let p_ibd = if tot > 0.0 { gi / tot } else { 0.0 };
+        if p_ibd >= post_thresh {
+            hits_desc.push((0, p_ibd));
+        }
+    }
 }
 
-/// Branchless Forward–Backward over pre-packed sample-major unphased diploid `GP`.
+/// Sparse-hit Forward–Backward over pre-packed sample-major unphased diploid `GP`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn forward_backward_gp_packed(
+fn forward_backward_gp_hits(
     si: &[[f64; 2]],
     sj: &[[f64; 2]],
     trans: &[SymTransition],
@@ -482,14 +1400,42 @@ fn forward_backward_gp_packed(
     post_thresh: f64,
     alpha: &mut [[f64; 5]],
     emit: &mut [f64],
-    post_out: &mut [f64],
-) -> bool {
+    hits_desc: &mut Vec<(usize, f64)>,
+) {
     let m = trans.len();
+    hits_desc.clear();
+    if m == 0 {
+        return;
+    }
+    let si = &si[..m];
+    let sj = &sj[..m];
+    let alpha = &mut alpha[..m];
+    let emit = &mut emit[..m];
     let mut cur = prior;
-    for l in 0..m {
-        if l > 0 {
-            cur = trans[l].forward(cur);
+    {
+        let [g0, g1] = si[0];
+        let [h0, h1] = sj[0];
+        let er = g0 * h0 + g1 * h1;
+        emit[0] = er;
+        cur[1] *= er;
+        cur[2] *= er;
+        cur[3] *= er;
+        cur[4] *= er;
+        let s = cur[0] + cur[1] + cur[2] + cur[3] + cur[4];
+        if !(1e-100..=1e100).contains(&s) {
+            if s > 0.0 && s.is_finite() {
+                let inv = 1.0 / s;
+                for x in &mut cur {
+                    *x *= inv;
+                }
+            } else {
+                cur = prior;
+            }
         }
+        alpha[0] = cur;
+    }
+    for l in 1..m {
+        cur = trans[l].forward(cur);
         let [g0, g1] = si[l];
         let [h0, h1] = sj[l];
         let er = g0 * h0 + g1 * h1;
@@ -512,43 +1458,54 @@ fn forward_backward_gp_packed(
         alpha[l] = cur;
     }
 
+    let lhs_w = 1.0 - post_thresh + 1e-12;
+    let rhs_w = (post_thresh - 1e-12).max(0.0);
     let mut beta = [1.0f64; 5];
-    let mut any_hit = false;
-    for l in (0..m).rev() {
+    for l in (1..m).rev() {
         let a = alpha[l];
         let g0 = a[0] * beta[0];
         let gi = a[1] * beta[1] + a[2] * beta[2] + a[3] * beta[3] + a[4] * beta[4];
-        let tot = g0 + gi;
-        let p_ibd = if tot > 0.0 { gi / tot } else { 0.0 };
-        post_out[l] = p_ibd;
-        any_hit |= p_ibd >= post_thresh;
-        if l > 0 {
-            let er = emit[l];
-            let eb = [
-                beta[0],
-                er * beta[1],
-                er * beta[2],
-                er * beta[3],
-                er * beta[4],
-            ];
-            let mut next_b = trans[l].backward(eb);
-            let s = next_b[0] + next_b[1] + next_b[2] + next_b[3] + next_b[4];
-            if !(1e-100..=1e100).contains(&s) {
-                if s > 0.0 && s.is_finite() {
-                    let inv = 1.0 / s;
-                    for x in &mut next_b {
-                        *x *= inv;
-                    }
-                    beta = next_b;
-                } else {
-                    beta = [1.0; 5];
-                }
-            } else {
-                beta = next_b;
+        if gi * lhs_w >= g0 * rhs_w {
+            let tot = g0 + gi;
+            let p_ibd = if tot > 0.0 { gi / tot } else { 0.0 };
+            if p_ibd >= post_thresh {
+                hits_desc.push((l, p_ibd));
             }
         }
+        let er = emit[l];
+        let eb = [
+            beta[0],
+            er * beta[1],
+            er * beta[2],
+            er * beta[3],
+            er * beta[4],
+        ];
+        let mut next_b = trans[l].backward(eb);
+        let s = next_b[0] + next_b[1] + next_b[2] + next_b[3] + next_b[4];
+        if !(1e-100..=1e100).contains(&s) {
+            if s > 0.0 && s.is_finite() {
+                let inv = 1.0 / s;
+                for x in &mut next_b {
+                    *x *= inv;
+                }
+                beta = next_b;
+            } else {
+                beta = [1.0; 5];
+            }
+        } else {
+            beta = next_b;
+        }
     }
-    any_hit
+    let a = alpha[0];
+    let g0 = a[0] * beta[0];
+    let gi = a[1] * beta[1] + a[2] * beta[2] + a[3] * beta[3] + a[4] * beta[4];
+    if gi * lhs_w >= g0 * rhs_w {
+        let tot = g0 + gi;
+        let p_ibd = if tot > 0.0 { gi / tot } else { 0.0 };
+        if p_ibd >= post_thresh {
+            hits_desc.push((0, p_ibd));
+        }
+    }
 }
 
 fn resolve_af_from_hap(
@@ -661,18 +1618,8 @@ pub fn ancibd_posteriors_hap(
         sj.push([c0, c1, d0, d1]);
     }
     let mut alpha = vec![[0.0f64; 5]; nv];
-    let mut emit = vec![[0.0f64; 4]; nv];
     let mut post = vec![0.0f64; nv];
-    forward_backward_hap_packed(
-        &si,
-        &sj,
-        &trans,
-        prior,
-        options.post_thresh,
-        &mut alpha,
-        &mut emit,
-        &mut post,
-    );
+    forward_backward_hap_packed(&si, &sj, &trans, prior, &mut alpha, &mut post);
     Ok(post)
 }
 
@@ -706,25 +1653,99 @@ pub fn ancibd_hap(
     let total_pairs = n_samples.saturating_mul(n_samples.saturating_sub(1)) / 2;
     let pb = crate::progress::Task::bar(total_pairs as u64, "ancibd_hap", "pairs");
 
-    let run_i = |i: usize| -> Vec<AncIbdSegment> {
-        let mut alpha = vec![[0.0f64; 5]; nv];
-        let mut emit = vec![[0.0f64; 4]; nv];
-        let mut post = vec![0.0f64; nv];
+    struct HapScratch {
+        alpha: Vec<[f64; 5]>,
+        emit: Vec<[f64; 4]>,
+        alpha_x2: Vec<[[f64; 2]; 5]>,
+        emit_x2: Vec<[[f64; 2]; 4]>,
+        hits0: Vec<(usize, f64)>,
+        hits1: Vec<(usize, f64)>,
+    }
+    let make_scratch = || HapScratch {
+        alpha: vec![[0.0f64; 5]; nv],
+        emit: vec![[0.0f64; 4]; nv],
+        alpha_x2: vec![[[0.0f64; 2]; 5]; nv],
+        emit_x2: vec![[[0.0f64; 2]; 4]; nv],
+        hits0: Vec::new(),
+        hits1: Vec::new(),
+    };
+
+    let run_i = |scratch: &mut HapScratch, i: usize| -> Vec<AncIbdSegment> {
         let mut local = Vec::new();
         let si = &packed[i * nv..(i + 1) * nv];
-        for j in (i + 1)..n_samples {
+        let mut j = i + 1;
+        while j + 1 < n_samples {
+            let sj0 = &packed[j * nv..(j + 1) * nv];
+            let sj1 = &packed[(j + 1) * nv..(j + 2) * nv];
+            forward_backward_hap_hits_x2(
+                si,
+                sj0,
+                sj1,
+                &trans,
+                prior,
+                options.post_thresh,
+                &mut scratch.alpha_x2,
+                &mut scratch.emit_x2,
+                &mut scratch.hits0,
+                &mut scratch.hits1,
+            );
+            if !scratch.hits0.is_empty()
+                && call_segments_from_hits(
+                    i,
+                    j,
+                    &scratch.hits0,
+                    positions,
+                    map_cm,
+                    &options,
+                    &mut local,
+                )
+            {
+                let mut post = vec![0.0f64; nv];
+                forward_backward_hap_packed(si, sj0, &trans, prior, &mut scratch.alpha, &mut post);
+                call_segments(i, j, &post, positions, map_cm, &options, &mut local);
+            }
+            if !scratch.hits1.is_empty()
+                && call_segments_from_hits(
+                    i,
+                    j + 1,
+                    &scratch.hits1,
+                    positions,
+                    map_cm,
+                    &options,
+                    &mut local,
+                )
+            {
+                let mut post = vec![0.0f64; nv];
+                forward_backward_hap_packed(si, sj1, &trans, prior, &mut scratch.alpha, &mut post);
+                call_segments(i, j + 1, &post, positions, map_cm, &options, &mut local);
+            }
+            j += 2;
+        }
+        if j < n_samples {
             let sj = &packed[j * nv..(j + 1) * nv];
-            let any_hit = forward_backward_hap_packed(
+            forward_backward_hap_hits(
                 si,
                 sj,
                 &trans,
                 prior,
                 options.post_thresh,
-                &mut alpha,
-                &mut emit,
-                &mut post,
+                &mut scratch.alpha,
+                &mut scratch.emit,
+                &mut scratch.hits0,
             );
-            if any_hit {
+            if !scratch.hits0.is_empty()
+                && call_segments_from_hits(
+                    i,
+                    j,
+                    &scratch.hits0,
+                    positions,
+                    map_cm,
+                    &options,
+                    &mut local,
+                )
+            {
+                let mut post = vec![0.0f64; nv];
+                forward_backward_hap_packed(si, sj, &trans, prior, &mut scratch.alpha, &mut post);
                 call_segments(i, j, &post, positions, map_cm, &options, &mut local);
             }
         }
@@ -735,13 +1756,16 @@ pub fn ancibd_hap(
     #[cfg(feature = "parallel")]
     if n_samples >= 4 {
         use rayon::prelude::*;
-        let chunks: Vec<Vec<AncIbdSegment>> =
-            (0..n_samples - 1).into_par_iter().map(run_i).collect();
+        let chunks: Vec<Vec<AncIbdSegment>> = (0..n_samples - 1)
+            .into_par_iter()
+            .map_init(make_scratch, run_i)
+            .collect();
         return Ok(chunks.into_iter().flatten().collect());
     }
+    let mut scratch = make_scratch();
     let mut out = Vec::new();
     for i in 0..n_samples - 1 {
-        out.extend(run_i(i));
+        out.extend(run_i(&mut scratch, i));
     }
     Ok(out)
 }
@@ -776,25 +1800,99 @@ pub fn ancibd_gp(
     let total_pairs = n_samples.saturating_mul(n_samples.saturating_sub(1)) / 2;
     let pb = crate::progress::Task::bar(total_pairs as u64, "ancibd_gp", "pairs");
 
-    let run_i = |i: usize| -> Vec<AncIbdSegment> {
-        let mut alpha = vec![[0.0f64; 5]; nv];
-        let mut emit = vec![0.0f64; nv];
-        let mut post = vec![0.0f64; nv];
+    struct GpScratch {
+        alpha: Vec<[f64; 5]>,
+        emit: Vec<f64>,
+        alpha_x2: Vec<[[f64; 2]; 5]>,
+        emit_x2: Vec<[f64; 2]>,
+        hits0: Vec<(usize, f64)>,
+        hits1: Vec<(usize, f64)>,
+    }
+    let make_scratch = || GpScratch {
+        alpha: vec![[0.0f64; 5]; nv],
+        emit: vec![0.0f64; nv],
+        alpha_x2: vec![[[0.0f64; 2]; 5]; nv],
+        emit_x2: vec![[0.0f64; 2]; nv],
+        hits0: Vec::new(),
+        hits1: Vec::new(),
+    };
+
+    let run_i = |scratch: &mut GpScratch, i: usize| -> Vec<AncIbdSegment> {
         let mut local = Vec::new();
         let si = &packed[i * nv..(i + 1) * nv];
-        for j in (i + 1)..n_samples {
+        let mut j = i + 1;
+        while j + 1 < n_samples {
+            let sj0 = &packed[j * nv..(j + 1) * nv];
+            let sj1 = &packed[(j + 1) * nv..(j + 2) * nv];
+            forward_backward_gp_hits_x2(
+                si,
+                sj0,
+                sj1,
+                &trans,
+                prior,
+                options.post_thresh,
+                &mut scratch.alpha_x2,
+                &mut scratch.emit_x2,
+                &mut scratch.hits0,
+                &mut scratch.hits1,
+            );
+            if !scratch.hits0.is_empty()
+                && call_segments_from_hits(
+                    i,
+                    j,
+                    &scratch.hits0,
+                    positions,
+                    map_cm,
+                    &options,
+                    &mut local,
+                )
+            {
+                let mut post = vec![0.0f64; nv];
+                forward_backward_gp_packed(si, sj0, &trans, prior, &mut scratch.alpha, &mut post);
+                call_segments(i, j, &post, positions, map_cm, &options, &mut local);
+            }
+            if !scratch.hits1.is_empty()
+                && call_segments_from_hits(
+                    i,
+                    j + 1,
+                    &scratch.hits1,
+                    positions,
+                    map_cm,
+                    &options,
+                    &mut local,
+                )
+            {
+                let mut post = vec![0.0f64; nv];
+                forward_backward_gp_packed(si, sj1, &trans, prior, &mut scratch.alpha, &mut post);
+                call_segments(i, j + 1, &post, positions, map_cm, &options, &mut local);
+            }
+            j += 2;
+        }
+        if j < n_samples {
             let sj = &packed[j * nv..(j + 1) * nv];
-            let any_hit = forward_backward_gp_packed(
+            forward_backward_gp_hits(
                 si,
                 sj,
                 &trans,
                 prior,
                 options.post_thresh,
-                &mut alpha,
-                &mut emit,
-                &mut post,
+                &mut scratch.alpha,
+                &mut scratch.emit,
+                &mut scratch.hits0,
             );
-            if any_hit {
+            if !scratch.hits0.is_empty()
+                && call_segments_from_hits(
+                    i,
+                    j,
+                    &scratch.hits0,
+                    positions,
+                    map_cm,
+                    &options,
+                    &mut local,
+                )
+            {
+                let mut post = vec![0.0f64; nv];
+                forward_backward_gp_packed(si, sj, &trans, prior, &mut scratch.alpha, &mut post);
                 call_segments(i, j, &post, positions, map_cm, &options, &mut local);
             }
         }
@@ -805,13 +1903,16 @@ pub fn ancibd_gp(
     #[cfg(feature = "parallel")]
     if n_samples >= 4 {
         use rayon::prelude::*;
-        let chunks: Vec<Vec<AncIbdSegment>> =
-            (0..n_samples - 1).into_par_iter().map(run_i).collect();
+        let chunks: Vec<Vec<AncIbdSegment>> = (0..n_samples - 1)
+            .into_par_iter()
+            .map_init(make_scratch, run_i)
+            .collect();
         return Ok(chunks.into_iter().flatten().collect());
     }
+    let mut scratch = make_scratch();
     let mut out = Vec::new();
     for i in 0..n_samples - 1 {
-        out.extend(run_i(i));
+        out.extend(run_i(&mut scratch, i));
     }
     Ok(out)
 }
@@ -879,6 +1980,62 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn sparse_hits_match_full_posteriors() {
+        let nv = 4_000usize;
+        let ns = 6usize;
+        let mut hap_probs = vec![0.0f64; nv * 2 * ns];
+        let mut state: u64 = 0xdead_beef_cafe_babe;
+        let mut next_f = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((state >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+        };
+        let mut af = Vec::with_capacity(nv);
+        for l in 0..nv {
+            let p = 0.05 + 0.9 * next_f();
+            af.push(p);
+            for s in 0..(2 * ns) {
+                hap_probs[l * 2 * ns + s] = if next_f() < p { 0.98 } else { 0.02 };
+            }
+        }
+        // Plant IBD segment between 1 and 4.
+        for l in 500..2600 {
+            let v = hap_probs[l * 2 * ns + 2];
+            hap_probs[l * 2 * ns + 8] = v;
+        }
+        let positions: Vec<u64> = (0..nv as u64).map(|i| i * 500).collect();
+        let map_cm: Vec<f64> = (0..nv).map(|i| i as f64 * 0.008).collect();
+        let opts = super::AncIbdOptions::default();
+
+        let segs = super::ancibd_hap(&hap_probs, &positions, &map_cm, Some(&af), ns, opts).unwrap();
+        assert!(!segs.is_empty(), "expected planted IBD segment");
+        for seg in &segs {
+            let post = super::ancibd_posteriors_hap(
+                &hap_probs,
+                &positions,
+                &map_cm,
+                Some(&af),
+                ns,
+                seg.sample_a,
+                seg.sample_b,
+                opts,
+            )
+            .unwrap();
+            let mut max_p = 0.0f64;
+            let mut sum_p = 0.0f64;
+            let slice = &post[seg.start_idx..=seg.end_idx];
+            for &p in slice {
+                if p > max_p {
+                    max_p = p;
+                }
+                sum_p += p;
+            }
+            assert_eq!(seg.n_snps, slice.len());
+            assert!((seg.max_post - max_p).abs() < 1e-12);
+            assert!((seg.mean_post - sum_p / slice.len() as f64).abs() < 1e-12);
         }
     }
 }
