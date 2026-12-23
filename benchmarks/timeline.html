@@ -53,7 +53,22 @@
     padding: 1.25rem;
     margin-bottom: 1.25rem;
   }
-  .legend { display: flex; gap: 1rem; font-size: .85rem; color: var(--muted); margin-bottom: .5rem; }
+  .chart-scroll {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  .table-scroll {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .5rem 1rem;
+    font-size: .85rem;
+    color: var(--muted);
+    margin-bottom: .65rem;
+  }
   .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: .35rem; }
   svg { width: 100%; height: auto; display: block; }
   .bar-row { cursor: pointer; }
@@ -66,25 +81,40 @@
     border-radius: 8px;
     padding: .65rem .85rem;
     font-size: .82rem;
-    max-width: 340px;
+    max-width: min(340px, calc(100vw - 24px));
     line-height: 1.45;
     box-shadow: 0 10px 25px rgba(0,0,0,.45);
     display: none;
     z-index: 20;
   }
-  table { width: 100%; border-collapse: collapse; font-size: .86rem; }
+  table { width: 100%; border-collapse: collapse; font-size: .86rem; min-width: 680px; }
   th, td { text-align: left; padding: .5rem .6rem; border-bottom: 1px solid var(--border); }
-  th { color: var(--muted); font-weight: 600; }
+  th { color: var(--muted); font-weight: 600; white-space: nowrap; }
   .pill {
     display: inline-block;
     padding: .15rem .5rem;
     border-radius: 999px;
     font-size: .75rem;
     font-weight: 600;
+    white-space: nowrap;
   }
   .pill.kernel { background: rgba(167,139,250,.18); color: var(--kernel); }
   .pill.end-to-end { background: rgba(52,211,153,.18); color: var(--e2e); }
   code { color: var(--accent); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+  @media (max-width: 640px) {
+    body { padding: 1rem .75rem 2rem; }
+    h1 { font-size: 1.35rem; }
+    .sub { font-size: .85rem; margin-bottom: 1rem; }
+    .controls { gap: .45rem; }
+    select { width: 100%; font-size: .95rem; padding: .55rem .75rem; }
+    button { flex: 1 1 auto; text-align: center; font-size: .82rem; padding: .5rem .55rem; min-height: 38px; }
+    .card { padding: .85rem; border-radius: 10px; margin-bottom: 1rem; }
+    .legend { font-size: .76rem; gap: .35rem .75rem; }
+    svg { min-width: 620px; }
+    table { font-size: .8rem; }
+    th, td { padding: .45rem .5rem; }
+  }
 </style>
 </head>
 <body>
@@ -108,18 +138,22 @@
       <span><span class="dot" style="background:var(--e2e)"></span>End-to-end speedup (Python/full fn)</span>
       <span><span class="dot" style="background:var(--kernel)"></span>Isolated kernel speedup (holdout)</span>
     </div>
-    <svg id="chart" viewBox="0 0 980 420"></svg>
+    <div class="chart-scroll">
+      <svg id="chart" viewBox="0 0 980 420"></svg>
+    </div>
   </div>
 
   <div class="card">
-    <table>
-      <thead>
-        <tr>
-          <th>Date</th><th>Commit</th><th>Function / Kernel</th><th>Scope</th><th>Method</th><th>Shape</th><th>Before → After</th><th>Speedup</th>
-        </tr>
-      </thead>
-      <tbody id="tbody"></tbody>
-    </table>
+    <div class="table-scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>Date</th><th>Commit</th><th>Function / Kernel</th><th>Scope</th><th>Method</th><th>Shape</th><th>Before → After</th><th>Speedup</th>
+          </tr>
+        </thead>
+        <tbody id="tbody"></tbody>
+      </table>
+    </div>
   </div>
 </div>
 
@@ -227,9 +261,15 @@ function showTip(e, d, extra = "") {
     (d.before_ms != null ? `<br>Time: ${d.before_ms} ms → ${d.after_ms} ms` : "") +
     `<br><span style="color:#94a3b8">${d.note}</span>`;
   tip.style.display = "block";
-  tip.style.left = Math.min(window.innerWidth - 360, e.clientX + 14) + "px";
-  tip.style.top = Math.min(window.innerHeight - 170, e.clientY + 14) + "px";
+  const rect = tip.getBoundingClientRect();
+  const x = Math.max(12, Math.min(window.innerWidth - rect.width - 12, e.clientX + 12));
+  const y = Math.max(12, Math.min(window.innerHeight - rect.height - 12, e.clientY + 12));
+  tip.style.left = x + "px";
+  tip.style.top = y + "px";
 }
+document.addEventListener("click", e => {
+  if (!e.target.closest(".ts-pt, .bar-row")) tip.style.display = "none";
+});
 
 function renderTimeSeries(rows) {
   const timed = rows.filter(d => d.before_ms != null && d.after_ms != null);
