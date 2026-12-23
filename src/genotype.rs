@@ -171,6 +171,358 @@ impl WeirCockerham {
     }
 }
 
+/// Biallelic diploid allele-counting kernels adapted from `ideavolve`
+/// (`fst_counts-haiku-2.rs`): dense 16-variant NEON `transpose16` + `vqtbl1q_u8`
+/// lookup path and `TAB32` sparse path for sparse populations or `n_samples > 32767`.
+mod fst_counts {
+    pub(super) const DENSE_PCT: usize = 25;
+
+    /// Members per flush on the sparse/dense byte-lane accumulators. A byte lane gains at most 2
+    /// per member, so 127 members keep every lane sum at or below 254 (no carry into next lane).
+    const CHUNK: usize = 127;
+
+    /// Variant rows processed together on the sparse path. One member index load serves all rows.
+    pub(super) const SP_LANES: usize = 8;
+
+    /// Dense-path value for class pair `c = c0 * 4 + c1`, as four 8-bit lanes:
+    /// `a0 | a1 << 8 | h0 << 16 | h1 << 24`.
+    /// Classes: 0 = allele 0, 1 = allele 1, 2 = other non-negative allele, 3 = missing.
+    const fn build_val32() -> [u32; 16] {
+        let mut t = [0u32; 16];
+        let mut c = 0usize;
+        while c < 16 {
+            let c0 = c >> 2;
+            let c1 = c & 3;
+            let zeros = (c0 == 0) as u32 + (c1 == 0) as u32;
+            let ones = (c0 == 1) as u32 + (c1 == 1) as u32;
+            let het = c0 < 3 && c1 < 3 && c0 != c1;
+            let h0 = (het && (c0 == 0 || c1 == 0)) as u32;
+            let h1 = (het && (c0 == 1 || c1 == 1)) as u32;
+            t[c] = zeros | (ones << 8) | (h0 << 16) | (h1 << 24);
+            c += 1;
+        }
+        t
+    }
+
+    const VAL32: [u32; 16] = build_val32();
+
+    const fn byte_tab(shift: u32) -> [u8; 16] {
+        let mut t = [0u8; 16];
+        let mut c = 0usize;
+        while c < 16 {
+            t[c] = ((VAL32[c] >> shift) & 0xFF) as u8;
+            c += 1;
+        }
+        t
+    }
+
+    static T_A0: [u8; 16] = byte_tab(0);
+    static T_A1: [u8; 16] = byte_tab(8);
+    static T_H0: [u8; 16] = byte_tab(16);
+    static T_H1: [u8; 16] = byte_tab(24);
+
+    /// Allele class of one byte: 0 for 0, 1 for 1, 2 for other non-negative values, 3 for negative.
+    const fn cls_const(x: u8) -> u8 {
+        let m = if x < 2 { x } else { 2 };
+        m + (x >> 7)
+    }
+
+    const fn build_cls() -> [u8; 256] {
+        let mut t = [0u8; 256];
+        let mut b = 0usize;
+        while b < 256 {
+            t[b] = cls_const(b as u8);
+            b += 1;
+        }
+        t
+    }
+
+    const CLS: [u8; 256] = build_cls();
+
+    /// Sparse-path value for a little-endian `u16` holding two raw alleles (low byte = first allele).
+    /// Entry = `VAL32[(cls(first) << 2) | cls(second)]`, laid out as four 8-bit lanes
+    /// `a0 | a1 << 8 | h0 << 16 | h1 << 24`. Each lane holds at most 2 per member.
+    const fn build_tab32() -> [u32; 65536] {
+        let mut t = [0u32; 65536];
+        let mut w = 0usize;
+        while w < 65536 {
+            let lo = CLS[w & 0xFF] as usize;
+            let hi = CLS[w >> 8] as usize;
+            t[w] = VAL32[(lo << 2) | hi];
+            w += 1;
+        }
+        t
+    }
+
+    static TAB32: [u32; 65536] = build_tab32();
+
+    /// Allele class: 0 for 0, 1 for 1, 2 for other non-negative values, 3 for negative (missing).
+    #[inline(always)]
+    fn cls(x: i8) -> usize {
+        let u = x as u8;
+        (u.min(2) + (u >> 7)) as usize
+    }
+
+    /// Dense code of one sample for one variant: `(class of allele 0) * 4 + (class of allele 1)`.
+    #[inline(always)]
+    fn code_of(a: i8, b: i8) -> u8 {
+        ((cls(a) << 2) | cls(b)) as u8
+    }
+
+    /// Transposes a 16 x 16 byte matrix held in 16 NEON registers: output `j`, lane `i` equals
+    /// input `i`, lane `j`. Stage `k` swaps row-index bit `k` with lane bit `k`.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn transpose16(
+        mut r: [core::arch::aarch64::uint8x16_t; 16],
+    ) -> [core::arch::aarch64::uint8x16_t; 16] {
+        use core::arch::aarch64::*;
+        // SAFETY: only register-to-register NEON intrinsics; no memory is accessed.
+        unsafe {
+            for p in (0..16).step_by(2) {
+                let a = r[p];
+                let b = r[p + 1];
+                r[p] = vtrn1q_u8(a, b);
+                r[p + 1] = vtrn2q_u8(a, b);
+            }
+            for p in 0..16 {
+                if (p & 2) == 0 {
+                    let q = p + 2;
+                    let a = vreinterpretq_u16_u8(r[p]);
+                    let b = vreinterpretq_u16_u8(r[q]);
+                    r[p] = vreinterpretq_u8_u16(vtrn1q_u16(a, b));
+                    r[q] = vreinterpretq_u8_u16(vtrn2q_u16(a, b));
+                }
+            }
+            for p in 0..16 {
+                if (p & 4) == 0 {
+                    let q = p + 4;
+                    let a = vreinterpretq_u32_u8(r[p]);
+                    let b = vreinterpretq_u32_u8(r[q]);
+                    r[p] = vreinterpretq_u8_u32(vtrn1q_u32(a, b));
+                    r[q] = vreinterpretq_u8_u32(vtrn2q_u32(a, b));
+                }
+            }
+            for p in 0..16 {
+                if (p & 8) == 0 {
+                    let q = p + 8;
+                    let a = vreinterpretq_u64_u8(r[p]);
+                    let b = vreinterpretq_u64_u8(r[q]);
+                    r[p] = vreinterpretq_u8_u64(vcombine_u64(vget_low_u64(a), vget_low_u64(b)));
+                    r[q] = vreinterpretq_u8_u64(vcombine_u64(vget_high_u64(a), vget_high_u64(b)));
+                }
+            }
+        }
+        r
+    }
+
+    /// NEON fill of `codes` for the first `span / 16 * 16` samples of the span starting at `lo`.
+    /// Writes `codes[16 * s + l] = code of sample s for row l`. Returns span samples filled.
+    #[cfg(target_arch = "aarch64")]
+    fn fill_groups(rows: &[&[i8]; 16], lo: usize, span: usize, codes: &mut [u8]) -> usize {
+        use core::arch::aarch64::*;
+        let groups = span / 16;
+        if groups == 0 {
+            return 0;
+        }
+        assert!(codes.len() >= 16 * (lo + span));
+        for row in rows.iter() {
+            assert!(row.len() >= 2 * span);
+        }
+        let mut srcs = [core::ptr::null::<u8>(); 16];
+        for l in 0..16 {
+            srcs[l] = rows[l].as_ptr() as *const u8;
+        }
+        let dst = codes.as_mut_ptr();
+        // SAFETY: for group `g < groups`, the 32 bytes read from each row start at `32 * g` and
+        // end at `32 * (g + 1) <= 32 * groups <= 2 * span`, within the asserted row slice length.
+        // The 16 stores of group `g` write `16` bytes at `16 * (lo + 16 * g + j)` for `j < 16`,
+        // all ending at or before `16 * (lo + span) <= codes.len()`.
+        unsafe {
+            let two = vdupq_n_u8(2);
+            for g in 0..groups {
+                let mut cd = [vdupq_n_u8(0); 16];
+                for l in 0..16 {
+                    let pair = vld2q_u8(srcs[l].add(32 * g));
+                    let c0 = vsraq_n_u8::<7>(vminq_u8(pair.0, two), pair.0);
+                    let c1 = vsraq_n_u8::<7>(vminq_u8(pair.1, two), pair.1);
+                    cd[l] = vsliq_n_u8::<2>(c1, c0);
+                }
+                let t = transpose16(cd);
+                let s0 = lo + 16 * g;
+                for (j, &tj) in t.iter().enumerate() {
+                    vst1q_u8(dst.add(16 * (s0 + j)), tj);
+                }
+            }
+        }
+        groups * 16
+    }
+
+    /// Fills `codes` for samples `lo..lo + span` and all 16 rows. Layout: `codes[16 * s + l]`.
+    pub(super) fn fill_codes(rows: &[&[i8]; 16], lo: usize, span: usize, codes: &mut [u8]) {
+        #[cfg(target_arch = "aarch64")]
+        let done = fill_groups(rows, lo, span, codes);
+        #[cfg(not(target_arch = "aarch64"))]
+        let done = 0usize;
+        for i in done..span {
+            let s = lo + i;
+            for l in 0..16 {
+                let row = rows[l];
+                codes[16 * s + l] = code_of(row[2 * i], row[2 * i + 1]);
+            }
+        }
+    }
+
+    /// Sums the four fields over the members of one population for 16 variant lanes.
+    /// Every member contributes one 16-byte code vector; each field is a table lookup per code.
+    /// Returns `tot[field][lane]` with field order `a0, a1, h0, h1`.
+    #[cfg(target_arch = "aarch64")]
+    pub(super) fn dense_block_pop(codes: &[u8], m: &[u32]) -> [[u16; 16]; 4] {
+        use core::arch::aarch64::*;
+        let mut tot = [[0u16; 16]; 4];
+        // SAFETY: callers validate every member index `s < n_samples` and allocate
+        // `codes.len() == 16 * n_samples`, so the 16-byte load at `16 * s` lies inside `codes`.
+        // Table pointers reference static 16-byte arrays, and stores target the local `tot` array.
+        unsafe {
+            let t0 = vld1q_u8(T_A0.as_ptr());
+            let t1 = vld1q_u8(T_A1.as_ptr());
+            let t2 = vld1q_u8(T_H0.as_ptr());
+            let t3 = vld1q_u8(T_H1.as_ptr());
+            let base = codes.as_ptr();
+            let mut lo = [vdupq_n_u16(0); 4];
+            let mut hi = [vdupq_n_u16(0); 4];
+            for chunk in m.chunks(CHUNK) {
+                let mut acc = [vdupq_n_u8(0); 4];
+                for &s in chunk {
+                    let c = vld1q_u8(base.add(16 * s as usize));
+                    acc[0] = vaddq_u8(acc[0], vqtbl1q_u8(t0, c));
+                    acc[1] = vaddq_u8(acc[1], vqtbl1q_u8(t1, c));
+                    acc[2] = vaddq_u8(acc[2], vqtbl1q_u8(t2, c));
+                    acc[3] = vaddq_u8(acc[3], vqtbl1q_u8(t3, c));
+                }
+                for f in 0..4 {
+                    lo[f] = vaddq_u16(lo[f], vmovl_u8(vget_low_u8(acc[f])));
+                    hi[f] = vaddq_u16(hi[f], vmovl_u8(vget_high_u8(acc[f])));
+                }
+            }
+            for f in 0..4 {
+                vst1q_u16(tot[f].as_mut_ptr(), lo[f]);
+                vst1q_u16(tot[f].as_mut_ptr().add(8), hi[f]);
+            }
+        }
+        tot
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    pub(super) fn dense_block_pop(codes: &[u8], m: &[u32]) -> [[u16; 16]; 4] {
+        let mut tot = [[0u16; 16]; 4];
+        for &s in m {
+            let b = 16 * s as usize;
+            for l in 0..16 {
+                let c = codes[b + l] as usize;
+                tot[0][l] = tot[0][l].wrapping_add(T_A0[c] as u16);
+                tot[1][l] = tot[1][l].wrapping_add(T_A1[c] as u16);
+                tot[2][l] = tot[2][l].wrapping_add(T_H0[c] as u16);
+                tot[3][l] = tot[3][l].wrapping_add(T_H1[c] as u16);
+            }
+        }
+        tot
+    }
+
+    /// Sparse kernel: for each chunk of at most `CHUNK` members, sums `TAB32` values of the
+    /// members read directly from `L` variant rows at once. Each member index is loaded once and
+    /// shared by all `L` rows. Results are added into `tot[l][field]`.
+    ///
+    /// # Safety
+    /// Every index in `members` must be `< n_samples`, and every pointer in `rows` must be valid
+    /// for reads of `2 * n_samples` bytes.
+    #[inline(always)]
+    pub(super) unsafe fn sparse_block<const L: usize>(
+        rows: &[*const u8; L],
+        members: &[u32],
+        tot: &mut [[u64; 4]; L],
+    ) {
+        for chunk in members.chunks(CHUNK) {
+            let mut acc = [0u32; L];
+            for &s in chunk {
+                let off = (s as usize) * 2;
+                for l in 0..L {
+                    // SAFETY: caller guarantees `s < n_samples` and `rows[l]` is valid for reads
+                    // of `2 * n_samples` bytes, so `off + 2 <= 2 * n_samples`.
+                    let w = u16::from_le(unsafe {
+                        core::ptr::read_unaligned(rows[l].add(off) as *const u16)
+                    });
+                    acc[l] = acc[l].wrapping_add(TAB32[w as usize]);
+                }
+            }
+            for l in 0..L {
+                let a = acc[l];
+                tot[l][0] += (a & 0xFF) as u64;
+                tot[l][1] += ((a >> 8) & 0xFF) as u64;
+                tot[l][2] += ((a >> 16) & 0xFF) as u64;
+                tot[l][3] += (a >> 24) as u64;
+            }
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn write_wc_row(
+    n_alleles: usize,
+    r: usize,
+    rf: f64,
+    ac: &[u64],
+    an: &[u64],
+    n_pop: &[f64],
+    het_allele: &[u64],
+    ac_total: &[u64],
+    a_row: &mut [f64],
+    b_row: &mut [f64],
+    c_row: &mut [f64],
+) {
+    let n_total: f64 = n_pop.iter().sum();
+    let n_bar = n_total / rf;
+    let n_sq_sum: f64 = n_pop.iter().map(|&x| x * x).sum();
+    let n_c = (n_total - (n_sq_sum / n_total)) / (rf - 1.0);
+    let an_total: u64 = an.iter().sum();
+    let n_bar_m1 = n_bar - 1.0;
+    let inv_n_bar_m1 = 1.0 / n_bar_m1;
+    let n_bar_over_n_c = n_bar / n_c;
+    let n_bar_over_n_bar_m1 = n_bar / n_bar_m1;
+    let s_sq_denom = n_bar * (rf - 1.0);
+
+    for k in 0..n_alleles {
+        let p_bar = if an_total > 0 {
+            ac_total[k] as f64 / an_total as f64
+        } else {
+            f64::NAN
+        };
+        let mut s_sq_num = 0.0f64;
+        for p_idx in 0..r {
+            let p = if an[p_idx] > 0 {
+                ac[p_idx * n_alleles + k] as f64 / an[p_idx] as f64
+            } else {
+                f64::NAN
+            };
+            let diff = p - p_bar;
+            s_sq_num += n_pop[p_idx] * diff * diff;
+        }
+        let s_sq = s_sq_num / s_sq_denom;
+        let h_bar = if n_total > 0.0 {
+            het_allele[k] as f64 / n_total
+        } else {
+            f64::NAN
+        };
+        let p_term = p_bar * (1.0 - p_bar);
+        let pop_term = (rf - 1.0) * s_sq / rf;
+        a_row[k] = n_bar_over_n_c * (s_sq - inv_n_bar_m1 * (p_term - pop_term - (h_bar / 4.0)));
+        b_row[k] = n_bar_over_n_bar_m1
+            * (p_term - pop_term - (((2.0 * n_bar) - 1.0) * h_bar / (4.0 * n_bar)));
+        c_row[k] = h_bar / 2.0;
+    }
+}
+
 type WcFlat = (usize, Vec<f64>, Vec<f64>, Vec<f64>);
 
 fn weir_cockerham_fst_flat(
@@ -186,6 +538,7 @@ fn weir_cockerham_fst_flat(
         return Err("Weir-Cockerham FST requires at least two populations".into());
     }
     let mut seen = vec![false; n_samples];
+    let mut pop_total = 0usize;
     for pop in subpops {
         if pop.is_empty() {
             return Err("empty subpopulation".into());
@@ -198,6 +551,7 @@ fn weir_cockerham_fst_flat(
                 return Err("duplicate or overlapping sample in subpopulations".into());
             }
             seen[s] = true;
+            pop_total += 1;
         }
     }
     let n_alleles = max_allele
@@ -211,6 +565,243 @@ fn weir_cockerham_fst_flat(
     let mut a_flat = vec![0.0f64; total];
     let mut b_flat = vec![0.0f64; total];
     let mut c_flat = vec![0.0f64; total];
+    if n_variants == 0 {
+        return Ok((n_alleles, a_flat, b_flat, c_flat));
+    }
+
+    if n_alleles == 2 {
+        assert!(n_samples <= u32::MAX as usize);
+        let mut members: Vec<u32> = Vec::with_capacity(pop_total);
+        let mut bounds: Vec<usize> = Vec::with_capacity(r + 1);
+        bounds.push(0);
+        for pop in subpops {
+            for &s in *pop {
+                members.push(s as u32);
+            }
+            bounds.push(members.len());
+        }
+        let lo = members.iter().copied().min().unwrap_or(0) as usize;
+        let hi = members.iter().copied().max().map_or(0, |m| m as usize + 1);
+        let span = hi - lo;
+        let use_dense = n_samples <= 32767 && pop_total * 100 >= span * fst_counts::DENSE_PCT;
+
+        if use_dense {
+            let block_stride = stride * 16;
+            let eval_dense = |block: &[i8],
+                              a_blk: &mut [f64],
+                              b_blk: &mut [f64],
+                              c_blk: &mut [f64],
+                              codes: &mut [u8],
+                              pop_tots: &mut [[[u16; 16]; 4]],
+                              ac: &mut [u64],
+                              an: &mut [u64],
+                              n_pop: &mut [f64]| {
+                let lanes = block.len() / stride;
+                // Missing lanes reuse the last real row; their results are never written out.
+                let rows: [&[i8]; 16] = core::array::from_fn(|l| {
+                    let base = l.min(lanes - 1) * stride;
+                    &block[base + 2 * lo..base + 2 * hi]
+                });
+                fst_counts::fill_codes(&rows, lo, span, codes);
+                for p in 0..r {
+                    let m = &members[bounds[p]..bounds[p + 1]];
+                    pop_tots[p] = fst_counts::dense_block_pop(codes, m);
+                }
+                for l in 0..lanes {
+                    let mut tot0 = 0u64;
+                    let mut tot1 = 0u64;
+                    let mut het0 = 0u64;
+                    let mut het1 = 0u64;
+                    for p in 0..r {
+                        let a0 = pop_tots[p][0][l] as u64;
+                        let a1 = pop_tots[p][1][l] as u64;
+                        let h0 = pop_tots[p][2][l] as u64;
+                        let h1 = pop_tots[p][3][l] as u64;
+                        ac[p * 2] = a0;
+                        ac[p * 2 + 1] = a1;
+                        tot0 += a0;
+                        tot1 += a1;
+                        het0 += h0;
+                        het1 += h1;
+                        let an_p = a0 + a1;
+                        an[p] = an_p;
+                        n_pop[p] = (an_p / 2) as f64;
+                    }
+                    let off = l * 2;
+                    write_wc_row(
+                        2,
+                        r,
+                        rf,
+                        ac,
+                        an,
+                        n_pop,
+                        &[het0, het1],
+                        &[tot0, tot1],
+                        &mut a_blk[off..off + 2],
+                        &mut b_blk[off..off + 2],
+                        &mut c_blk[off..off + 2],
+                    );
+                }
+            };
+
+            #[cfg(feature = "parallel")]
+            if n_variants >= 256 {
+                use rayon::prelude::*;
+                calls
+                    .par_chunks(block_stride)
+                    .zip(a_flat.par_chunks_mut(32))
+                    .zip(b_flat.par_chunks_mut(32))
+                    .zip(c_flat.par_chunks_mut(32))
+                    .for_each_init(
+                        || {
+                            (
+                                vec![0u8; 16 * n_samples],
+                                vec![[[0u16; 16]; 4]; r],
+                                vec![0u64; r * 2],
+                                vec![0u64; r],
+                                vec![0.0f64; r],
+                            )
+                        },
+                        |(codes, pop_tots, ac, an, n_pop), (((blk, a_blk), b_blk), c_blk)| {
+                            eval_dense(blk, a_blk, b_blk, c_blk, codes, pop_tots, ac, an, n_pop);
+                        },
+                    );
+                return Ok((n_alleles, a_flat, b_flat, c_flat));
+            }
+
+            let mut codes = vec![0u8; 16 * n_samples];
+            let mut pop_tots = vec![[[0u16; 16]; 4]; r];
+            let mut ac = vec![0u64; r * 2];
+            let mut an = vec![0u64; r];
+            let mut n_pop = vec![0.0f64; r];
+            for (((blk, a_blk), b_blk), c_blk) in calls
+                .chunks(block_stride)
+                .zip(a_flat.chunks_mut(32))
+                .zip(b_flat.chunks_mut(32))
+                .zip(c_flat.chunks_mut(32))
+            {
+                eval_dense(
+                    blk,
+                    a_blk,
+                    b_blk,
+                    c_blk,
+                    &mut codes,
+                    &mut pop_tots,
+                    &mut ac,
+                    &mut an,
+                    &mut n_pop,
+                );
+            }
+        } else {
+            const L: usize = fst_counts::SP_LANES;
+            let block_stride = stride * L;
+            let eval_sparse = |block: &[i8],
+                               a_blk: &mut [f64],
+                               b_blk: &mut [f64],
+                               c_blk: &mut [f64],
+                               pop_tots: &mut [[[u64; 4]; L]],
+                               ac: &mut [u64],
+                               an: &mut [u64],
+                               n_pop: &mut [f64]| {
+                let lanes = block.len() / stride;
+                let base = block.as_ptr() as *const u8;
+                // Missing lanes reuse the last real row; their results are never written out.
+                let mut rows = [base; L];
+                for (l, row_ptr) in rows.iter_mut().enumerate() {
+                    let v = l.min(lanes - 1);
+                    // SAFETY: `v < lanes` and `block.len() == lanes * stride`, so `v * stride` is
+                    // in bounds and addresses `2 * n_samples` readable bytes.
+                    *row_ptr = unsafe { base.add(v * stride) };
+                }
+                for p in 0..r {
+                    let m = &members[bounds[p]..bounds[p + 1]];
+                    pop_tots[p] = [[0u64; 4]; L];
+                    // SAFETY: `members` were validated `< n_samples`, and every pointer in `rows`
+                    // addresses `2 * n_samples` readable bytes.
+                    unsafe { fst_counts::sparse_block::<L>(&rows, m, &mut pop_tots[p]) };
+                }
+                for l in 0..lanes {
+                    let mut tot0 = 0u64;
+                    let mut tot1 = 0u64;
+                    let mut het0 = 0u64;
+                    let mut het1 = 0u64;
+                    for (p, pt) in pop_tots.iter().enumerate().take(r) {
+                        let t = pt[l];
+                        ac[p * 2] = t[0];
+                        ac[p * 2 + 1] = t[1];
+                        tot0 += t[0];
+                        tot1 += t[1];
+                        het0 += t[2];
+                        het1 += t[3];
+                        let an_p = t[0] + t[1];
+                        an[p] = an_p;
+                        n_pop[p] = (an_p / 2) as f64;
+                    }
+                    let off = l * 2;
+                    write_wc_row(
+                        2,
+                        r,
+                        rf,
+                        ac,
+                        an,
+                        n_pop,
+                        &[het0, het1],
+                        &[tot0, tot1],
+                        &mut a_blk[off..off + 2],
+                        &mut b_blk[off..off + 2],
+                        &mut c_blk[off..off + 2],
+                    );
+                }
+            };
+
+            #[cfg(feature = "parallel")]
+            if n_variants >= 256 {
+                use rayon::prelude::*;
+                calls
+                    .par_chunks(block_stride)
+                    .zip(a_flat.par_chunks_mut(L * 2))
+                    .zip(b_flat.par_chunks_mut(L * 2))
+                    .zip(c_flat.par_chunks_mut(L * 2))
+                    .for_each_init(
+                        || {
+                            (
+                                vec![[[0u64; 4]; L]; r],
+                                vec![0u64; r * 2],
+                                vec![0u64; r],
+                                vec![0.0f64; r],
+                            )
+                        },
+                        |(pop_tots, ac, an, n_pop), (((blk, a_blk), b_blk), c_blk)| {
+                            eval_sparse(blk, a_blk, b_blk, c_blk, pop_tots, ac, an, n_pop);
+                        },
+                    );
+                return Ok((n_alleles, a_flat, b_flat, c_flat));
+            }
+
+            let mut pop_tots = vec![[[0u64; 4]; L]; r];
+            let mut ac = vec![0u64; r * 2];
+            let mut an = vec![0u64; r];
+            let mut n_pop = vec![0.0f64; r];
+            for (((blk, a_blk), b_blk), c_blk) in calls
+                .chunks(block_stride)
+                .zip(a_flat.chunks_mut(L * 2))
+                .zip(b_flat.chunks_mut(L * 2))
+                .zip(c_flat.chunks_mut(L * 2))
+            {
+                eval_sparse(
+                    blk,
+                    a_blk,
+                    b_blk,
+                    c_blk,
+                    &mut pop_tots,
+                    &mut ac,
+                    &mut an,
+                    &mut n_pop,
+                );
+            }
+        }
+        return Ok((n_alleles, a_flat, b_flat, c_flat));
+    }
 
     let eval_row = |row: &[i8],
                     ac: &mut [u64],
@@ -221,122 +812,40 @@ fn weir_cockerham_fst_flat(
                     a_row: &mut [f64],
                     b_row: &mut [f64],
                     c_row: &mut [f64]| {
-        if n_alleles == 2 {
-            let mut tot0 = 0u64;
-            let mut tot1 = 0u64;
-            let mut het0 = 0u64;
-            let mut het1 = 0u64;
-            for (p_idx, pop) in subpops.iter().enumerate() {
-                let mut a0 = 0u64;
-                let mut a1 = 0u64;
-                let mut h0 = 0u64;
-                let mut h1 = 0u64;
-                for &s in *pop {
-                    let idx = s * 2;
-                    let g0 = row[idx];
-                    let g1 = row[idx + 1];
-                    let v0 = u64::from(g0 == 0);
-                    let v1 = u64::from(g0 == 1);
-                    let w0 = u64::from(g1 == 0);
-                    let w1 = u64::from(g1 == 1);
-                    let c0 = v0 + w0;
-                    let c1 = v1 + w1;
-                    a0 += c0;
-                    a1 += c1;
-                    // Count het when paired with any distinct valid allele (matching n_alleles > 2).
-                    let is_het = u64::from(g0 >= 0 && g1 >= 0 && g0 != g1);
-                    h0 += is_het & c0;
-                    h1 += is_het & c1;
+        ac.fill(0);
+        an.fill(0);
+        het_allele.fill(0);
+        ac_total.fill(0);
+        for (p_idx, pop) in subpops.iter().enumerate() {
+            let ac_row = &mut ac[p_idx * n_alleles..(p_idx + 1) * n_alleles];
+            for &s in *pop {
+                let idx = s * 2;
+                let g0 = row[idx];
+                let g1 = row[idx + 1];
+                if g0 >= 0 && (g0 as usize) < n_alleles {
+                    ac_row[g0 as usize] += 1;
+                    ac_total[g0 as usize] += 1;
+                    an[p_idx] += 1;
                 }
-                let ac_off = p_idx * 2;
-                ac[ac_off] = a0;
-                ac[ac_off + 1] = a1;
-                tot0 += a0;
-                tot1 += a1;
-                het0 += h0;
-                het1 += h1;
-                let an_p = a0 + a1;
-                an[p_idx] = an_p;
-                n_pop[p_idx] = (an_p / 2) as f64;
-            }
-            ac_total[0] = tot0;
-            ac_total[1] = tot1;
-            het_allele[0] = het0;
-            het_allele[1] = het1;
-        } else {
-            ac.fill(0);
-            an.fill(0);
-            het_allele.fill(0);
-            ac_total.fill(0);
-            for (p_idx, pop) in subpops.iter().enumerate() {
-                let ac_row = &mut ac[p_idx * n_alleles..(p_idx + 1) * n_alleles];
-                for &s in *pop {
-                    let idx = s * 2;
-                    let g0 = row[idx];
-                    let g1 = row[idx + 1];
-                    if g0 >= 0 && (g0 as usize) < n_alleles {
-                        ac_row[g0 as usize] += 1;
-                        ac_total[g0 as usize] += 1;
-                        an[p_idx] += 1;
+                if g1 >= 0 && (g1 as usize) < n_alleles {
+                    ac_row[g1 as usize] += 1;
+                    ac_total[g1 as usize] += 1;
+                    an[p_idx] += 1;
+                }
+                if g0 >= 0 && g1 >= 0 && g0 != g1 {
+                    if (g0 as usize) < n_alleles {
+                        het_allele[g0 as usize] += 1;
                     }
-                    if g1 >= 0 && (g1 as usize) < n_alleles {
-                        ac_row[g1 as usize] += 1;
-                        ac_total[g1 as usize] += 1;
-                        an[p_idx] += 1;
-                    }
-                    if g0 >= 0 && g1 >= 0 && g0 != g1 {
-                        if (g0 as usize) < n_alleles {
-                            het_allele[g0 as usize] += 1;
-                        }
-                        if (g1 as usize) < n_alleles {
-                            het_allele[g1 as usize] += 1;
-                        }
+                    if (g1 as usize) < n_alleles {
+                        het_allele[g1 as usize] += 1;
                     }
                 }
-                n_pop[p_idx] = (an[p_idx] / 2) as f64;
             }
+            n_pop[p_idx] = (an[p_idx] / 2) as f64;
         }
-
-        let n_total: f64 = n_pop.iter().sum();
-        let n_bar = n_total / rf;
-        let n_sq_sum: f64 = n_pop.iter().map(|&x| x * x).sum();
-        let n_c = (n_total - (n_sq_sum / n_total)) / (rf - 1.0);
-        let an_total: u64 = an.iter().sum();
-        let n_bar_m1 = n_bar - 1.0;
-        let inv_n_bar_m1 = 1.0 / n_bar_m1;
-        let n_bar_over_n_c = n_bar / n_c;
-        let n_bar_over_n_bar_m1 = n_bar / n_bar_m1;
-        let s_sq_denom = n_bar * (rf - 1.0);
-
-        for k in 0..n_alleles {
-            let p_bar = if an_total > 0 {
-                ac_total[k] as f64 / an_total as f64
-            } else {
-                f64::NAN
-            };
-            let mut s_sq_num = 0.0f64;
-            for p_idx in 0..r {
-                let p = if an[p_idx] > 0 {
-                    ac[p_idx * n_alleles + k] as f64 / an[p_idx] as f64
-                } else {
-                    f64::NAN
-                };
-                let diff = p - p_bar;
-                s_sq_num += n_pop[p_idx] * diff * diff;
-            }
-            let s_sq = s_sq_num / s_sq_denom;
-            let h_bar = if n_total > 0.0 {
-                het_allele[k] as f64 / n_total
-            } else {
-                f64::NAN
-            };
-            let p_term = p_bar * (1.0 - p_bar);
-            let pop_term = (rf - 1.0) * s_sq / rf;
-            a_row[k] = n_bar_over_n_c * (s_sq - inv_n_bar_m1 * (p_term - pop_term - (h_bar / 4.0)));
-            b_row[k] = n_bar_over_n_bar_m1
-                * (p_term - pop_term - (((2.0 * n_bar) - 1.0) * h_bar / (4.0 * n_bar)));
-            c_row[k] = h_bar / 2.0;
-        }
+        write_wc_row(
+            n_alleles, r, rf, ac, an, n_pop, het_allele, ac_total, a_row, b_row, c_row,
+        );
     };
 
     let run_serial = |a_out: &mut [f64], b_out: &mut [f64], c_out: &mut [f64]| {

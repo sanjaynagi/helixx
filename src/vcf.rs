@@ -217,6 +217,260 @@ fn parse_gt_dosage(gt: &[u8]) -> Result<i8> {
     }
 }
 
+// The NEON GT-only decoder (`neon_gt4`) and 64-byte tab bitmap cursor
+// (`TabCursor`) below are adapted from `ideavolve` (`vcf_dosages-ideas-1.rs`).
+
+/// Scalar GT-only run: consumes consecutive `x/y\t` samples whose GT is in the
+/// lookup table. Writes at most `out.len()` samples. Returns (samples written,
+/// bytes consumed). Never reads or writes out of bounds.
+#[inline]
+fn scalar_gt4(rest: &[u8], out: &mut [i8]) -> (usize, usize) {
+    let mut s = 0usize;
+    let mut p = 0usize;
+    while s < out.len() && rest.len() - p >= 4 && rest[p + 3] == b'\t' {
+        let d = match &rest[p..p + 3] {
+            b"0/0" | b"0|0" => 0,
+            b"0/1" | b"1/0" | b"0|1" | b"1|0" => 1,
+            b"1/1" | b"1|1" => 2,
+            b"./." | b".|." => -1,
+            _ => break,
+        };
+        out[s] = d;
+        s += 1;
+        p += 4;
+    }
+    (s, p)
+}
+
+/// NEON run: decodes 16 samples per 64-byte block when every lane is exactly
+/// `a s b\t` with a valid separator, a terminator tab, and each allele either a
+/// digit or '.'. A block is committed only if all 16 lanes are valid; otherwise
+/// the scalar run handles it from the same position.
+/// Adapted from `ideavolve` (`vcf_dosages-ideas-1.rs`).
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn neon_gt4(rest: &[u8], out: &mut [i8]) -> (usize, usize) {
+    use std::arch::aarch64::*;
+
+    let n = out.len();
+    let mut s = 0usize;
+    let mut p = 0usize;
+    // SAFETY: Each `vld4q_u8` reads 64 bytes starting at `rest.as_ptr().add(p)`,
+    // guarded by `rest.len() - p >= 64`. Each `vst1q_s8` writes 16 `i8` values
+    // starting at `out.as_mut_ptr().add(s)`, guarded by `s + 16 <= n`.
+    // NEON is baseline on `aarch64`.
+    unsafe {
+        let c0 = vdupq_n_u8(b'0');
+        let cdot = vdupq_n_u8(b'.');
+        let cslash = vdupq_n_u8(b'/');
+        let cpipe = vdupq_n_u8(b'|');
+        let ctab = vdupq_n_u8(b'\t');
+        let c10 = vdupq_n_u8(10);
+        let c1 = vdupq_n_u8(1);
+        let cbad = vdupq_n_u8(0xFF);
+        while s + 16 <= n && rest.len() - p >= 64 && rest[p + 3] == b'\t' {
+            let v = vld4q_u8(rest.as_ptr().add(p));
+            // v.0 = allele 1, v.1 = separator, v.2 = allele 2, v.3 = terminator.
+            let a = vsubq_u8(v.0, c0);
+            let c = vsubq_u8(v.2, c0);
+            let tab_ok = vceqq_u8(v.3, ctab);
+            let sep_ok = vorrq_u8(vceqq_u8(v.1, cslash), vceqq_u8(v.1, cpipe));
+            // Each allele must be a digit or '.'. '.' minus '0' wraps to 0xFE.
+            let a_ok = vorrq_u8(vcltq_u8(a, c10), vceqq_u8(v.0, cdot));
+            let c_ok = vorrq_u8(vcltq_u8(c, c10), vceqq_u8(v.2, cdot));
+            let valid = vandq_u8(vandq_u8(tab_ok, sep_ok), vandq_u8(a_ok, c_ok));
+            if vminvq_u8(valid) != 0xFF {
+                break;
+            }
+            // Lanes with '.' or a digit above 1 are -1.
+            let good = vandq_u8(vcleq_u8(a, c1), vcleq_u8(c, c1));
+            let res = vbslq_u8(good, vaddq_u8(a, c), cbad);
+            vst1q_s8(out.as_mut_ptr().add(s), vreinterpretq_s8_u8(res));
+            s += 16;
+            p += 64;
+        }
+    }
+    let (s2, p2) = scalar_gt4(&rest[p..], &mut out[s..]);
+    (s + s2, p + p2)
+}
+
+/// Weights for building a 64-bit mask from 16-byte compare results.
+#[cfg(target_arch = "aarch64")]
+static TAB_BIT_WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+
+/// Bit `i` of the result is set when `b[i]` is a tab. `b` must be exactly 64 bytes.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn tab_mask64(b: &[u8]) -> u64 {
+    use std::arch::aarch64::*;
+
+    let p = b[..64].as_ptr();
+    // SAFETY: `b[..64]` panics if `b.len() < 64`, guaranteeing 64 readable bytes
+    // from `p`. `TAB_BIT_WEIGHTS` is a 16-byte static array. NEON is baseline on
+    // `aarch64`.
+    unsafe {
+        let tab = vdupq_n_u8(b'\t');
+        let w = vld1q_u8(TAB_BIT_WEIGHTS.as_ptr());
+        let m0 = vandq_u8(vceqq_u8(vld1q_u8(p), tab), w);
+        let m1 = vandq_u8(vceqq_u8(vld1q_u8(p.add(16)), tab), w);
+        let m2 = vandq_u8(vceqq_u8(vld1q_u8(p.add(32)), tab), w);
+        let m3 = vandq_u8(vceqq_u8(vld1q_u8(p.add(48)), tab), w);
+        let a = vpaddq_u8(m0, m1);
+        let c = vpaddq_u8(m2, m3);
+        let d = vpaddq_u8(a, c);
+        let e = vpaddq_u8(d, d);
+        vgetq_lane_u64::<0>(vreinterpretq_u64_u8(e))
+    }
+}
+
+/// Tab bitmap for bytes `base..base+64` of `s`, clipped to `s.len()`.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn tab_mask(s: &[u8], base: usize) -> u64 {
+    let n = s.len();
+    if base >= n {
+        return 0;
+    }
+    if n - base >= 64 {
+        return tab_mask64(&s[base..base + 64]);
+    }
+    let mut m = 0u64;
+    for (i, &b) in s[base..n].iter().enumerate() {
+        if b == b'\t' {
+            m |= 1u64 << i;
+        }
+    }
+    m
+}
+
+/// Streaming cursor over tab positions. Adapted from `ideavolve`
+/// (`vcf_dosages-ideas-1.rs`). `mask` holds not-yet-consumed tabs in
+/// `base..base+64`.
+#[cfg(target_arch = "aarch64")]
+struct TabCursor<'a> {
+    s: &'a [u8],
+    base: usize,
+    mask: u64,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl<'a> TabCursor<'a> {
+    #[inline]
+    fn new(s: &'a [u8]) -> Self {
+        TabCursor {
+            s,
+            base: 0,
+            mask: tab_mask(s, 0),
+        }
+    }
+
+    /// Discards every unconsumed tab before `pos`. `pos` never decreases.
+    #[inline]
+    fn seek(&mut self, pos: usize) {
+        if pos >= self.base + 64 {
+            self.base = pos;
+            self.mask = tab_mask(self.s, pos);
+        } else if pos > self.base {
+            self.mask &= !0u64 << (pos - self.base);
+        }
+    }
+
+    /// Consumes and returns the next unconsumed tab, or `s.len()` if none remain.
+    #[inline]
+    fn next_tab(&mut self) -> usize {
+        let n = self.s.len();
+        loop {
+            if self.mask != 0 {
+                let t = self.base + self.mask.trailing_zeros() as usize;
+                self.mask &= self.mask - 1;
+                return t;
+            }
+            let nb = self.base + 64;
+            if nb >= n {
+                return n;
+            }
+            self.base = nb;
+            self.mask = tab_mask(self.s, nb);
+        }
+    }
+}
+
+/// Dosage for the 3-byte allele pair `b0 sep b2`, where the separator has
+/// already been checked. Returns -2 when either byte is neither a digit nor '.'.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn gt3_dosage(b0: u8, b2: u8) -> i8 {
+    let a = b0.wrapping_sub(b'0');
+    let c = b2.wrapping_sub(b'0');
+    let a_dot = b0 == b'.';
+    let c_dot = b2 == b'.';
+    if !(a <= 9 || a_dot) || !(c <= 9 || c_dot) {
+        return -2;
+    }
+    if a_dot || c_dot {
+        -1
+    } else if a <= 1 && c <= 1 {
+        (a + c) as i8
+    } else {
+        -1
+    }
+}
+
+/// `all_identity && gt_idx == 0` dosage parser using `TabCursor` and `neon_gt4`.
+/// Adapted from `ideavolve` (`vcf_dosages-ideas-1.rs`).
+#[cfg(target_arch = "aarch64")]
+fn parse_dosages_indexed(columns: &[u8], out: &mut [i8]) -> Result<()> {
+    let n = columns.len();
+    let n_all = out.len();
+    let mut tabs = TabCursor::new(columns);
+    let mut pos = 0usize;
+    let mut k = 0usize;
+    while k < n_all {
+        if pos >= n {
+            return Err("VCF record has fewer sample columns than header".into());
+        }
+        if n - pos >= 4 && columns[pos + 3] == b'\t' {
+            let (c, used) = neon_gt4(&columns[pos..], &mut out[k..]);
+            k += c;
+            pos += used;
+            if k == n_all {
+                break;
+            }
+            if pos >= n {
+                return Err("VCF record has fewer sample columns than header".into());
+            }
+            tabs.seek(pos);
+        }
+        let t = tabs.next_tab();
+        let len = t - pos;
+        let fast = if len >= 4
+            && (columns[pos + 1] == b'/' || columns[pos + 1] == b'|')
+            && columns[pos + 3] == b':'
+        {
+            gt3_dosage(columns[pos], columns[pos + 2])
+        } else {
+            -2
+        };
+        let d = if fast != -2 {
+            fast
+        } else {
+            let lim = len.min(4);
+            let g = columns[pos..pos + lim]
+                .iter()
+                .position(|&b| b == b':')
+                .unwrap_or(lim);
+            parse_gt_dosage(&columns[pos..pos + g])?
+        };
+        out[k] = d;
+        k += 1;
+        if k == n_all {
+            break;
+        }
+        pos = if t < n { t + 1 } else { n };
+    }
+    Ok(())
+}
+
 /// Parse a VCF `GT` field of any ploidy into `out` (returns ploidy; `-1` = missing).
 #[inline]
 fn parse_gt_alleles(gt: &[u8], n_alleles: usize, out: &mut Vec<i8>) -> Result<usize> {
@@ -490,19 +744,19 @@ impl VcfDataset {
                 dosages.resize(base + n_sel, -1);
                 let mut rest = sample_cols;
                 let mut s_idx = 0usize;
-                // Fast 4-byte match for the dominant `GT`-only diploid VCF layout.
+                // Fast NEON/tab-bitmap path for the dominant `GT`-only diploid VCF layout.
                 if all_identity && gt_idx == 0 {
-                    while s_idx < n_all && rest.len() >= 4 && rest[3] == b'\t' {
-                        let d = match &rest[..3] {
-                            b"0/0" | b"0|0" => 0,
-                            b"0/1" | b"1/0" | b"0|1" | b"1|0" => 1,
-                            b"1/1" | b"1|1" => 2,
-                            b"./." | b".|." => -1,
-                            _ => break,
-                        };
-                        dosages[base + s_idx] = d;
-                        rest = &rest[4..];
-                        s_idx += 1;
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        parse_dosages_indexed(sample_cols, &mut dosages[base..base + n_sel])?;
+                        positions.push(pos);
+                        return Ok(());
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        let (k, used) = scalar_gt4(sample_cols, &mut dosages[base..base + n_sel]);
+                        s_idx = k;
+                        rest = &sample_cols[used..];
                     }
                 }
                 while s_idx < n_all {
@@ -711,15 +965,87 @@ impl VcfDataset {
     }
 }
 
-#[cfg(all(test, feature = "gzip"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use flate2::{Compression, write::GzEncoder};
-    use std::io::Write;
-    use tempfile::tempdir;
+
+    fn reference_parse_dosages(sample_cols: &[u8], n_all: usize, gt_idx: usize) -> Result<Vec<i8>> {
+        let mut out = vec![-1; n_all];
+        let mut rest = sample_cols;
+        let mut s_idx = 0usize;
+        while s_idx < n_all {
+            let (field, next) = split_tab(rest);
+            if field.is_empty() && next.is_empty() {
+                return Err("VCF record has fewer sample columns than header".into());
+            }
+            let gt = extract_gt_subfield(field, gt_idx);
+            out[s_idx] = parse_gt_dosage(gt)?;
+            rest = next;
+            s_idx += 1;
+        }
+        Ok(out)
+    }
 
     #[test]
+    fn fast_dosage_parser_matches_reference_on_valid_and_malformed_gts() -> Result<()> {
+        // 20-sample GT-only phased/unphased record (> 16 samples to exercise NEON block + tail).
+        let gt_only_20 = "0/0\t0|1\t1/0\t1|1\t./.\t.|.\t0/2\t0/.\t./1\t0/0\t\
+                          1|0\t0|0\t1/1\t0/1\t1|1\t0/0\t0/1\t1/0\t2/2\t0|0";
+        let expected_20 = reference_parse_dosages(gt_only_20.as_bytes(), 20, 0)?;
+        let (k, used) = scalar_gt4(gt_only_20.as_bytes(), &mut [-1; 20]);
+        assert!(k > 0 && used == k * 4);
+        #[cfg(target_arch = "aarch64")]
+        {
+            let mut got = vec![-1; 20];
+            parse_dosages_indexed(gt_only_20.as_bytes(), &mut got)?;
+            assert_eq!(got, expected_20);
+
+            // GT+DS records mixed with GT-only columns, including multiallelic and partial missing.
+            let mixed = "0/0:1.0\t0|1:0.9\t1/1:2.0\t./.:.\t0/2:.\t0/.:.\t1|0\t0/0\t\
+                         0|0:0\t1/0:1\t1|1:2\t0/1:1\t.|.:.\t2/1:.\t0/0:0\t0/1:1\t0/0:0";
+            let exp_mixed = reference_parse_dosages(mixed.as_bytes(), 17, 0)?;
+            let mut got_mixed = vec![-1; 17];
+            parse_dosages_indexed(mixed.as_bytes(), &mut got_mixed)?;
+            assert_eq!(got_mixed, exp_mixed);
+
+            // Malformed GTs and truncated rows must fail identically to the reference parser.
+            let pad_16 = "0/0\t".repeat(16);
+            for (cols, n_all) in [
+                ("0/a".to_string(), 1usize),
+                ("0/01".to_string(), 1),
+                ("0//1".to_string(), 1),
+                ("x/y".to_string(), 1),
+                ("0/0x:1.0".to_string(), 1),
+                (format!("{pad_16}0/a\t0/0"), 18),
+                (format!("{pad_16}0/01:0.5"), 17),
+                (format!("{pad_16}0//1"), 17),
+                (format!("{pad_16}x/y\t0/1"), 18),
+                (format!("{pad_16}0/0"), 18), // truncated sample columns
+                ("0/0\t0/1".to_string(), 3),
+                ("0/0\t".to_string(), 2),
+                ("".to_string(), 1),
+                ("0/0\t\t".to_string(), 2),
+            ] {
+                let ref_err = reference_parse_dosages(cols.as_bytes(), n_all, 0).is_err();
+                let mut got = vec![-1; n_all];
+                let fast_err = parse_dosages_indexed(cols.as_bytes(), &mut got).is_err();
+                assert!(
+                    ref_err && fast_err,
+                    "expected error for {cols:?} (n={n_all})"
+                );
+            }
+        }
+        assert_eq!(expected_20[0..8], [0, 1, 1, 2, -1, -1, -1, -1]);
+        Ok(())
+    }
+
+    #[cfg(feature = "gzip")]
+    #[test]
     fn reads_multi_member_bgzf_style_gzip_vcf() -> Result<()> {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+        use tempfile::tempdir;
+
         let dir = tempdir()?;
         let path = dir.path().join("multi.vcf.gz");
         let mut out = Vec::new();
