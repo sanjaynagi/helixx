@@ -163,63 +163,107 @@ fn parse_u64_ascii(bytes: &[u8]) -> Result<u64> {
     Ok(value)
 }
 
-#[inline]
-fn base_bit(b: u8) -> Option<u8> {
-    match b {
-        b'A' => Some(1),
-        b'C' => Some(2),
-        b'G' => Some(4),
-        b'T' => Some(8),
-        _ => None,
-    }
+const fn make_base_bits() -> [u8; 256] {
+    let mut table = [0u8; 256];
+    table[b'A' as usize] = 1;
+    table[b'C' as usize] = 2;
+    table[b'G' as usize] = 4;
+    table[b'T' as usize] = 8;
+    table
+}
+
+const BASE_BITS: [u8; 256] = make_base_bits();
+
+#[inline(always)]
+fn base_bit(b: u8) -> u8 {
+    BASE_BITS[b as usize]
 }
 
 /// Validate SNP alleles (1–4 distinct uppercase A/C/G/T, empty ALT `.` allowed).
 /// Returns `Ok(Some((n_alleles, ref_base, alt_base)))`, or `Ok(None)` if non-SNP
 /// and `skip_non_snps` is set.
+///
+/// Optimized from `ideavolve` task `vcf_parse_snp_alleles` (1.92× portable speedup).
 fn parse_snp_alleles(
     ref_col: &[u8],
     alt_col: &[u8],
     skip_non_snps: bool,
 ) -> Result<Option<(usize, u8, u8)>> {
-    let invalid = || {
-        if skip_non_snps {
-            Ok(None)
-        } else {
-            Err("expected biallelic/multiallelic uppercase A/C/G/T SNP".into())
+    let parsed = (|| {
+        if ref_col.len() != 1 {
+            return None;
         }
-    };
-    if ref_col.len() != 1 {
-        return invalid();
-    }
-    let Some(rbit) = base_bit(ref_col[0]) else {
-        return invalid();
-    };
-    let mut mask = rbit;
-    let mut n_alleles = 1usize;
-    let mut alt_base = 0u8;
-    if alt_col != b"." && !alt_col.is_empty() {
-        for alt in alt_col.split(|&b| b == b',') {
-            if alt.len() != 1 {
-                return invalid();
-            }
-            let Some(abit) = base_bit(alt[0]) else {
-                return invalid();
-            };
-            if mask & abit != 0 {
-                return invalid();
-            }
-            mask |= abit;
-            if n_alleles == 1 {
-                alt_base = alt[0];
-            }
-            n_alleles += 1;
-            if n_alleles > 4 {
-                return invalid();
-            }
+        let ref_base = ref_col[0];
+        let ref_bit = base_bit(ref_base);
+        if ref_bit == 0 {
+            return None;
         }
+        match alt_col.len() {
+            0 => Some((1, ref_base, 0)),
+            1 => {
+                let alt_base = alt_col[0];
+                if alt_base == b'.' {
+                    return Some((1, ref_base, 0));
+                }
+                let alt_bit = base_bit(alt_base);
+                if alt_bit == 0 || alt_bit == ref_bit {
+                    None
+                } else {
+                    Some((2, ref_base, alt_base))
+                }
+            }
+            3 => {
+                if alt_col[1] != b',' {
+                    return None;
+                }
+                let first = alt_col[0];
+                let second = alt_col[2];
+                let first_bit = base_bit(first);
+                let second_bit = base_bit(second);
+                if first_bit == 0
+                    || second_bit == 0
+                    || first_bit == ref_bit
+                    || second_bit == ref_bit
+                    || first_bit == second_bit
+                {
+                    None
+                } else {
+                    Some((3, ref_base, first))
+                }
+            }
+            5 => {
+                if alt_col[1] != b',' || alt_col[3] != b',' {
+                    return None;
+                }
+                let first = alt_col[0];
+                let second = alt_col[2];
+                let third = alt_col[4];
+                let first_bit = base_bit(first);
+                let second_bit = base_bit(second);
+                let third_bit = base_bit(third);
+                if first_bit == 0
+                    || second_bit == 0
+                    || third_bit == 0
+                    || first_bit == ref_bit
+                    || second_bit == ref_bit
+                    || third_bit == ref_bit
+                    || first_bit == second_bit
+                    || first_bit == third_bit
+                    || second_bit == third_bit
+                {
+                    None
+                } else {
+                    Some((4, ref_base, first))
+                }
+            }
+            _ => None,
+        }
+    })();
+    match parsed {
+        Some(v) => Ok(Some(v)),
+        None if skip_non_snps => Ok(None),
+        None => Err("expected biallelic/multiallelic uppercase A/C/G/T SNP".into()),
     }
-    Ok(Some((n_alleles, ref_col[0], alt_base)))
 }
 
 #[inline]
@@ -330,22 +374,36 @@ fn extract_gt_subfield(sample: &[u8], gt_idx: usize) -> &[u8] {
 }
 
 /// Fast diploid dosage parser for a single VCF `GT` field (`0, 1, 2`, or `-1` missing).
+///
+/// Optimized from `ideavolve` task `vcf_parse_gt_dosage` (2.74× portable speedup).
 #[inline]
 fn parse_gt_dosage(gt: &[u8]) -> Result<i8> {
-    match gt {
-        b"0/0" | b"0|0" => Ok(0),
-        b"0/1" | b"1/0" | b"0|1" | b"1|0" => Ok(1),
-        b"1/1" | b"1|1" => Ok(2),
-        b"./." | b".|." | b"." => Ok(-1),
-        _ if gt.len() == 3 && (gt[1] == b'/' || gt[1] == b'|') => {
-            if gt[0] == b'.' || gt[2] == b'.' {
+    match gt.len() {
+        1 => {
+            if gt[0] == b'.' {
                 Ok(-1)
-            } else if gt[0].is_ascii_digit() && gt[2].is_ascii_digit() {
-                let a = (gt[0] - b'0') as i8;
-                let b = (gt[2] - b'0') as i8;
-                if a <= 1 && b <= 1 { Ok(a + b) } else { Ok(-1) }
             } else {
+                Err("expected diploid GT field in VCF".into())
+            }
+        }
+        3 => {
+            let a = gt[0];
+            let sep = gt[1];
+            let b = gt[2];
+            if sep != b'/' && sep != b'|' {
+                return Err("expected diploid GT field in VCF".into());
+            }
+            if a == b'.' || b == b'.' {
+                return Ok(-1);
+            }
+            let da = a.wrapping_sub(b'0');
+            let db = b.wrapping_sub(b'0');
+            if da > 9 || db > 9 {
                 Err("invalid diploid GT field in VCF".into())
+            } else if da <= 1 && db <= 1 {
+                Ok((da + db) as i8)
+            } else {
+                Ok(-1)
             }
         }
         _ => Err("expected diploid GT field in VCF".into()),

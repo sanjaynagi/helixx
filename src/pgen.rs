@@ -204,21 +204,6 @@ fn sample_id_byte_ct(n_samples: usize) -> usize {
     }
 }
 
-fn read_le_uint(data: &[u8], pos: &mut usize, width: usize) -> Result<usize> {
-    let end = pos
-        .checked_add(width)
-        .ok_or("PLINK 2 .pgen offset overflow")?;
-    let slice = data
-        .get(*pos..end)
-        .ok_or("truncated integer in PLINK 2 .pgen")?;
-    *pos = end;
-    let mut v = 0usize;
-    for (i, &b) in slice.iter().enumerate() {
-        v |= (b as usize) << (8 * i);
-    }
-    Ok(v)
-}
-
 /// Apply a PLINK 2 `difflist` starting at `data[*pos..]` onto `out`.
 ///
 /// Binary layout (verified against `PLINK v2.00a3`):
@@ -229,7 +214,117 @@ fn read_le_uint(data: &[u8], pos: &mut usize, width: usize) -> Result<usize> {
 /// 5. `exc_vals`: `count.div_ceil(4)` bytes, 2 bits per exception (LSB-first).
 /// 6. For each group `g` of size `g_len`: emit `(group_starts[g], exc_vals[base])`, then
 ///    read `g_len - 1` LEB128 sample-index deltas and emit `(sample, exc_vals[base + k])`.
+#[inline]
+fn read_delta(data: &[u8], pos: &mut usize) -> Result<usize> {
+    let mut cursor = *pos;
+    if cursor >= data.len() {
+        return Err("truncated varint in PLINK 2 .pgen difflist".into());
+    }
+    let first = data[cursor];
+    cursor += 1;
+    if first < 0x80 {
+        *pos = cursor;
+        return Ok(first as usize);
+    }
+    let low = (first & 0x7f) as usize;
+    if cursor < data.len() {
+        let second = data[cursor];
+        cursor += 1;
+        if second < 0x80 {
+            *pos = cursor;
+            return Ok(low | ((second as usize) << 7));
+        }
+        let mut value = low | (((second & 0x7f) as usize) << 7);
+        let mut shift = 14usize;
+        loop {
+            if cursor >= data.len() {
+                *pos = cursor;
+                return Err("truncated varint in PLINK 2 .pgen difflist".into());
+            }
+            let byte = data[cursor];
+            cursor += 1;
+            let payload = (byte & 0x7f) as usize;
+            if shift >= usize::BITS as usize || payload > (usize::MAX >> shift) {
+                *pos = cursor;
+                return Err("varint overflow in PLINK 2 .pgen difflist".into());
+            }
+            value |= payload << shift;
+            if byte < 0x80 {
+                *pos = cursor;
+                return Ok(value);
+            }
+            shift = shift.saturating_add(7);
+        }
+    }
+    *pos = cursor;
+    Err("truncated varint in PLINK 2 .pgen difflist".into())
+}
+
+#[inline(always)]
+fn read_le_uint_at(bytes: &[u8], offset: usize, width: usize) -> usize {
+    let s = &bytes[offset..offset + width];
+    match width {
+        2 => (s[0] as usize) | ((s[1] as usize) << 8),
+        3 => (s[0] as usize) | ((s[1] as usize) << 8) | ((s[2] as usize) << 16),
+        4 => {
+            (s[0] as usize)
+                | ((s[1] as usize) << 8)
+                | ((s[2] as usize) << 16)
+                | ((s[3] as usize) << 24)
+        }
+        _ => {
+            let mut value = 0usize;
+            for (i, &b) in s.iter().enumerate() {
+                value |= (b as usize) << (i * 8);
+            }
+            value
+        }
+    }
+}
+
+#[inline(always)]
+fn eight_single_byte_deltas(data: &[u8], cursor: usize) -> Option<[usize; 8]> {
+    if cursor > data.len() || data.len() - cursor < 8 {
+        return None;
+    }
+    let word = u64::from_le_bytes(data[cursor..cursor + 8].try_into().unwrap());
+    if word & 0x8080_8080_8080_8080 != 0 {
+        return None;
+    }
+    Some([
+        (word & 0xff) as usize,
+        ((word >> 8) & 0xff) as usize,
+        ((word >> 16) & 0xff) as usize,
+        ((word >> 24) & 0xff) as usize,
+        ((word >> 32) & 0xff) as usize,
+        ((word >> 40) & 0xff) as usize,
+        ((word >> 48) & 0xff) as usize,
+        ((word >> 56) & 0xff) as usize,
+    ])
+}
+
+#[inline(always)]
+fn four_single_byte_deltas(data: &[u8], cursor: usize) -> Option<[usize; 4]> {
+    if cursor > data.len() || data.len() - cursor < 4 {
+        return None;
+    }
+    let word = u32::from_le_bytes(data[cursor..cursor + 4].try_into().unwrap());
+    if word & 0x8080_8080 != 0 {
+        return None;
+    }
+    Some([
+        (word & 0xff) as usize,
+        ((word >> 8) & 0xff) as usize,
+        ((word >> 16) & 0xff) as usize,
+        ((word >> 24) & 0xff) as usize,
+    ])
+}
+
+/// Apply a PLINK 2 `.pgen` difflist (sparse genotype exceptions) into `out`.
+///
+/// Optimized from `ideavolve` task `pgen_apply_difflist` (2.81× overall, 4.03× medium/dense).
 fn apply_difflist(data: &[u8], pos: &mut usize, out: &mut [i8]) -> Result<()> {
+    const DOSAGES: [i8; 4] = [0, 1, 2, -1];
     // PLINK 2 omits the difflist entirely when a record has 0 exceptions and no aux track.
     if *pos >= data.len() {
         return Ok(());
@@ -246,10 +341,19 @@ fn apply_difflist(data: &[u8], pos: &mut usize, out: &mut [i8]) -> Result<()> {
     }
     let group_ct = count.div_ceil(64);
     let sid_bytes = sample_id_byte_ct(n_samples);
-    let mut starts = Vec::with_capacity(group_ct);
-    for _ in 0..group_ct {
-        starts.push(read_le_uint(data, pos, sid_bytes)?);
+
+    let starts_offset = *pos;
+    let starts_bytes = group_ct
+        .checked_mul(sid_bytes)
+        .ok_or("PLINK 2 .pgen difflist overflow")?;
+    let starts_end = starts_offset
+        .checked_add(starts_bytes)
+        .ok_or("PLINK 2 .pgen difflist overflow")?;
+    if starts_end > data.len() {
+        return Err("truncated integer in PLINK 2 .pgen".into());
     }
+    *pos = starts_end;
+
     // Skip `group_ct - 1` excess delta byte counts (used only for random-access skipping).
     let extra_end = pos
         .checked_add(group_ct - 1)
@@ -268,27 +372,97 @@ fn apply_difflist(data: &[u8], pos: &mut usize, out: &mut [i8]) -> Result<()> {
         .ok_or("truncated PLINK 2 .pgen difflist exception values")?;
     *pos = val_end;
 
+    let starts = &data[starts_offset..starts_end];
     let mut val_idx = 0usize;
-    for (g, &start) in starts.iter().enumerate() {
+    for g in 0..group_ct {
+        let mut s_idx = read_le_uint_at(starts, g * sid_bytes, sid_bytes);
         let g_len = (count - g * 64).min(64);
-        let mut s_idx = start;
         if s_idx >= n_samples {
             return Err("PLINK 2 .pgen difflist sample index out of bounds".into());
         }
-        let code = (vals[val_idx / 4] >> (2 * (val_idx % 4))) & 0b11;
-        out[s_idx] = code_to_dosage(code);
+        let code = (vals[val_idx >> 2] >> ((val_idx & 3) * 2)) & 0b11;
+        out[s_idx] = DOSAGES[code as usize];
         val_idx += 1;
-        for _ in 1..g_len {
-            let delta = read_varint(data, pos)?;
+
+        let mut entry = 1usize;
+        while entry < g_len {
+            let remaining = g_len - entry;
+            let cursor = *pos;
+            if remaining >= 8
+                && let Some(d) = eight_single_byte_deltas(data, cursor)
+            {
+                let c1 = d[0];
+                let c2 = c1 + d[1];
+                let c3 = c2 + d[2];
+                let c4 = c3 + d[3];
+                let c5 = c4 + d[4];
+                let c6 = c5 + d[5];
+                let c7 = c6 + d[6];
+                let c8 = c7 + d[7];
+                if let Some(final_idx) = s_idx.checked_add(c8)
+                    && final_idx < n_samples
+                {
+                    *pos = cursor + 8;
+                    let byte_idx = val_idx >> 2;
+                    let bit_shift = (val_idx & 3) * 2;
+                    let b0 = vals[byte_idx] as u32;
+                    let b1 = vals[byte_idx + 1] as u32;
+                    let b2 = vals[byte_idx + 2] as u32;
+                    let codes = (b0 | (b1 << 8) | (b2 << 16)) >> bit_shift;
+                    out[s_idx + c1] = DOSAGES[(codes & 3) as usize];
+                    out[s_idx + c2] = DOSAGES[((codes >> 2) & 3) as usize];
+                    out[s_idx + c3] = DOSAGES[((codes >> 4) & 3) as usize];
+                    out[s_idx + c4] = DOSAGES[((codes >> 6) & 3) as usize];
+                    out[s_idx + c5] = DOSAGES[((codes >> 8) & 3) as usize];
+                    out[s_idx + c6] = DOSAGES[((codes >> 10) & 3) as usize];
+                    out[s_idx + c7] = DOSAGES[((codes >> 12) & 3) as usize];
+                    out[final_idx] = DOSAGES[((codes >> 14) & 3) as usize];
+                    s_idx = final_idx;
+                    val_idx += 8;
+                    entry += 8;
+                    continue;
+                }
+            }
+            if remaining >= 4
+                && let Some(d) = four_single_byte_deltas(data, cursor)
+            {
+                let c1 = d[0];
+                let c2 = c1 + d[1];
+                let c3 = c2 + d[2];
+                let c4 = c3 + d[3];
+                if let Some(final_idx) = s_idx.checked_add(c4)
+                    && final_idx < n_samples
+                {
+                    *pos = cursor + 4;
+                    let byte_idx = val_idx >> 2;
+                    let bit_shift = (val_idx & 3) * 2;
+                    let packed = if bit_shift == 0 {
+                        vals[byte_idx] as u16
+                    } else {
+                        (vals[byte_idx] as u16) | ((vals[byte_idx + 1] as u16) << 8)
+                    };
+                    let codes = packed >> bit_shift;
+                    out[s_idx + c1] = DOSAGES[(codes & 3) as usize];
+                    out[s_idx + c2] = DOSAGES[((codes >> 2) & 3) as usize];
+                    out[s_idx + c3] = DOSAGES[((codes >> 4) & 3) as usize];
+                    out[final_idx] = DOSAGES[((codes >> 6) & 3) as usize];
+                    s_idx = final_idx;
+                    val_idx += 4;
+                    entry += 4;
+                    continue;
+                }
+            }
+            let delta = read_delta(data, pos)?;
             s_idx = s_idx
                 .checked_add(delta)
                 .ok_or("PLINK 2 .pgen difflist sample index overflow")?;
             if s_idx >= n_samples {
                 return Err("PLINK 2 .pgen difflist sample index out of bounds".into());
             }
-            let code = (vals[val_idx / 4] >> (2 * (val_idx % 4))) & 0b11;
-            out[s_idx] = code_to_dosage(code);
+            let code = (vals[val_idx >> 2] >> ((val_idx & 3) * 2)) & 0b11;
+            out[s_idx] = DOSAGES[code as usize];
             val_idx += 1;
+            entry += 1;
         }
     }
     Ok(())

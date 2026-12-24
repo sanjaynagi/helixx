@@ -191,16 +191,73 @@ fn read_typed_int(buf: &[u8], cur: &mut usize) -> Result<u32> {
     Ok(val as u32)
 }
 
+/// Skip a BCF typed value directly using fused length/size dispatch.
+///
+/// Optimized from `ideavolve` task `bcf_skip_typed_batch` (1.95× speedup).
+#[inline]
 fn skip_typed(buf: &[u8], cur: &mut usize) -> Result<()> {
-    let (ty, n) = read_typed_len(buf, cur)?;
-    let bytes = n
-        .checked_mul(type_elem_size(ty)?)
-        .ok_or("BCF field size overflow")?;
-    *cur = (*cur)
-        .checked_add(bytes)
-        .filter(|&e| e <= buf.len())
-        .ok_or("truncated BCF typed payload")?;
-    Ok(())
+    let len = buf.len();
+    let mut pos = *cur;
+    if pos >= len {
+        return Err("truncated BCF typed descriptor".into());
+    }
+    let td = buf[pos];
+    pos += 1;
+    let ty = td & 0x0f;
+    let mut n = (td >> 4) as usize;
+    if n == 15 {
+        let len_td = *buf.get(pos).ok_or("truncated BCF length descriptor")?;
+        pos += 1;
+        n = match len_td & 0x0f {
+            1 => {
+                let raw = *buf.get(pos).ok_or("truncated BCF int8 length")? as i8;
+                pos += 1;
+                usize::try_from(raw).map_err(|_| "negative BCF int8 vector length")?
+            }
+            2 => {
+                let b = buf.get(pos..pos + 2).ok_or("truncated BCF int16 length")?;
+                pos += 2;
+                let raw = i16::from_le_bytes([b[0], b[1]]);
+                usize::try_from(raw).map_err(|_| "negative BCF int16 vector length")?
+            }
+            3 => {
+                let b = buf.get(pos..pos + 4).ok_or("truncated BCF int32 length")?;
+                pos += 4;
+                let raw = i32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                usize::try_from(raw).map_err(|_| "negative BCF int32 vector length")?
+            }
+            _ => return Err("invalid BCF vector length type".into()),
+        };
+    }
+    let remaining = len - pos;
+    match ty {
+        0 => {
+            *cur = pos;
+            Ok(())
+        }
+        1 | 7 => {
+            if n > remaining {
+                return Err("truncated BCF typed payload".into());
+            }
+            *cur = pos + n;
+            Ok(())
+        }
+        2 => {
+            if n > (remaining >> 1) {
+                return Err("truncated BCF typed payload".into());
+            }
+            *cur = pos + (n * 2);
+            Ok(())
+        }
+        3 | 5 => {
+            if n > (remaining >> 2) {
+                return Err("truncated BCF typed payload".into());
+            }
+            *cur = pos + (n * 4);
+            Ok(())
+        }
+        _ => Err(format!("unsupported BCF type id {ty}").into()),
+    }
 }
 
 #[inline]

@@ -171,35 +171,105 @@ pub fn read_bed(path: impl AsRef<Path>) -> Result<Vec<Interval>> {
     parse_bed(&text)
 }
 
-fn percent_decode(s: &str) -> String {
-    if !s.contains('%') {
-        return s.to_owned();
-    }
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
+const fn make_hex_table() -> [u8; 256] {
+    let mut table = [0xff; 256];
+    let mut i = 0usize;
+    while i < 10 {
+        table[b'0' as usize + i] = i as u8;
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    i = 0;
+    while i < 6 {
+        table[b'a' as usize + i] = (i + 10) as u8;
+        table[b'A' as usize + i] = (i + 10) as u8;
+        i += 1;
+    }
+    table
 }
 
+const HEX_TABLE: [u8; 256] = make_hex_table();
+
+#[cfg(target_arch = "aarch64")]
 #[inline]
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
+fn find_percent(bytes: &[u8], mut i: usize) -> Option<usize> {
+    use core::arch::aarch64::{vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vst1q_u8};
+    // SAFETY: NEON is mandatory on aarch64.
+    let needle = unsafe { vdupq_n_u8(b'%') };
+    while bytes.len() - i >= 16 {
+        // SAFETY: `bytes.len() - i >= 16` guarantees 16 readable bytes at `bytes.as_ptr().add(i)`.
+        let matches = unsafe {
+            let chunk = vld1q_u8(bytes.as_ptr().add(i));
+            vceqq_u8(chunk, needle)
+        };
+        if unsafe { vmaxvq_u8(matches) } != 0 {
+            let mut mask = [0u8; 16];
+            unsafe { vst1q_u8(mask.as_mut_ptr(), matches) };
+            for (lane, &m) in mask.iter().enumerate() {
+                if m != 0 {
+                    return Some(i + lane);
+                }
+            }
+        }
+        i += 16;
+    }
+    bytes[i..]
+        .iter()
+        .position(|&b| b == b'%')
+        .map(|off| i + off)
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+#[inline]
+fn find_percent(bytes: &[u8], start: usize) -> Option<usize> {
+    bytes[start..]
+        .iter()
+        .position(|&b| b == b'%')
+        .map(|off| start + off)
+}
+
+#[inline(always)]
+fn decode_hex_pair(bytes: &[u8], i: usize) -> Option<u8> {
+    let hi = HEX_TABLE[bytes[i + 1] as usize];
+    let lo = HEX_TABLE[bytes[i + 2] as usize];
+    if (hi | lo) < 16 {
+        Some((hi << 4) | lo)
+    } else {
+        None
+    }
+}
+
+/// Percent-decode a GFF3 attribute string using a 256-byte hex LUT and NEON `%` scan.
+///
+/// Optimized from `ideavolve` task `intervals_percent_decode` (1.60× overall, 2.15× sparse).
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let Some(first_percent) = find_percent(bytes, 0) else {
+        return s.to_owned();
+    };
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut copied_to = 0usize;
+    let mut percent = Some(first_percent);
+    while let Some(i) = percent {
+        if i > copied_to {
+            out.extend_from_slice(&bytes[copied_to..i]);
+        }
+        if bytes.len() - i >= 3
+            && let Some(value) = decode_hex_pair(bytes, i)
+        {
+            out.push(value);
+            copied_to = i + 3;
+        } else {
+            out.push(b'%');
+            copied_to = i + 1;
+        }
+        percent = find_percent(bytes, copied_to);
+    }
+    if copied_to < bytes.len() {
+        out.extend_from_slice(&bytes[copied_to..]);
+    }
+    match String::from_utf8(out) {
+        Ok(string) => string,
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
     }
 }
 
