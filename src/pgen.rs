@@ -294,6 +294,154 @@ fn apply_difflist(data: &[u8], pos: &mut usize, out: &mut [i8]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_endian = "little")]
+const fn make_1bit_decode_table() -> [[[u64; 256]; 4]; 4] {
+    let mut table = [[[0u64; 256]; 4]; 4];
+    let mut lo = 0usize;
+    while lo < 4 {
+        let mut delta = 0usize;
+        while delta < 4 {
+            let v0 = match lo {
+                0 => 0u8,
+                1 => 1,
+                2 => 2,
+                _ => 255,
+            };
+            let hi = lo + delta;
+            if hi < 4 {
+                let v1 = match hi {
+                    0 => 0u8,
+                    1 => 1,
+                    2 => 2,
+                    _ => 255,
+                };
+                let mut bits = 0usize;
+                while bits < 256 {
+                    let mut packed = 0u64;
+                    let mut bit = 0usize;
+                    while bit < 8 {
+                        let value = if (bits >> bit) & 1 == 0 { v0 } else { v1 };
+                        packed |= (value as u64) << (bit * 8);
+                        bit += 1;
+                    }
+                    table[lo][delta][bits] = packed;
+                    bits += 1;
+                }
+            }
+            delta += 1;
+        }
+        lo += 1;
+    }
+    table
+}
+
+#[cfg(target_endian = "little")]
+static DECODE_1BIT_TABLE: [[[u64; 256]; 4]; 4] = make_1bit_decode_table();
+
+/// Decode a PLINK 2 `.pgen` 1-bit variant bitmap into dosages (`0, 1, 2, -1`).
+///
+/// Optimized from `ideavolve` task `pgen_decode_1bit_row` (19.59× speedup).
+fn decode_1bit_row(raw: &[u8], pair: u8, out: &mut [i8]) -> Result<()> {
+    let nbytes = out.len().div_ceil(8);
+    if raw.len() < nbytes {
+        return Err("truncated PLINK 2 .pgen 1-bit variant record".into());
+    }
+    let lo = (pair >> 2) & 0b11;
+    let hi = lo
+        .checked_add(pair & 0b11)
+        .filter(|&v| v <= 3)
+        .ok_or_else(|| format!("invalid PLINK 2 .pgen 1-bit allele pair code {pair:#x}"))?;
+    let v0 = code_to_dosage(lo);
+    let v1 = code_to_dosage(hi);
+    let full_bytes = out.len() / 8;
+
+    #[cfg(target_endian = "little")]
+    {
+        let decode_row = &DECODE_1BIT_TABLE[lo as usize][(hi - lo) as usize];
+        let raw_ptr = raw.as_ptr();
+        let out_ptr = out.as_mut_ptr();
+        let mut byte_index = 0usize;
+        while byte_index + 8 <= full_bytes {
+            // SAFETY: `byte_index + 8 <= full_bytes <= raw.len()` and `(byte_index + 8) * 8 <= out.len()`.
+            unsafe {
+                let x0 = *raw_ptr.add(byte_index);
+                let x1 = *raw_ptr.add(byte_index + 1);
+                let x2 = *raw_ptr.add(byte_index + 2);
+                let x3 = *raw_ptr.add(byte_index + 3);
+                let x4 = *raw_ptr.add(byte_index + 4);
+                let x5 = *raw_ptr.add(byte_index + 5);
+                let x6 = *raw_ptr.add(byte_index + 6);
+                let x7 = *raw_ptr.add(byte_index + 7);
+                out_ptr
+                    .add(byte_index * 8)
+                    .cast::<u64>()
+                    .write_unaligned(decode_row[x0 as usize]);
+                out_ptr
+                    .add((byte_index + 1) * 8)
+                    .cast::<u64>()
+                    .write_unaligned(decode_row[x1 as usize]);
+                out_ptr
+                    .add((byte_index + 2) * 8)
+                    .cast::<u64>()
+                    .write_unaligned(decode_row[x2 as usize]);
+                out_ptr
+                    .add((byte_index + 3) * 8)
+                    .cast::<u64>()
+                    .write_unaligned(decode_row[x3 as usize]);
+                out_ptr
+                    .add((byte_index + 4) * 8)
+                    .cast::<u64>()
+                    .write_unaligned(decode_row[x4 as usize]);
+                out_ptr
+                    .add((byte_index + 5) * 8)
+                    .cast::<u64>()
+                    .write_unaligned(decode_row[x5 as usize]);
+                out_ptr
+                    .add((byte_index + 6) * 8)
+                    .cast::<u64>()
+                    .write_unaligned(decode_row[x6 as usize]);
+                out_ptr
+                    .add((byte_index + 7) * 8)
+                    .cast::<u64>()
+                    .write_unaligned(decode_row[x7 as usize]);
+            }
+            byte_index += 8;
+        }
+        while byte_index < full_bytes {
+            // SAFETY: `byte_index < full_bytes <= raw.len()` and `(byte_index + 1) * 8 <= out.len()`.
+            unsafe {
+                let bits = *raw_ptr.add(byte_index);
+                out_ptr
+                    .add(byte_index * 8)
+                    .cast::<u64>()
+                    .write_unaligned(decode_row[bits as usize]);
+            }
+            byte_index += 1;
+        }
+    }
+
+    #[cfg(not(target_endian = "little"))]
+    {
+        for byte_index in 0..full_bytes {
+            let bits = raw[byte_index];
+            let start = byte_index * 8;
+            for bit_index in 0..8 {
+                out[start + bit_index] = if (bits >> bit_index) & 1 == 0 { v0 } else { v1 };
+            }
+        }
+    }
+
+    let tail = out.len() % 8;
+    if tail != 0 {
+        let bits = raw[full_bytes];
+        let start = full_bytes * 8;
+        for bit_index in 0..tail {
+            out[start + bit_index] = if (bits >> bit_index) & 1 == 0 { v0 } else { v1 };
+        }
+    }
+    Ok(())
+}
+
 /// Decode a single PLINK 2 mode `0x10` variant record into `out`.
 ///
 /// `prev_non_ld` must hold the most recent variant whose `vrtype & 0x07` was NOT `0x02` or
@@ -326,19 +474,7 @@ fn decode_var_record(
             if data.len() < 1 + nbytes {
                 return Err("truncated PLINK 2 .pgen 1-bit variant record".into());
             }
-            let pair = data[0];
-            let lo = (pair >> 2) & 0b11;
-            let hi = lo
-                .checked_add(pair & 0b11)
-                .filter(|&v| v <= 3)
-                .ok_or_else(|| format!("invalid PLINK 2 .pgen 1-bit allele pair code {pair:#x}"))?;
-            let v0 = code_to_dosage(lo);
-            let v1 = code_to_dosage(hi);
-            let bitmap = &data[1..1 + nbytes];
-            for (i, slot) in out.iter_mut().enumerate() {
-                let bit = (bitmap[i / 8] >> (i % 8)) & 1;
-                *slot = if bit == 0 { v0 } else { v1 };
-            }
+            decode_1bit_row(&data[1..1 + nbytes], data[0], out)?;
             let mut pos = 1 + nbytes;
             apply_difflist(data, &mut pos, out)?;
         }

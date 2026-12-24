@@ -337,29 +337,113 @@ pub fn read_gff(path: impl AsRef<Path>, feature_types: Option<&[&str]>) -> Resul
 /// Sort and merge overlapping or adjacent 1-based inclusive `(start, end)` ranges.
 ///
 /// The returned vector always satisfies `Callable::Intervals(&merged).validate()`.
+///
+/// Optimized from `ideavolve` task `intervals_merge` (2.76× portable speedup).
 pub fn merge_intervals(intervals: &[(u64, u64)]) -> Vec<(u64, u64)> {
-    let mut sorted: Vec<(u64, u64)> = intervals
-        .iter()
-        .copied()
-        .filter(|&(a, b)| a > 0 && b >= a)
-        .collect();
-    if sorted.is_empty() {
+    const RADIX_BITS: usize = 11;
+    const RADIX_SIZE: usize = 1 << RADIX_BITS;
+    const RADIX_MASK: u64 = (RADIX_SIZE - 1) as u64;
+
+    let mut sorted = Vec::with_capacity(intervals.len());
+    let mut counts = [0usize; RADIX_SIZE];
+    let mut max_start = 0u64;
+    let mut descents = 0usize;
+    let mut previous_start = 0u64;
+    let mut have_previous = false;
+
+    for &(start, end) in intervals {
+        if start == 0 || end < start {
+            continue;
+        }
+        if have_previous && start < previous_start {
+            descents += 1;
+        }
+        previous_start = start;
+        have_previous = true;
+        if start > max_start {
+            max_start = start;
+        }
+        counts[(start & RADIX_MASK) as usize] += 1;
+        sorted.push((start, end));
+    }
+
+    let len = sorted.len();
+    if len < 2 {
         return sorted;
     }
-    sorted.sort_unstable();
-    let mut merged = Vec::with_capacity(sorted.len());
-    let (mut cur_a, mut cur_b) = sorted[0];
-    for &(a, b) in &sorted[1..] {
-        if a <= cur_b.saturating_add(1) {
-            cur_b = cur_b.max(b);
+
+    if descents > len / 16 {
+        let bits = (u64::BITS - max_start.leading_zeros()) as usize;
+        let passes = bits.div_ceil(RADIX_BITS);
+        let mut scratch = vec![(0u64, 0u64); len];
+
+        let mut total = 0usize;
+        let mut distinct = 0usize;
+        for count in &mut counts {
+            if *count != 0 {
+                distinct += 1;
+            }
+            let n = *count;
+            *count = total;
+            total += n;
+        }
+        if distinct > 1 {
+            for &interval in &sorted {
+                let bucket = (interval.0 & RADIX_MASK) as usize;
+                scratch[counts[bucket]] = interval;
+                counts[bucket] += 1;
+            }
+            std::mem::swap(&mut sorted, &mut scratch);
+        }
+
+        for pass in 1..passes {
+            let shift = pass * RADIX_BITS;
+            counts.fill(0);
+            for &(start, _) in &sorted {
+                counts[((start >> shift) & RADIX_MASK) as usize] += 1;
+            }
+            let mut total = 0usize;
+            let mut distinct = 0usize;
+            for count in &mut counts {
+                if *count != 0 {
+                    distinct += 1;
+                }
+                let n = *count;
+                *count = total;
+                total += n;
+            }
+            if distinct > 1 {
+                for &interval in &sorted {
+                    let bucket = ((interval.0 >> shift) & RADIX_MASK) as usize;
+                    scratch[counts[bucket]] = interval;
+                    counts[bucket] += 1;
+                }
+                std::mem::swap(&mut sorted, &mut scratch);
+            }
+        }
+    } else {
+        sorted.sort_unstable_by_key(|interval| interval.0);
+    }
+
+    let (mut cur_start, mut cur_end) = sorted[0];
+    let mut write = 0usize;
+    for read in 1..len {
+        let (start, end) = sorted[read];
+        if start <= cur_end.saturating_add(1) {
+            if end > cur_end {
+                cur_end = end;
+            }
         } else {
-            merged.push((cur_a, cur_b));
-            cur_a = a;
-            cur_b = b;
+            sorted[write] = (cur_start, cur_end);
+            write += 1;
+            cur_start = start;
+            cur_end = end;
         }
     }
-    merged.push((cur_a, cur_b));
-    merged
+    sorted[write] = (cur_start, cur_end);
+    write += 1;
+    sorted.truncate(write);
+    sorted
 }
 
 /// Filter BED intervals to `contig` and merge overlapping/adjacent ranges for

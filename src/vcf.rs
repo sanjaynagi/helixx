@@ -222,31 +222,110 @@ fn parse_snp_alleles(
     Ok(Some((n_alleles, ref_col[0], alt_base)))
 }
 
+#[inline]
 fn find_gt_field(format: &[u8]) -> Option<usize> {
-    if format == b"GT" {
-        return Some(0);
+    let mut field_start = 0;
+    let mut field_idx = 0;
+    for (i, &byte) in format.iter().enumerate() {
+        if byte == b':' {
+            if &format[field_start..i] == b"GT" {
+                return Some(field_idx);
+            }
+            field_start = i + 1;
+            field_idx += 1;
+        }
     }
-    format.split(|&b| b == b':').position(|f| f == b"GT")
+    if &format[field_start..] == b"GT" {
+        Some(field_idx)
+    } else {
+        None
+    }
+}
+
+/// Safe SWAR 8-byte `:` scanner (portable little-endian).
+///
+/// Optimized from `ideavolve` task `vcf_find_gt_field` (1.91× speedup).
+#[inline]
+fn next_colon(sample: &[u8], start: usize) -> Option<usize> {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGHS: u64 = 0x8080_8080_8080_8080;
+    const COLONS: u64 = 0x3a3a_3a3a_3a3a_3a3a;
+
+    let mut i = start;
+    while sample.len() - i >= 8 {
+        let word = u64::from_le_bytes(sample[i..i + 8].try_into().unwrap());
+        let x = word ^ COLONS;
+        let zero_bytes = x.wrapping_sub(ONES) & !x & HIGHS;
+        if zero_bytes != 0 {
+            return Some(i + (zero_bytes.trailing_zeros() as usize >> 3));
+        }
+        i += 8;
+    }
+    while i < sample.len() {
+        if sample[i] == b':' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 #[inline]
 fn extract_gt_subfield(sample: &[u8], gt_idx: usize) -> &[u8] {
-    if gt_idx == 0 {
-        return match sample.iter().position(|&b| b == b':') {
-            Some(i) => &sample[..i],
+    match gt_idx {
+        0 => match next_colon(sample, 0) {
+            Some(colon) => &sample[..colon],
             None => sample,
-        };
-    }
-    let mut cur = sample;
-    for _ in 0..gt_idx {
-        match cur.iter().position(|&b| b == b':') {
-            Some(i) => cur = &cur[i + 1..],
-            None => return b".",
+        },
+        1 => {
+            let Some(first) = next_colon(sample, 0).map(|c| c + 1) else {
+                return b".";
+            };
+            match next_colon(sample, first) {
+                Some(colon) => &sample[first..colon],
+                None => &sample[first..],
+            }
         }
-    }
-    match cur.iter().position(|&b| b == b':') {
-        Some(i) => &cur[..i],
-        None => cur,
+        2 => {
+            let Some(first) = next_colon(sample, 0).map(|c| c + 1) else {
+                return b".";
+            };
+            let Some(second) = next_colon(sample, first).map(|c| c + 1) else {
+                return b".";
+            };
+            match next_colon(sample, second) {
+                Some(colon) => &sample[second..colon],
+                None => &sample[second..],
+            }
+        }
+        3 => {
+            let Some(first) = next_colon(sample, 0).map(|c| c + 1) else {
+                return b".";
+            };
+            let Some(second) = next_colon(sample, first).map(|c| c + 1) else {
+                return b".";
+            };
+            let Some(third) = next_colon(sample, second).map(|c| c + 1) else {
+                return b".";
+            };
+            match next_colon(sample, third) {
+                Some(colon) => &sample[third..colon],
+                None => &sample[third..],
+            }
+        }
+        _ => {
+            let mut start = 0;
+            for _ in 0..gt_idx {
+                match next_colon(sample, start) {
+                    Some(colon) => start = colon + 1,
+                    None => return b".",
+                }
+            }
+            match next_colon(sample, start) {
+                Some(colon) => &sample[start..colon],
+                None => &sample[start..],
+            }
+        }
     }
 }
 
@@ -528,59 +607,123 @@ fn parse_dosages_indexed(columns: &[u8], out: &mut [i8]) -> Result<()> {
 }
 
 /// Parse a VCF `GT` field of any ploidy into `out` (returns ploidy; `-1` = missing).
+///
+/// Optimized from `ideavolve` task `vcf_parse_gt_alleles` (1.44× overall, 1.82× multiallelic).
 #[inline]
 fn parse_gt_alleles(gt: &[u8], n_alleles: usize, out: &mut Vec<i8>) -> Result<usize> {
     out.clear();
-    match gt {
-        b"0/0" | b"0|0" => {
-            out.extend_from_slice(&[0, 0]);
+    match gt.len() {
+        1 => match gt[0] {
+            b'0' => {
+                out.push(0);
+                return Ok(1);
+            }
+            b'1' if n_alleles >= 2 => {
+                out.push(1);
+                return Ok(1);
+            }
+            b'.' => {
+                out.push(-1);
+                return Ok(1);
+            }
+            b'2'..=b'9' => {
+                let allele = (gt[0] - b'0') as usize;
+                if allele >= n_alleles {
+                    return Err("VCF allele index out of range".into());
+                }
+                out.push(allele as i8);
+                return Ok(1);
+            }
+            _ => {}
+        },
+        3 if gt[1] == b'/' || gt[1] == b'|' => {
+            let a = gt[0];
+            let b = gt[2];
+            if a == b'0' && b == b'0' {
+                out.extend_from_slice(&[0, 0]);
+                return Ok(2);
+            }
+            if a == b'.' && b == b'.' {
+                out.extend_from_slice(&[-1, -1]);
+                return Ok(2);
+            }
+            let first = if a == b'.' {
+                -1
+            } else if a.is_ascii_digit() {
+                let index = (a - b'0') as usize;
+                if index >= n_alleles {
+                    return Err("VCF allele index out of range".into());
+                }
+                index as i8
+            } else {
+                return Err("invalid integer position in VCF".into());
+            };
+            let second = if b == b'.' {
+                -1
+            } else if b.is_ascii_digit() {
+                let index = (b - b'0') as usize;
+                if index >= n_alleles {
+                    return Err("VCF allele index out of range".into());
+                }
+                index as i8
+            } else {
+                return Err("invalid integer position in VCF".into());
+            };
+            out.push(first);
+            out.push(second);
             return Ok(2);
-        }
-        b"0/1" | b"0|1" if n_alleles >= 2 => {
-            out.extend_from_slice(&[0, 1]);
-            return Ok(2);
-        }
-        b"1/0" | b"1|0" if n_alleles >= 2 => {
-            out.extend_from_slice(&[1, 0]);
-            return Ok(2);
-        }
-        b"1/1" | b"1|1" if n_alleles >= 2 => {
-            out.extend_from_slice(&[1, 1]);
-            return Ok(2);
-        }
-        b"./." | b".|." => {
-            out.extend_from_slice(&[-1, -1]);
-            return Ok(2);
-        }
-        b"0" => {
-            out.push(0);
-            return Ok(1);
-        }
-        b"1" if n_alleles >= 2 => {
-            out.push(1);
-            return Ok(1);
-        }
-        b"." => {
-            out.push(-1);
-            return Ok(1);
         }
         _ => {}
     }
-    for tok in gt.split(|&b| b == b'/' || b == b'|') {
-        if tok == b"." {
+
+    if gt.is_empty() {
+        return Err("empty integer field in VCF".into());
+    }
+    let mut pos = 0usize;
+    let mut ploidy = 0usize;
+    let allele_limit = n_alleles as u64;
+    loop {
+        if pos == gt.len() {
+            return Err("empty integer field in VCF".into());
+        }
+        if gt[pos] == b'.' {
+            pos += 1;
+            if pos < gt.len() && gt[pos] != b'/' && gt[pos] != b'|' {
+                return Err("invalid integer position in VCF".into());
+            }
             out.push(-1);
         } else {
-            let idx = parse_u64_ascii(tok)? as usize;
-            if idx >= n_alleles {
+            let start = pos;
+            let mut value = 0u64;
+            while pos < gt.len() {
+                let byte = gt[pos];
+                if byte == b'/' || byte == b'|' {
+                    break;
+                }
+                if !byte.is_ascii_digit() {
+                    return Err("invalid integer position in VCF".into());
+                }
+                let digit = (byte - b'0') as u64;
+                if value > u64::MAX / 10 || (value == u64::MAX / 10 && digit > u64::MAX % 10) {
+                    return Err("VCF position overflow".into());
+                }
+                value = value * 10 + digit;
+                pos += 1;
+            }
+            if pos == start {
+                return Err("empty integer field in VCF".into());
+            }
+            if value >= allele_limit {
                 return Err("VCF allele index out of range".into());
             }
-            out.push(idx as i8);
+            out.push(value as i8);
         }
+        ploidy += 1;
+        if pos == gt.len() {
+            return Ok(ploidy);
+        }
+        pos += 1;
     }
-    if out.is_empty() {
-        return Err("empty GT field in VCF".into());
-    }
-    Ok(out.len())
 }
 
 impl VcfDataset {
