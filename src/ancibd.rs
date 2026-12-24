@@ -1602,6 +1602,77 @@ fn resolve_af_from_hap(
     Ok(out)
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn resolve_af_gp_row_neon(row: &[f64]) -> (f64, usize) {
+    use core::arch::aarch64::*;
+    let mut i = 0usize;
+    // SAFETY: pure NEON register initialization; loops only read inside `0..row.len()`.
+    unsafe {
+        let (zero, max, two) = (vdupq_n_f64(0.0), vdupq_n_f64(f64::MAX), vdupq_n_f64(2.0));
+        let (mut s0, mut s1, mut s2, mut s3) = (zero, zero, zero, zero);
+        let (mut c0, mut c1, mut c2, mut c3) = (
+            vdupq_n_u64(0),
+            vdupq_n_u64(0),
+            vdupq_n_u64(0),
+            vdupq_n_u64(0),
+        );
+        macro_rules! step {
+            ($off:expr, $sum:ident, $cnt:ident) => {{
+                let t = vld3q_f64(row.as_ptr().add($off));
+                let total = vaddq_f64(vaddq_f64(t.0, t.1), t.2);
+                let valid = vandq_u64(
+                    vandq_u64(vcgeq_f64(t.0, zero), vcgeq_f64(t.1, zero)),
+                    vandq_u64(
+                        vcgeq_f64(t.2, zero),
+                        vandq_u64(vcgtq_f64(total, zero), vcleq_f64(total, max)),
+                    ),
+                );
+                let ratio = vdivq_f64(vaddq_f64(t.1, vmulq_n_f64(t.2, 2.0)), vmulq_f64(two, total));
+                $sum = vaddq_f64($sum, vbslq_f64(valid, ratio, zero));
+                $cnt = vaddq_u64($cnt, vshrq_n_u64::<63>(valid));
+            }};
+        }
+        while row.len() - i >= 24 {
+            step!(i, s0, c0);
+            step!(i + 6, s1, c1);
+            step!(i + 12, s2, c2);
+            step!(i + 18, s3, c3);
+            i += 24;
+        }
+        let mut sum = vaddvq_f64(vaddq_f64(vaddq_f64(s0, s1), vaddq_f64(s2, s3)));
+        let mut count = vaddvq_u64(vaddq_u64(vaddq_u64(c0, c1), vaddq_u64(c2, c3))) as usize;
+        while row.len() - i >= 6 {
+            let t = vld3q_f64(row.as_ptr().add(i));
+            let total = vaddq_f64(vaddq_f64(t.0, t.1), t.2);
+            let valid = vandq_u64(
+                vandq_u64(vcgeq_f64(t.0, zero), vcgeq_f64(t.1, zero)),
+                vandq_u64(
+                    vcgeq_f64(t.2, zero),
+                    vandq_u64(vcgtq_f64(total, zero), vcleq_f64(total, max)),
+                ),
+            );
+            let ratio = vdivq_f64(vaddq_f64(t.1, vmulq_n_f64(t.2, 2.0)), vmulq_f64(two, total));
+            sum += vaddvq_f64(vbslq_f64(valid, ratio, zero));
+            count += vaddvq_u64(vshrq_n_u64::<63>(valid)) as usize;
+            i += 6;
+        }
+        while i + 3 <= row.len() {
+            let (p0, p1, p2) = (row[i], row[i + 1], row[i + 2]);
+            let tot = p0 + p1 + p2;
+            if p0 >= 0.0 && p1 >= 0.0 && p2 >= 0.0 && tot > 0.0 && tot.is_finite() {
+                sum += (p1 + 2.0 * p2) / (2.0 * tot);
+                count += 1;
+            }
+            i += 3;
+        }
+        (sum, count)
+    }
+}
+
+/// Resolve per-variant allele frequencies from diploid genotype posteriors `gp`
+/// (using 4x unrolled NEON `vld3q_f64` on `aarch64`, discovered with `ideavolve`,
+/// task `ancibd_resolve_af_gp`, 1.76x holdout).
 fn resolve_af_from_gp(
     gp: &[f64],
     n_variants: usize,
@@ -1616,20 +1687,27 @@ fn resolve_af_from_gp(
         return Ok(af.iter().map(|&p| p.clamp(min_af, 1.0 - min_af)).collect());
     }
     let stride = 3 * n_samples;
+    let upper = 1.0 - min_af;
     let mut out = Vec::with_capacity(n_variants);
     for l in 0..n_variants {
         let row = &gp[l * stride..(l + 1) * stride];
-        let mut s = 0.0f64;
-        let mut c = 0usize;
-        for chunk in row.as_chunks::<3>().0 {
-            let tot = chunk[0] + chunk[1] + chunk[2];
-            if chunk.iter().all(|x| x.is_finite() && *x >= 0.0) && tot > 0.0 {
-                s += (chunk[1] + 2.0 * chunk[2]) / (2.0 * tot);
-                c += 1;
+        #[cfg(target_arch = "aarch64")]
+        let (s, c) = resolve_af_gp_row_neon(row);
+        #[cfg(not(target_arch = "aarch64"))]
+        let (s, c) = {
+            let mut s = 0.0f64;
+            let mut c = 0usize;
+            for chunk in row.as_chunks::<3>().0 {
+                let tot = chunk[0] + chunk[1] + chunk[2];
+                if chunk.iter().all(|x| x.is_finite() && *x >= 0.0) && tot > 0.0 {
+                    s += (chunk[1] + 2.0 * chunk[2]) / (2.0 * tot);
+                    c += 1;
+                }
             }
-        }
+            (s, c)
+        };
         let p = if c > 0 { s / c as f64 } else { 0.5 };
-        out.push(p.clamp(min_af, 1.0 - min_af));
+        out.push(p.clamp(min_af, upper));
     }
     Ok(out)
 }

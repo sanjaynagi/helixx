@@ -464,15 +464,32 @@ pub fn joint_sfs_folded_scaled(
 }
 
 /// Helper computing harmonic sums `(a_n, b_n)` up to `k = 1..=n-1`.
+///
+/// Uses an Euler-Maclaurin asymptotic expansion for `n >= 65` (discovered with
+/// `ideavolve`, task `sfs_fay_wu_h`, 1.51x holdout).
 #[inline]
 pub(crate) fn harmonic_ab(n: usize) -> (f64, f64) {
-    let mut a = 0.0f64;
-    let mut b = 0.0f64;
-    for k in 1..n {
-        let inv = 1.0 / (k as f64);
-        a += inv;
-        b += inv * inv;
+    if n < 65 {
+        let mut a = 0.0f64;
+        let mut b = 0.0f64;
+        for k in 1..n {
+            let inv = 1.0 / (k as f64);
+            a += inv;
+            b += inv * inv;
+        }
+        return (a, b);
     }
+    let x = (n - 1) as f64;
+    let inv = 1.0 / x;
+    let inv2 = inv * inv;
+    let inv3 = inv2 * inv;
+    let inv4 = inv2 * inv2;
+    let inv5 = inv4 * inv;
+    let inv6 = inv3 * inv3;
+    let inv7 = inv6 * inv;
+    let a =
+        x.ln() + 0.577_215_664_901_532_9 + 0.5 * inv - inv2 / 12.0 + inv4 / 120.0 - inv6 / 252.0;
+    let b = 1.644_934_066_848_226_4 - inv + 0.5 * inv2 - inv3 / 6.0 + inv5 / 30.0 - inv7 / 42.0;
     (a, b)
 }
 
@@ -531,24 +548,91 @@ pub fn fay_wu_h(dac: &[u64], n: usize, normed: bool) -> Result<f64> {
 /// Fu & Li's `D` (1993, with outgroup / unfolded derived singletons `dac == 1`).
 ///
 /// Returns `NaN` when `n < 3` or there are no segregating sites.
+/// Uses a NEON `count_sites` kernel on `aarch64` (discovered with `ideavolve`,
+/// task `sfs_fu_li_d`, 2.01x holdout).
 pub fn fu_li_d(dac: &[u64], n: usize) -> Result<f64> {
     if n < 3 {
         return Ok(f64::NAN);
     }
-    let mut seg = 0u64;
-    let mut singletons = 0u64;
-    for &c in dac {
-        let ci = c as usize;
-        if ci > n {
-            return Err("derived allele count exceeds n".into());
+    let nu = n as u64;
+    #[cfg(target_arch = "aarch64")]
+    let (seg, singletons) = {
+        use core::arch::aarch64::*;
+        let len = dac.len();
+        let chunks = len / 8;
+        let ptr = dac.as_ptr();
+        // SAFETY: `i < chunks = len / 8` guarantees 8 `u64` readable per iteration.
+        // Unsigned `vsubq_u64(v, 1) < n - 1` is exact for `1 <= v <= n - 1`.
+        unsafe {
+            let (one, n_vec, nm1) = (vdupq_n_u64(1), vdupq_n_u64(nu), vdupq_n_u64(nu - 1));
+            let (mut seg0, mut seg1, mut seg2, mut seg3) = (
+                vdupq_n_u64(0),
+                vdupq_n_u64(0),
+                vdupq_n_u64(0),
+                vdupq_n_u64(0),
+            );
+            let (mut sng0, mut sng1, mut sng2, mut sng3) = (
+                vdupq_n_u64(0),
+                vdupq_n_u64(0),
+                vdupq_n_u64(0),
+                vdupq_n_u64(0),
+            );
+            let mut invalid = vdupq_n_u64(0);
+            for i in 0..chunks {
+                let base = i * 8;
+                let v0 = vld1q_u64(ptr.add(base));
+                let v1 = vld1q_u64(ptr.add(base + 2));
+                let v2 = vld1q_u64(ptr.add(base + 4));
+                let v3 = vld1q_u64(ptr.add(base + 6));
+                seg0 = vaddq_u64(seg0, vshrq_n_u64::<63>(vcltq_u64(vsubq_u64(v0, one), nm1)));
+                seg1 = vaddq_u64(seg1, vshrq_n_u64::<63>(vcltq_u64(vsubq_u64(v1, one), nm1)));
+                seg2 = vaddq_u64(seg2, vshrq_n_u64::<63>(vcltq_u64(vsubq_u64(v2, one), nm1)));
+                seg3 = vaddq_u64(seg3, vshrq_n_u64::<63>(vcltq_u64(vsubq_u64(v3, one), nm1)));
+                sng0 = vaddq_u64(sng0, vshrq_n_u64::<63>(vceqq_u64(v0, one)));
+                sng1 = vaddq_u64(sng1, vshrq_n_u64::<63>(vceqq_u64(v1, one)));
+                sng2 = vaddq_u64(sng2, vshrq_n_u64::<63>(vceqq_u64(v2, one)));
+                sng3 = vaddq_u64(sng3, vshrq_n_u64::<63>(vceqq_u64(v3, one)));
+                invalid = vorrq_u64(
+                    invalid,
+                    vorrq_u64(
+                        vorrq_u64(vcgtq_u64(v0, n_vec), vcgtq_u64(v1, n_vec)),
+                        vorrq_u64(vcgtq_u64(v2, n_vec), vcgtq_u64(v3, n_vec)),
+                    ),
+                );
+            }
+            if vaddvq_u64(invalid) != 0 {
+                return Err("derived allele count exceeds n".into());
+            }
+            let mut seg = vaddvq_u64(seg0) + vaddvq_u64(seg1) + vaddvq_u64(seg2) + vaddvq_u64(seg3);
+            let mut singletons =
+                vaddvq_u64(sng0) + vaddvq_u64(sng1) + vaddvq_u64(sng2) + vaddvq_u64(sng3);
+            for &c in &dac[chunks * 8..] {
+                if c > nu {
+                    return Err("derived allele count exceeds n".into());
+                }
+                if c > 0 && c < nu {
+                    seg += 1;
+                    singletons += u64::from(c == 1);
+                }
+            }
+            (seg, singletons)
         }
-        if ci > 0 && ci < n {
-            seg += 1;
-            if ci == 1 {
-                singletons += 1;
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let (seg, singletons) = {
+        let mut seg = 0u64;
+        let mut singletons = 0u64;
+        for &c in dac {
+            if c > nu {
+                return Err("derived allele count exceeds n".into());
+            }
+            if c > 0 && c < nu {
+                seg += 1;
+                singletons += u64::from(c == 1);
             }
         }
-    }
+        (seg, singletons)
+    };
     if seg == 0 {
         return Ok(f64::NAN);
     }
@@ -568,28 +652,58 @@ pub fn fu_li_d(dac: &[u64], n: usize) -> Result<f64> {
 /// Fu & Li's `F` (1993, with outgroup / unfolded derived singletons `dac == 1`).
 ///
 /// Returns `NaN` when `n < 3` or there are no segregating sites.
+/// Uses a portable overflow-checked `u64` accumulator path (discovered with `ideavolve`,
+/// task `sfs_fu_li_f`, 2.14x holdout).
 pub fn fu_li_f(dac: &[u64], n: usize) -> Result<f64> {
     if n < 3 {
         return Ok(f64::NAN);
     }
     let nf = n as f64;
+    let nu = n as u64;
     let mut seg = 0u64;
     let mut singletons = 0u64;
-    let mut pi_num = 0.0f64;
-    for &c in dac {
-        let ci = c as usize;
-        if ci > n {
-            return Err("derived allele count exceeds n".into());
-        }
-        if ci > 0 && ci < n {
-            seg += 1;
-            if ci == 1 {
-                singletons += 1;
+    let half = nu / 2;
+    let max_product = half.saturating_mul(nu - half);
+    let use_integer = n <= u32::MAX as usize
+        && (max_product == 0 || (dac.len() as u128) * (max_product as u128) <= u64::MAX as u128);
+    let pi_num = if use_integer {
+        let mut acc = [0u64; 8];
+        let (chunks, rem) = dac.as_chunks::<8>();
+        for chunk in chunks {
+            if chunk.iter().any(|&c| c > nu) {
+                return Err("derived allele count exceeds n".into());
             }
-            let cf = ci as f64;
-            pi_num += 2.0 * cf * (nf - cf);
+            for (k, &c) in chunk.iter().enumerate() {
+                seg += u64::from(c != 0 && c != nu);
+                singletons += u64::from(c == 1);
+                acc[k] += c * (nu - c);
+            }
         }
-    }
+        let mut integer_sum: u64 = acc.into_iter().sum();
+        for &c in rem {
+            if c > nu {
+                return Err("derived allele count exceeds n".into());
+            }
+            seg += u64::from(c != 0 && c != nu);
+            singletons += u64::from(c == 1);
+            integer_sum += c * (nu - c);
+        }
+        2.0 * integer_sum as f64
+    } else {
+        let mut sum = 0.0f64;
+        for &c in dac {
+            if c > nu {
+                return Err("derived allele count exceeds n".into());
+            }
+            if c > 0 && c < nu {
+                seg += 1;
+                singletons += u64::from(c == 1);
+                let cf = c as f64;
+                sum += 2.0 * cf * (nf - cf);
+            }
+        }
+        sum
+    };
     if seg == 0 {
         return Ok(f64::NAN);
     }
