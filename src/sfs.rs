@@ -78,14 +78,31 @@ pub fn sfs_folded_scaled(ac: &[[u64; 2]], n: Option<usize>) -> Result<Vec<f64>> 
 }
 
 /// Harmonic sums `a1 = sum_{i=1}^{n-1} 1/i` and `a2 = sum_{i=1}^{n-1} 1/i^2`.
+///
+/// Uses an O(1) Euler-Maclaurin asymptotic expansion for `n >= 65` (zero binary bloat,
+/// discovered with `ideavolve`, task `sfs_harmonic_sums`).
 pub(crate) fn harmonic_sums(n: u64) -> (f64, f64) {
-    let mut a1 = 0.0f64;
-    let mut a2 = 0.0f64;
-    for i in 1..n {
-        let inv = 1.0 / (i as f64);
-        a1 += inv;
-        a2 += inv * inv;
+    if n < 65 {
+        let mut a1 = 0.0f64;
+        let mut a2 = 0.0f64;
+        for i in 1..n {
+            let inv = 1.0 / (i as f64);
+            a1 += inv;
+            a2 += inv * inv;
+        }
+        return (a1, a2);
     }
+    let x = (n - 1) as f64;
+    let inv = 1.0 / x;
+    let inv2 = inv * inv;
+    let inv3 = inv2 * inv;
+    let inv4 = inv2 * inv2;
+    let inv5 = inv4 * inv;
+    let inv6 = inv3 * inv3;
+    let inv7 = inv6 * inv;
+    let a1 =
+        x.ln() + 0.577_215_664_901_532_9 + 0.5 * inv - inv2 / 12.0 + inv4 / 120.0 - inv6 / 252.0;
+    let a2 = 1.644_934_066_848_226_4 - inv + 0.5 * inv2 - inv3 / 6.0 + inv5 / 30.0 - inv7 / 42.0;
     (a1, a2)
 }
 
