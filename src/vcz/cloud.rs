@@ -669,11 +669,13 @@ impl ReadableStorageTraits for CloudStore {
             }
         }
 
-        let mut parts: Vec<Vec<u8>> = vec![Vec::new(); requested.len()];
-        for (c_start, c_end, items) in clusters {
+        type Extracted = Vec<(usize, Vec<u8>)>;
+        type ClusterResult = Result<Option<Extracted>, StorageError>;
+        const MAX_RANGE_CONCURRENCY: usize = 8;
+        let fetch_cluster = |c_start: u64, c_end: Option<u64>, items: Vec<Span>| -> ClusterResult {
             let header = match c_end {
                 Some(e) if e > c_start => format!("bytes={c_start}-{}", e - 1),
-                Some(_) => continue,
+                Some(_) => return Ok(Some(Vec::new())),
                 None => format!("bytes={c_start}-"),
             };
             let mut buf = Vec::new();
@@ -697,6 +699,7 @@ impl ReadableStorageTraits for CloudStore {
                 c
             };
             let base = if code == 200 { 0u64 } else { c_start };
+            let mut extracted = Vec::with_capacity(items.len());
             for (orig_idx, s, e) in items {
                 let rel_s = s.saturating_sub(base) as usize;
                 let rel_e = match e {
@@ -706,7 +709,49 @@ impl ReadableStorageTraits for CloudStore {
                 if rel_s > buf.len() || rel_e > buf.len() || rel_e < rel_s {
                     return Err(StorageError::from("cloud coalesced range out of bounds"));
                 }
-                parts[orig_idx] = buf[rel_s..rel_e].to_vec();
+                extracted.push((orig_idx, buf[rel_s..rel_e].to_vec()));
+            }
+            Ok(Some(extracted))
+        };
+
+        let mut parts: Vec<Vec<u8>> = vec![Vec::new(); requested.len()];
+        if clusters.len() == 1 {
+            let (c_start, c_end, items) = clusters.pop().unwrap();
+            let Some(extracted) = fetch_cluster(c_start, c_end, items)? else {
+                return Ok(None);
+            };
+            for (orig_idx, bytes) in extracted {
+                parts[orig_idx] = bytes;
+            }
+        } else {
+            // Fetch disjoint range clusters concurrently in bounded waves so a single
+            // shard with multiple distant sub-chunks takes ~1 RTT instead of N RTTs.
+            let mut iter = clusters.into_iter();
+            loop {
+                let wave: Vec<Cluster> = iter.by_ref().take(MAX_RANGE_CONCURRENCY).collect();
+                if wave.is_empty() {
+                    break;
+                }
+                let results: Vec<ClusterResult> = thread::scope(|scope| {
+                    let handles: Vec<_> = wave
+                        .into_iter()
+                        .map(|(c_start, c_end, items)| {
+                            scope.spawn(move || fetch_cluster(c_start, c_end, items))
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("cloud range fetch thread panicked"))
+                        .collect()
+                });
+                for res in results {
+                    let Some(extracted) = res? else {
+                        return Ok(None);
+                    };
+                    for (orig_idx, bytes) in extracted {
+                        parts[orig_idx] = bytes;
+                    }
+                }
             }
         }
         Ok(Some(Box::new(parts.into_iter().map(|v| Ok(v.into())))))
@@ -964,5 +1009,109 @@ mod tests {
             refresh: true,
         };
         assert!(!refreshing.read("https://example.org/a|0.0.0", &mut buf));
+    }
+
+    #[test]
+    fn parallel_disjoint_ranges_overlap_rtt() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const N_CLUSTERS: usize = 8;
+        const STRIDE: u64 = 128 * 1024; // > COALESCE_GAP (64 KiB)
+        const CHUNK_LEN: u64 = 1024;
+        const RTT_MS: u64 = 25;
+
+        let payload: Vec<u8> = (0..(N_CLUSTERS as u64 * STRIDE))
+            .map(|i| (i.wrapping_mul(31).wrapping_add(7) & 0xff) as u8)
+            .collect();
+        let payload = Arc::new(payload);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let data_srv = Arc::clone(&payload);
+
+        let srv = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                let Ok((stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(1));
+                    continue;
+                };
+                let data = Arc::clone(&data_srv);
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut range_hdr = None;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some(rest) = line
+                            .strip_prefix("Range:")
+                            .or_else(|| line.strip_prefix("range:"))
+                        {
+                            range_hdr = Some(rest.trim().to_owned());
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(RTT_MS));
+                    let mut out = stream;
+                    if let Some(r) =
+                        range_hdr.and_then(|s| s.strip_prefix("bytes=").map(str::to_owned))
+                    {
+                        let (a, b) = r.split_once('-').unwrap();
+                        let start: usize = a.parse().unwrap();
+                        let end: usize = b.parse().unwrap();
+                        let body = &data[start..=end];
+                        let total = data.len();
+                        let _ = write!(
+                            out,
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = out.write_all(body);
+                    } else {
+                        let _ = write!(
+                            out,
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                    }
+                });
+            }
+        });
+
+        let store = CloudStore::open(&format!("http://{addr}")).unwrap();
+        let key = StoreKey::new("c/0").unwrap();
+        let ranges: Vec<ByteRange> = (0..N_CLUSTERS)
+            .map(|i| ByteRange::FromStart(i as u64 * STRIDE, Some(CHUNK_LEN)))
+            .collect();
+
+        let t0 = std::time::Instant::now();
+        let got: Vec<Vec<u8>> = store
+            .get_partial_many(&key, Box::new(ranges.into_iter()))
+            .unwrap()
+            .unwrap()
+            .map(|r| r.unwrap().to_vec())
+            .collect();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+
+        assert_eq!(got.len(), N_CLUSTERS);
+        for (i, part) in got.iter().enumerate() {
+            let s = i * STRIDE as usize;
+            let e = s + CHUNK_LEN as usize;
+            assert_eq!(part.as_slice(), &payload[s..e]);
+        }
+        eprintln!(
+            "parallel_disjoint_ranges_overlap_rtt: {N_CLUSTERS} x {RTT_MS}ms disjoint ranges finished in {elapsed_ms:.1} ms (serial floor: {} ms, {:.2}x speedup)",
+            N_CLUSTERS as u64 * RTT_MS,
+            (N_CLUSTERS as f64 * RTT_MS as f64) / elapsed_ms
+        );
+        // Must beat sequential floor (8 * 25 ms = 200 ms) by a wide margin.
+        assert!(elapsed_ms < (N_CLUSTERS as f64 * RTT_MS as f64) * 0.6);
     }
 }

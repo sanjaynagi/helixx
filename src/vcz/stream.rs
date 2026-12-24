@@ -35,6 +35,71 @@ fn decode_gt_tile(ds: &Dataset, k: u64, j: usize, b: &mut Block) -> Result<()> {
     Ok(())
 }
 
+/// Visit each non-empty genotype tile `(j, members)` for variant block `k`.
+///
+/// On remote stores with >= 2 active tiles, double-buffers `decode_gt_tile` on a
+/// scoped background thread so fetching/decoding tile `j + 1` overlaps with reducing
+/// tile `j`. On local stores or single-tile reads, runs serially with zero overhead.
+fn for_each_gt_tile<'a, T>(
+    ds: &Dataset,
+    k: u64,
+    tile_members: &'a [Vec<T>],
+    b: &mut Block,
+    mut on_tile: impl FnMut(&'a [T], &[i8]) -> Result<()>,
+) -> Result<()> {
+    let active: Vec<(usize, &'a [T])> = tile_members
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| !m.is_empty())
+        .map(|(j, m)| (j, m.as_slice()))
+        .collect();
+    if active.is_empty() {
+        return Ok(());
+    }
+    if active.len() == 1 || !ds.store.is_remote() {
+        for (j, members) in active {
+            decode_gt_tile(ds, k, j, b)?;
+            on_tile(members, &b.data)?;
+        }
+        return Ok(());
+    }
+
+    let mut spare = Block::default();
+    let (first_j, first_members) = active[0];
+    decode_gt_tile(ds, k, first_j, b)?;
+    let mut cur_members = first_members;
+    let mut cur_buf = std::mem::take(&mut b.data);
+    let mut cur_src = std::mem::take(&mut b.src);
+
+    for &(next_j, next_members) in &active[1..] {
+        let mut next_block = std::mem::take(&mut spare);
+        let (fetch_res, work_res) = std::thread::scope(|scope| {
+            let fetch = scope.spawn(|| {
+                let res = decode_gt_tile(ds, k, next_j, &mut next_block);
+                (res, next_block)
+            });
+            let work = on_tile(cur_members, &cur_buf);
+            (
+                fetch.join().expect("gt tile prefetch thread panicked"),
+                work,
+            )
+        });
+        let (fetch_err, filled_block) = fetch_res;
+        work_res?;
+        fetch_err?;
+        spare.data = cur_buf;
+        spare.src = cur_src;
+        cur_members = next_members;
+        cur_buf = filled_block.data;
+        cur_src = filled_block.src;
+    }
+
+    let final_res = on_tile(cur_members, &cur_buf);
+    b.data = cur_buf;
+    b.src = cur_src;
+    final_res
+}
+
 fn read_allele_pair_bytes(
     ds: &Dataset,
     k: u64,
@@ -203,17 +268,14 @@ impl Dataset {
             let mut site_ac = vec![[0u64; 4]; n_block_sites];
             let wide = *self.gt.data_type() == data_type::int16();
 
-            for (j, members) in tile_members.iter().enumerate() {
-                if members.is_empty() {
-                    continue;
-                }
-                decode_gt_tile(self, k, j, &mut b)?;
+            let sites_slice = std::mem::take(&mut b.sites);
+            let tile_res = for_each_gt_tile(self, k, &tile_members, &mut b, |members, data| {
                 genotype_chunks += 1;
-                for (si, s) in b.sites.iter().enumerate() {
+                for (si, s) in sites_slice.iter().enumerate() {
                     let row_off = s.row * self.cols * self.ploidy;
                     for &(col, out_s) in members {
                         let call =
-                            &b.data[row_off + col * self.ploidy..row_off + (col + 1) * self.ploidy];
+                            &data[row_off + col * self.ploidy..row_off + (col + 1) * self.ploidy];
                         if wide && call.contains(&i8::MIN) {
                             return Err("allele index exceeds SNP representation".into());
                         }
@@ -255,7 +317,10 @@ impl Dataset {
                         }
                     }
                 }
-            }
+                Ok(())
+            });
+            b.sites = sites_slice;
+            tile_res?;
 
             for (si, s) in b.sites.iter().enumerate() {
                 if s.pos <= prev_pos {
@@ -365,23 +430,23 @@ impl Dataset {
                 return Ok(());
             }
             let mut site_counts = vec![Counts::default(); b.sites.len() * n_pops];
-            for (j, members) in tile_members.iter().enumerate() {
-                if members.is_empty() {
-                    continue;
-                }
-                decode_gt_tile(self, k, j, &mut b)?;
-                for (si, s) in b.sites.iter().enumerate() {
+            let sites_slice = std::mem::take(&mut b.sites);
+            let tile_res = for_each_gt_tile(self, k, &tile_members, &mut b, |members, data| {
+                for (si, s) in sites_slice.iter().enumerate() {
                     let row_off = s.row * self.cols * self.ploidy;
                     for &(col, pop_idx) in members {
                         let call =
-                            &b.data[row_off + col * self.ploidy..row_off + (col + 1) * self.ploidy];
+                            &data[row_off + col * self.ploidy..row_off + (col + 1) * self.ploidy];
                         if wide && call.contains(&i8::MIN) {
                             return Err("allele index exceeds SNP representation".into());
                         }
                         site_counts[si * n_pops + pop_idx].add(call, self.ploidy, s.alleles)?;
                     }
                 }
-            }
+                Ok(())
+            });
+            b.sites = sites_slice;
+            tile_res?;
             for (si, s) in b.sites.iter().enumerate() {
                 if s.pos <= prev_pos {
                     return Err("duplicate or unordered retained positions".into());
@@ -467,17 +532,14 @@ impl Dataset {
             }
             let base_row = positions.len();
             dosages.resize((base_row + b.sites.len()) * n_sel, -1);
-            for (j, members) in tile_members.iter().enumerate() {
-                if members.is_empty() {
-                    continue;
-                }
-                decode_gt_tile(self, k, j, &mut b)?;
-                for (si, s) in b.sites.iter().enumerate() {
+            let sites_slice = std::mem::take(&mut b.sites);
+            let tile_res = for_each_gt_tile(self, k, &tile_members, &mut b, |members, data| {
+                for (si, s) in sites_slice.iter().enumerate() {
                     let row_off = s.row * self.cols * 2;
                     let dst_off = (base_row + si) * n_sel;
                     for &(col, out_s) in members {
-                        let a = b.data[row_off + col * 2];
-                        let c = b.data[row_off + col * 2 + 1];
+                        let a = data[row_off + col * 2];
+                        let c = data[row_off + col * 2 + 1];
                         if wide && (a == i8::MIN || c == i8::MIN) {
                             return Err("allele index exceeds SNP representation".into());
                         }
@@ -488,7 +550,10 @@ impl Dataset {
                         }
                     }
                 }
-            }
+                Ok(())
+            });
+            b.sites = sites_slice;
+            tile_res?;
             for s in &b.sites {
                 if s.pos <= prev_pos {
                     return Err("duplicate or unordered retained positions".into());
