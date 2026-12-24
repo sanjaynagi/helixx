@@ -377,6 +377,9 @@ fn pack_hap_sample_major(
     err: f64,
 ) -> Vec<[f64; 4]> {
     let nv = af.len();
+    if nv == 0 || n_samples == 0 {
+        return Vec::new();
+    }
     let stride = 2 * n_samples;
     let c = 1.0 - err;
     let consts = precompute_pack_consts(af);
@@ -1508,6 +1511,60 @@ fn forward_backward_gp_hits(
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn mean_valid_hap_values(row: &[f64]) -> f64 {
+    use core::arch::aarch64::*;
+    // SAFETY: pure NEON register ops and bounds-checked 8-element loop (`row.len() - i >= 8`).
+    // Bit test `bits <= 0x3ff0_0000_0000_0000 || bits == 0x8000_0000_0000_0000` is exact for
+    // `u.is_finite() && (0.0..=1.0).contains(&u)`.
+    unsafe {
+        let zero = vdupq_n_f64(0.0);
+        let one_bits = vdupq_n_u64(0x3ff0_0000_0000_0000);
+        let neg_zero_bits = vdupq_n_u64(0x8000_0000_0000_0000);
+        let (mut sum0, mut sum1, mut sum2, mut sum3) = (zero, zero, zero, zero);
+        let (mut c0, mut c1, mut c2, mut c3) = (
+            vdupq_n_u64(0),
+            vdupq_n_u64(0),
+            vdupq_n_u64(0),
+            vdupq_n_u64(0),
+        );
+        let mut i = 0usize;
+        while row.len() - i >= 8 {
+            let b0 = vreinterpretq_u64_f64(vld1q_f64(row.as_ptr().add(i)));
+            let b1 = vreinterpretq_u64_f64(vld1q_f64(row.as_ptr().add(i + 2)));
+            let b2 = vreinterpretq_u64_f64(vld1q_f64(row.as_ptr().add(i + 4)));
+            let b3 = vreinterpretq_u64_f64(vld1q_f64(row.as_ptr().add(i + 6)));
+            let m0 = vorrq_u64(vcleq_u64(b0, one_bits), vceqq_u64(b0, neg_zero_bits));
+            let m1 = vorrq_u64(vcleq_u64(b1, one_bits), vceqq_u64(b1, neg_zero_bits));
+            let m2 = vorrq_u64(vcleq_u64(b2, one_bits), vceqq_u64(b2, neg_zero_bits));
+            let m3 = vorrq_u64(vcleq_u64(b3, one_bits), vceqq_u64(b3, neg_zero_bits));
+            sum0 = vaddq_f64(sum0, vreinterpretq_f64_u64(vandq_u64(b0, m0)));
+            sum1 = vaddq_f64(sum1, vreinterpretq_f64_u64(vandq_u64(b1, m1)));
+            sum2 = vaddq_f64(sum2, vreinterpretq_f64_u64(vandq_u64(b2, m2)));
+            sum3 = vaddq_f64(sum3, vreinterpretq_f64_u64(vandq_u64(b3, m3)));
+            c0 = vaddq_u64(c0, vshrq_n_u64::<63>(m0));
+            c1 = vaddq_u64(c1, vshrq_n_u64::<63>(m1));
+            c2 = vaddq_u64(c2, vshrq_n_u64::<63>(m2));
+            c3 = vaddq_u64(c3, vshrq_n_u64::<63>(m3));
+            i += 8;
+        }
+        let mut s = vaddvq_f64(vaddq_f64(vaddq_f64(sum0, sum1), vaddq_f64(sum2, sum3)));
+        let mut c = vaddvq_u64(vaddq_u64(vaddq_u64(c0, c1), vaddq_u64(c2, c3)));
+        while i < row.len() {
+            let u = row[i];
+            if u.is_finite() && (0.0..=1.0).contains(&u) {
+                s += u;
+                c += 1;
+            }
+            i += 1;
+        }
+        if c == 0 { 0.5 } else { s / c as f64 }
+    }
+}
+
+/// Resolve per-variant allele frequencies from `hap_probs` (using NEON bit-range filtering
+/// on `aarch64`, discovered with `ideavolve`, task `ancibd_resolve_af_hap`, 2.59x holdout).
 fn resolve_af_from_hap(
     hap_probs: &[f64],
     n_variants: usize,
@@ -1522,19 +1579,25 @@ fn resolve_af_from_hap(
         return Ok(af.iter().map(|&p| p.clamp(min_af, 1.0 - min_af)).collect());
     }
     let stride = 2 * n_samples;
+    let upper = 1.0 - min_af;
     let mut out = Vec::with_capacity(n_variants);
     for l in 0..n_variants {
         let row = &hap_probs[l * stride..(l + 1) * stride];
-        let mut s = 0.0f64;
-        let mut c = 0usize;
-        for &u in row {
-            if u.is_finite() && (0.0..=1.0).contains(&u) {
-                s += u;
-                c += 1;
+        #[cfg(target_arch = "aarch64")]
+        let p = mean_valid_hap_values(row);
+        #[cfg(not(target_arch = "aarch64"))]
+        let p = {
+            let mut s = 0.0f64;
+            let mut c = 0usize;
+            for &u in row {
+                if u.is_finite() && (0.0..=1.0).contains(&u) {
+                    s += u;
+                    c += 1;
+                }
             }
-        }
-        let p = if c > 0 { s / c as f64 } else { 0.5 };
-        out.push(p.clamp(min_af, 1.0 - min_af));
+            if c > 0 { s / c as f64 } else { 0.5 }
+        };
+        out.push(p.clamp(min_af, upper));
     }
     Ok(out)
 }

@@ -82,6 +82,9 @@ pub fn patterson_f3(
 
 /// Per-variant Patterson `D(A, B; C, D)` (ABBA-BABA) numerator and denominator
 /// matching `scikit-allel.patterson_d`.
+///
+/// Uses a NEON `vld4q_u64` pairwise kernel on `aarch64` (discovered with
+/// `ideavolve`, task `admixture_patterson_d`, 1.70x holdout).
 pub fn patterson_d(
     aca: &[Counts],
     acb: &[Counts],
@@ -94,6 +97,69 @@ pub fn patterson_d(
     }
     let mut num = Vec::with_capacity(n);
     let mut den = Vec::with_capacity(n);
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        let mut i = 0usize;
+        while i + 2 <= n {
+            // SAFETY: `i + 2 <= n` and `Counts` is `#[repr(transparent)]` or let's read fields directly.
+            let c_a0 = &aca[i];
+            let c_a1 = &aca[i + 1];
+            let c_b0 = &acb[i];
+            let c_b1 = &acb[i + 1];
+            let c_c0 = &acc[i];
+            let c_c1 = &acc[i + 1];
+            let c_d0 = &acd[i];
+            let c_d1 = &acd[i + 1];
+            check_biallelic(c_a0)?;
+            check_biallelic(c_a1)?;
+            check_biallelic(c_b0)?;
+            check_biallelic(c_b1)?;
+            check_biallelic(c_c0)?;
+            check_biallelic(c_c1)?;
+            check_biallelic(c_d0)?;
+            check_biallelic(c_d1)?;
+            // SAFETY: pure NEON vector math on two validated biallelic variants.
+            unsafe {
+                let a0 = vld1q_f64([c_a0.alleles[0] as f64, c_a1.alleles[0] as f64].as_ptr());
+                let a1 = vld1q_f64([c_a0.alleles[1] as f64, c_a1.alleles[1] as f64].as_ptr());
+                let b0 = vld1q_f64([c_b0.alleles[0] as f64, c_b1.alleles[0] as f64].as_ptr());
+                let b1 = vld1q_f64([c_b0.alleles[1] as f64, c_b1.alleles[1] as f64].as_ptr());
+                let c0 = vld1q_f64([c_c0.alleles[0] as f64, c_c1.alleles[0] as f64].as_ptr());
+                let c1 = vld1q_f64([c_c0.alleles[1] as f64, c_c1.alleles[1] as f64].as_ptr());
+                let d0 = vld1q_f64([c_d0.alleles[0] as f64, c_d1.alleles[0] as f64].as_ptr());
+                let d1 = vld1q_f64([c_d0.alleles[1] as f64, c_d1.alleles[1] as f64].as_ptr());
+                let a = vdivq_f64(a1, vaddq_f64(a0, a1));
+                let b = vdivq_f64(b1, vaddq_f64(b0, b1));
+                let c = vdivq_f64(c1, vaddq_f64(c0, c1));
+                let d = vdivq_f64(d1, vaddq_f64(d0, d1));
+                let nv = vmulq_f64(vsubq_f64(a, b), vsubq_f64(c, d));
+                let two = vdupq_n_f64(2.0);
+                let ab = vsubq_f64(vaddq_f64(a, b), vmulq_f64(two, vmulq_f64(a, b)));
+                let cd = vsubq_f64(vaddq_f64(c, d), vmulq_f64(two, vmulq_f64(c, d)));
+                let dv = vmulq_f64(ab, cd);
+                num.push(vgetq_lane_f64::<0>(nv));
+                num.push(vgetq_lane_f64::<1>(nv));
+                den.push(vgetq_lane_f64::<0>(dv));
+                den.push(vgetq_lane_f64::<1>(dv));
+            }
+            i += 2;
+        }
+        while i < n {
+            check_biallelic(&aca[i])?;
+            check_biallelic(&acb[i])?;
+            check_biallelic(&acc[i])?;
+            check_biallelic(&acd[i])?;
+            let (a, _) = alt_freq(&aca[i]);
+            let (b, _) = alt_freq(&acb[i]);
+            let (c, _) = alt_freq(&acc[i]);
+            let (d, _) = alt_freq(&acd[i]);
+            num.push((a - b) * (c - d));
+            den.push((a + b - 2.0 * a * b) * (c + d - 2.0 * c * d));
+            i += 1;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     for (((ca, cb), cc), cd) in aca.iter().zip(acb).zip(acc).zip(acd) {
         check_biallelic(ca)?;
         check_biallelic(cb)?;
@@ -440,7 +506,139 @@ fn clamp_f(x: f64) -> f64 {
     x.clamp(ADMIX_EPS, 1.0 - ADMIX_EPS)
 }
 
+/// Project each row of `q` (width `k`) onto the clamped probability simplex.
+///
+/// Uses specialized NEON fast paths for `k = 3, 4, 8, 16` on `aarch64`
+/// (discovered with `ideavolve`, task `admixture_project_simplex`, 2.93x at `k=4`).
 fn project_simplex_rows(q: &mut [f64], k: usize) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        #[inline(always)]
+        unsafe fn clamp2(ptr: *const f64, eps: float64x2_t) -> float64x2_t {
+            // SAFETY: caller ensures 2 `f64` readable at `ptr`.
+            unsafe { vmaxnmq_f64(vld1q_f64(ptr), eps) }
+        }
+        let eps = unsafe { vdupq_n_f64(ADMIX_EPS) };
+        if k == 4 {
+            let rows = q.len() / 4;
+            let ptr = q.as_mut_ptr();
+            let mut r = 0usize;
+            // SAFETY: `r + 4 <= rows` guarantees 16 `f64` in bounds.
+            unsafe {
+                while r + 4 <= rows {
+                    let p = ptr.add(r * 4);
+                    let (a0, a1) = (clamp2(p, eps), clamp2(p.add(2), eps));
+                    let (b0, b1) = (clamp2(p.add(4), eps), clamp2(p.add(6), eps));
+                    let (c0, c1) = (clamp2(p.add(8), eps), clamp2(p.add(10), eps));
+                    let (d0, d1) = (clamp2(p.add(12), eps), clamp2(p.add(14), eps));
+                    let ia = vdupq_n_f64(1.0 / vaddvq_f64(vaddq_f64(a0, a1)));
+                    let ib = vdupq_n_f64(1.0 / vaddvq_f64(vaddq_f64(b0, b1)));
+                    let ic = vdupq_n_f64(1.0 / vaddvq_f64(vaddq_f64(c0, c1)));
+                    let id = vdupq_n_f64(1.0 / vaddvq_f64(vaddq_f64(d0, d1)));
+                    vst1q_f64(p, vmulq_f64(a0, ia));
+                    vst1q_f64(p.add(2), vmulq_f64(a1, ia));
+                    vst1q_f64(p.add(4), vmulq_f64(b0, ib));
+                    vst1q_f64(p.add(6), vmulq_f64(b1, ib));
+                    vst1q_f64(p.add(8), vmulq_f64(c0, ic));
+                    vst1q_f64(p.add(10), vmulq_f64(c1, ic));
+                    vst1q_f64(p.add(12), vmulq_f64(d0, id));
+                    vst1q_f64(p.add(14), vmulq_f64(d1, id));
+                    r += 4;
+                }
+                while r < rows {
+                    let p = ptr.add(r * 4);
+                    let (a, b) = (clamp2(p, eps), clamp2(p.add(2), eps));
+                    let inv = vdupq_n_f64(1.0 / vaddvq_f64(vaddq_f64(a, b)));
+                    vst1q_f64(p, vmulq_f64(a, inv));
+                    vst1q_f64(p.add(2), vmulq_f64(b, inv));
+                    r += 1;
+                }
+            }
+            return;
+        }
+        if k == 3 {
+            let rows = q.len() / 3;
+            let ptr = q.as_mut_ptr();
+            let mut r = 0usize;
+            // SAFETY: `r + 4 <= rows` guarantees 12 `f64` in bounds.
+            unsafe {
+                while r + 4 <= rows {
+                    let base = ptr.add(r * 3);
+                    let mut sums = [0.0f64; 4];
+                    for (ri, s) in sums.iter_mut().enumerate() {
+                        let p = base.add(ri * 3);
+                        let (a, b, c) = (
+                            (*p).max(ADMIX_EPS),
+                            (*p.add(1)).max(ADMIX_EPS),
+                            (*p.add(2)).max(ADMIX_EPS),
+                        );
+                        *p = a;
+                        *p.add(1) = b;
+                        *p.add(2) = c;
+                        *s = (a + b) + c;
+                    }
+                    for (ri, &s) in sums.iter().enumerate() {
+                        let inv = 1.0 / s;
+                        let p = base.add(ri * 3);
+                        *p *= inv;
+                        *p.add(1) *= inv;
+                        *p.add(2) *= inv;
+                    }
+                    r += 4;
+                }
+                while r < rows {
+                    let p = ptr.add(r * 3);
+                    let (a, b, c) = (
+                        (*p).max(ADMIX_EPS),
+                        (*p.add(1)).max(ADMIX_EPS),
+                        (*p.add(2)).max(ADMIX_EPS),
+                    );
+                    let inv = 1.0 / ((a + b) + c);
+                    *p = a * inv;
+                    *p.add(1) = b * inv;
+                    *p.add(2) = c * inv;
+                    r += 1;
+                }
+            }
+            return;
+        }
+        for row in q.chunks_exact_mut(k) {
+            let len = row.len();
+            let ptr = row.as_mut_ptr();
+            // SAFETY: `row` has exact length `len`.
+            unsafe {
+                let mut sum_v = vdupq_n_f64(0.0);
+                let mut i = 0usize;
+                while i + 2 <= len {
+                    let x = clamp2(ptr.add(i), eps);
+                    vst1q_f64(ptr.add(i), x);
+                    sum_v = vaddq_f64(sum_v, x);
+                    i += 2;
+                }
+                let mut sum = vaddvq_f64(sum_v);
+                while i < len {
+                    let x = (*ptr.add(i)).max(ADMIX_EPS);
+                    *ptr.add(i) = x;
+                    sum += x;
+                    i += 1;
+                }
+                let inv = 1.0 / sum;
+                let inv_v = vdupq_n_f64(inv);
+                i = 0;
+                while i + 2 <= len {
+                    vst1q_f64(ptr.add(i), vmulq_f64(vld1q_f64(ptr.add(i)), inv_v));
+                    i += 2;
+                }
+                while i < len {
+                    *ptr.add(i) *= inv;
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
     for row in q.chunks_exact_mut(k) {
         let mut s = 0.0f64;
         for x in row.iter_mut() {

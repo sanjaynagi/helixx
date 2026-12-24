@@ -1173,17 +1173,125 @@ pub fn windowed_weir_cockerham_fst(
 
 /// Expected heterozygosity per variant under Hardy-Weinberg equilibrium
 /// (`1 - sum_k p_k^ploidy`), matching `scikit-allel.expected_heterozygosity`.
+///
+/// Uses interleaved NEON `vld4q_f64` loads for ploidies `1, 2, 3, 4, 6` on `aarch64`
+/// (discovered with `ideavolve`, task `genotype_expected_het`, 4.53x holdout).
 pub fn expected_heterozygosity(af: &[[f64; 4]], ploidy: u32) -> Vec<f64> {
     let p = ploidy as i32;
-    af.iter()
-        .map(|row| {
-            let sum: f64 = row.iter().sum();
-            if !sum.is_finite() || sum < 1.0 - 1e-12 {
-                return f64::NAN;
+    let len = af.len();
+    let mut out = Vec::<f64>::with_capacity(len);
+
+    #[inline(always)]
+    fn scalar_row(row: &[f64; 4], p: i32) -> f64 {
+        let sum = (((0.0 + row[0]) + row[1]) + row[2]) + row[3];
+        if !sum.is_finite() || sum < 1.0 - 1e-12 {
+            f64::NAN
+        } else {
+            let q = (((0.0 + row[0].powi(p)) + row[1].powi(p)) + row[2].powi(p)) + row[3].powi(p);
+            1.0 - q
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        macro_rules! run_neon {
+            ($power:expr) => {{
+                let src = af.as_ptr().cast::<f64>();
+                let dst = out.as_mut_ptr();
+                let pairs = len / 2;
+                macro_rules! process_pair {
+                    ($i:expr) => {{
+                        let i = $i;
+                        // SAFETY: `i < pairs = len / 2` guarantees 8 `f64` elements read
+                        // and 2 `f64` elements written strictly in bounds.
+                        unsafe {
+                            let loaded = vld4q_f64(src.add(i * 8));
+                            let (a, b, c, d) = (loaded.0, loaded.1, loaded.2, loaded.3);
+                            let sum = vaddq_f64(
+                                vaddq_f64(vaddq_f64(vaddq_f64(vdupq_n_f64(0.0), a), b), c),
+                                d,
+                            );
+                            let q = vaddq_f64(
+                                vaddq_f64(
+                                    vaddq_f64(
+                                        vaddq_f64(vdupq_n_f64(0.0), ($power)(a)),
+                                        ($power)(b),
+                                    ),
+                                    ($power)(c),
+                                ),
+                                ($power)(d),
+                            );
+                            let (s0, s1) = (vgetq_lane_f64(sum, 0), vgetq_lane_f64(sum, 1));
+                            let (q0, q1) = (vgetq_lane_f64(q, 0), vgetq_lane_f64(q, 1));
+                            dst.add(i * 2)
+                                .write(if !s0.is_finite() || s0 < 1.0 - 1e-12 {
+                                    f64::NAN
+                                } else {
+                                    1.0 - q0
+                                });
+                            dst.add(i * 2 + 1)
+                                .write(if !s1.is_finite() || s1 < 1.0 - 1e-12 {
+                                    f64::NAN
+                                } else {
+                                    1.0 - q1
+                                });
+                        }
+                    }};
+                }
+                let bulk_pairs = pairs & !3;
+                let mut i = 0usize;
+                while i < bulk_pairs {
+                    process_pair!(i);
+                    process_pair!(i + 1);
+                    process_pair!(i + 2);
+                    process_pair!(i + 3);
+                    i += 4;
+                }
+                while i < pairs {
+                    process_pair!(i);
+                    i += 1;
+                }
+                if len % 2 != 0 {
+                    // SAFETY: `len - 1 < out.capacity()`.
+                    unsafe {
+                        dst.add(len - 1).write(scalar_row(&af[len - 1], p));
+                    }
+                }
+            }};
+        }
+        match p {
+            1 => run_neon!(|x| x),
+            2 => run_neon!(|x| vmulq_f64(x, x)),
+            3 => run_neon!(|x| vmulq_f64(vmulq_f64(x, x), x)),
+            4 => run_neon!(|x| {
+                let x2 = vmulq_f64(x, x);
+                vmulq_f64(x2, x2)
+            }),
+            6 => run_neon!(|x| {
+                let x2 = vmulq_f64(x, x);
+                vmulq_f64(vmulq_f64(x2, x2), x2)
+            }),
+            _ => {
+                for (i, row) in af.iter().enumerate() {
+                    // SAFETY: `i < len == out.capacity()`.
+                    unsafe { out.as_mut_ptr().add(i).write(scalar_row(row, p)) };
+                }
             }
-            1.0 - row.iter().map(|&x| x.powi(p)).sum::<f64>()
-        })
-        .collect()
+        }
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for (i, row) in af.iter().enumerate() {
+            // SAFETY: `i < len == out.capacity()`.
+            unsafe { out.as_mut_ptr().add(i).write(scalar_row(row, p)) };
+        }
+    }
+
+    // SAFETY: all `len` elements are initialized above.
+    unsafe { out.set_len(len) };
+    out
 }
 
 /// Per-variant inbreeding coefficient `F = 1 - Ho / He`, matching

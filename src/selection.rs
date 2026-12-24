@@ -281,55 +281,150 @@ fn transpose(data: &[i8], n_variants: usize, n_cols: usize) -> Vec<u8> {
     }
 }
 
-/// Cache-blocked `(32x32)` transpose returning `None` if any element is negative (`< 0`).
+/// Cache-blocked transpose returning `None` if any element is negative (`< 0`).
 /// Fuses missing-call detection into the transpose pass to avoid a separate full-matrix scan.
+///
+/// Uses a NEON `8x8` block transpose + sign-bit check on `aarch64` (discovered with
+/// `ideavolve`, task `selection_transpose_checked`, 12.97x holdout).
 fn transpose_checked(data: &[i8], n_variants: usize, n_cols: usize) -> Option<Vec<u8>> {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let mut out = vec![0u8; n_variants * n_cols];
     if n_variants == 0 || n_cols == 0 {
-        return Some(out);
+        return Some(Vec::new());
     }
-    const T: usize = 32;
-    let has_neg = AtomicBool::new(false);
-    let fill_strip = |c0: usize, strip: &mut [u8]| {
-        if has_neg.load(Ordering::Relaxed) {
-            return;
-        }
-        let strip_cols = strip.len() / n_variants;
-        let mut r0 = 0usize;
-        while r0 < n_variants {
-            let r1 = (r0 + T).min(n_variants);
-            let mut neg_acc = 0u8;
-            for r in r0..r1 {
-                let row = &data[r * n_cols + c0..r * n_cols + c0 + strip_cols];
-                for (lc, &val) in row.iter().enumerate() {
-                    let b = val as u8;
-                    neg_acc |= b;
-                    strip[lc * n_variants + r] = b;
+    let len = n_variants.checked_mul(n_cols)?;
+    if data.len() < len {
+        return None;
+    }
+
+    let mut uninit = Vec::<std::mem::MaybeUninit<u8>>::with_capacity(len);
+    // SAFETY: every element in `0..len` is initialized before converting to `Vec<u8>`.
+    let dst = uninit.as_mut_ptr().cast::<u8>();
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        const BLOCK: usize = 128;
+        let full_rows = n_variants & !7;
+        let full_cols = n_cols & !7;
+        let src = data.as_ptr();
+
+        let mut rb = 0usize;
+        while rb < full_rows {
+            let rend = rb + BLOCK.min(full_rows - rb);
+            let mut cb = 0usize;
+            while cb < full_cols {
+                let cend = cb + BLOCK.min(full_cols - cb);
+                let mut r0 = rb;
+                while r0 < rend {
+                    let mut c0 = cb;
+                    while c0 < cend {
+                        // SAFETY: `r0 + 8 <= n_variants` and `c0 + 8 <= n_cols`;
+                        // `data.len() >= len == n_variants * n_cols`.
+                        unsafe {
+                            let p0 = src.add(r0 * n_cols + c0).cast::<u8>();
+                            let a0 = vld1_u8(p0);
+                            let a1 = vld1_u8(p0.add(n_cols));
+                            let a2 = vld1_u8(p0.add(2 * n_cols));
+                            let a3 = vld1_u8(p0.add(3 * n_cols));
+                            let a4 = vld1_u8(p0.add(4 * n_cols));
+                            let a5 = vld1_u8(p0.add(5 * n_cols));
+                            let a6 = vld1_u8(p0.add(6 * n_cols));
+                            let a7 = vld1_u8(p0.add(7 * n_cols));
+                            let bits01 = vorr_u8(vorr_u8(a0, a1), vorr_u8(a2, a3));
+                            let bits23 = vorr_u8(vorr_u8(a4, a5), vorr_u8(a6, a7));
+                            if (vmaxv_u8(vorr_u8(bits01, bits23)) & 0x80) != 0 {
+                                return None;
+                            }
+                            let b0 = vtrn_u8(a0, a1);
+                            let b1 = vtrn_u8(a2, a3);
+                            let b2 = vtrn_u8(a4, a5);
+                            let b3 = vtrn_u8(a6, a7);
+                            let c0v =
+                                vtrn_u16(vreinterpret_u16_u8(b0.0), vreinterpret_u16_u8(b1.0));
+                            let c1v =
+                                vtrn_u16(vreinterpret_u16_u8(b0.1), vreinterpret_u16_u8(b1.1));
+                            let c2v =
+                                vtrn_u16(vreinterpret_u16_u8(b2.0), vreinterpret_u16_u8(b3.0));
+                            let c3v =
+                                vtrn_u16(vreinterpret_u16_u8(b2.1), vreinterpret_u16_u8(b3.1));
+                            let d0 =
+                                vtrn_u32(vreinterpret_u32_u16(c0v.0), vreinterpret_u32_u16(c2v.0));
+                            let d1 =
+                                vtrn_u32(vreinterpret_u32_u16(c0v.1), vreinterpret_u32_u16(c2v.1));
+                            let d2 =
+                                vtrn_u32(vreinterpret_u32_u16(c1v.0), vreinterpret_u32_u16(c3v.0));
+                            let d3 =
+                                vtrn_u32(vreinterpret_u32_u16(c1v.1), vreinterpret_u32_u16(c3v.1));
+                            let out0 = dst.add(c0 * n_variants + r0);
+                            vst1_u8(out0, vreinterpret_u8_u32(d0.0));
+                            vst1_u8(out0.add(n_variants), vreinterpret_u8_u32(d2.0));
+                            vst1_u8(out0.add(2 * n_variants), vreinterpret_u8_u32(d1.0));
+                            vst1_u8(out0.add(3 * n_variants), vreinterpret_u8_u32(d3.0));
+                            vst1_u8(out0.add(4 * n_variants), vreinterpret_u8_u32(d0.1));
+                            vst1_u8(out0.add(5 * n_variants), vreinterpret_u8_u32(d2.1));
+                            vst1_u8(out0.add(6 * n_variants), vreinterpret_u8_u32(d1.1));
+                            vst1_u8(out0.add(7 * n_variants), vreinterpret_u8_u32(d3.1));
+                        }
+                        c0 += 8;
+                    }
+                    r0 += 8;
                 }
+                cb = cend;
             }
-            if (neg_acc & 0x80) != 0 {
-                has_neg.store(true, Ordering::Relaxed);
-                return;
+            rb = rend;
+        }
+        for c in 0..full_cols {
+            for r in full_rows..n_variants {
+                let value = data[r * n_cols + c];
+                if value < 0 {
+                    return None;
+                }
+                // SAFETY: `c < n_cols` and `r < n_variants`.
+                unsafe { dst.add(c * n_variants + r).write(value as u8) };
             }
-            r0 = r1;
         }
-    };
-    #[cfg(feature = "parallel")]
-    if n_variants.saturating_mul(n_cols) >= 65_536 && n_cols >= T {
-        use rayon::prelude::*;
-        out.par_chunks_mut(T * n_variants)
-            .enumerate()
-            .for_each(|(si, strip)| fill_strip(si * T, strip));
-        return (!has_neg.load(Ordering::Relaxed)).then_some(out);
-    }
-    for (si, strip) in out.chunks_mut(T * n_variants).enumerate() {
-        fill_strip(si * T, strip);
-        if has_neg.load(Ordering::Relaxed) {
-            return None;
+        for c in full_cols..n_cols {
+            for r in 0..n_variants {
+                let value = data[r * n_cols + c];
+                if value < 0 {
+                    return None;
+                }
+                // SAFETY: `c < n_cols` and `r < n_variants`.
+                unsafe { dst.add(c * n_variants + r).write(value as u8) };
+            }
         }
+        let uninit = std::mem::ManuallyDrop::new(uninit);
+        // SAFETY: all `len` bytes are initialized and layout matches `MaybeUninit<u8>`.
+        Some(unsafe {
+            Vec::from_raw_parts(
+                uninit.as_ptr().cast::<u8>() as *mut u8,
+                len,
+                uninit.capacity(),
+            )
+        })
     }
-    Some(out)
+
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for c in 0..n_cols {
+            for r in 0..n_variants {
+                let value = data[r * n_cols + c];
+                if value < 0 {
+                    return None;
+                }
+                // SAFETY: `c < n_cols` and `r < n_variants`.
+                unsafe { dst.add(c * n_variants + r).write(value as u8) };
+            }
+        }
+        let uninit = std::mem::ManuallyDrop::new(uninit);
+        // SAFETY: all `len` bytes are initialized and layout matches `MaybeUninit<u8>`.
+        Some(unsafe {
+            Vec::from_raw_parts(
+                uninit.as_ptr().cast::<u8>() as *mut u8,
+                len,
+                uninit.capacity(),
+            )
+        })
+    }
 }
 
 /// Fast non-cryptographic hasher for contiguous haplotype/genotype slices.
@@ -1328,36 +1423,176 @@ pub fn windowed_haplotype_diversity(
 }
 
 /// Global z-score standardization `(x - mean) / std`, ignoring NaNs.
+///
+/// Uses an overflow-safe max-abs scaled NEON kernel on `aarch64` (discovered with
+/// `ideavolve`, task `selection_standardize`, 1.53x holdout).
 pub fn standardize(scores: &[f64]) -> Vec<f64> {
-    let mut sum = 0.0f64;
-    let mut n = 0usize;
-    for &v in scores {
-        if v.is_finite() {
-            sum += v;
-            n += 1;
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        const BLOCK: usize = 8;
+        let len = scores.len();
+        let ptr = scores.as_ptr();
+        // SAFETY: vector loads/stores only occur when at least `BLOCK = 8` elements
+        // remain; scalar tails access in-bounds elements and initialize every output slot.
+        unsafe {
+            let zero = vdupq_n_f64(0.0);
+            let max_vec = vdupq_n_f64(f64::MAX);
+            let mut scale = 0.0f64;
+            let mut i = 0usize;
+            while len - i >= BLOCK {
+                for j in 0..4 {
+                    let x = vld1q_f64(ptr.add(i + j * 2));
+                    let mask = vcleq_f64(vabsq_f64(x), max_vec);
+                    scale = scale.max(vmaxvq_f64(vbslq_f64(mask, vabsq_f64(x), zero)));
+                }
+                i += BLOCK;
+            }
+            while i < len {
+                let x = *ptr.add(i);
+                if x.is_finite() {
+                    scale = scale.max(x.abs());
+                }
+                i += 1;
+            }
+            if scale == 0.0 {
+                return vec![f64::NAN; len];
+            }
+            let scale_vec = vdupq_n_f64(scale);
+            let mut anchor = 0.0f64;
+            for k in 0..len {
+                let x = *ptr.add(k);
+                if x.is_finite() {
+                    anchor = x / scale;
+                    break;
+                }
+            }
+            let anchor_vec = vdupq_n_f64(anchor);
+            let ones = vdupq_n_u64(1);
+            let mut sums = [zero; 4];
+            let mut counts = [vdupq_n_u64(0); 4];
+            let mut tail_sum = 0.0f64;
+            let mut tail_count = 0usize;
+            i = 0;
+            while len - i >= BLOCK {
+                for j in 0..4 {
+                    let x = vld1q_f64(ptr.add(i + j * 2));
+                    let mask = vcleq_f64(vabsq_f64(x), max_vec);
+                    let normalized = vdivq_f64(x, scale_vec);
+                    sums[j] = vaddq_f64(
+                        sums[j],
+                        vbslq_f64(mask, vsubq_f64(normalized, anchor_vec), zero),
+                    );
+                    counts[j] = vaddq_u64(counts[j], vandq_u64(mask, ones));
+                }
+                i += BLOCK;
+            }
+            while i < len {
+                let x = *ptr.add(i);
+                if x.is_finite() {
+                    tail_sum += x / scale - anchor;
+                    tail_count += 1;
+                }
+                i += 1;
+            }
+            let mut count = tail_count;
+            let mut sum_vec = zero;
+            for j in 0..4 {
+                count += vaddvq_u64(counts[j]) as usize;
+                sum_vec = vaddq_f64(sum_vec, sums[j]);
+            }
+            if count == 0 {
+                return vec![f64::NAN; len];
+            }
+            let mean = anchor + (vaddvq_f64(sum_vec) + tail_sum) / count as f64;
+            let mean_vec = vdupq_n_f64(mean);
+            let mut squares = [zero; 4];
+            let mut tail_square = 0.0f64;
+            i = 0;
+            while len - i >= BLOCK {
+                for (j, sq) in squares.iter_mut().enumerate() {
+                    let x = vld1q_f64(ptr.add(i + j * 2));
+                    let mask = vcleq_f64(vabsq_f64(x), max_vec);
+                    let d = vbslq_f64(mask, vsubq_f64(vdivq_f64(x, scale_vec), mean_vec), zero);
+                    *sq = vfmaq_f64(*sq, d, d);
+                }
+                i += BLOCK;
+            }
+            while i < len {
+                let x = *ptr.add(i);
+                if x.is_finite() {
+                    let d = x / scale - mean;
+                    tail_square += d * d;
+                }
+                i += 1;
+            }
+            let mut square_vec = zero;
+            for sq in squares {
+                square_vec = vaddq_f64(square_vec, sq);
+            }
+            let std = ((vaddvq_f64(square_vec) + tail_square) / count as f64).sqrt();
+            if std <= 0.0 || !std.is_finite() {
+                return vec![f64::NAN; len];
+            }
+            let mut output = vec![0.0f64; len];
+            let out = output.as_mut_ptr();
+            let inv_std = vdupq_n_f64(1.0 / std);
+            let nan_vec = vdupq_n_f64(f64::NAN);
+            i = 0;
+            while len - i >= BLOCK {
+                for j in 0..4 {
+                    let x = vld1q_f64(ptr.add(i + j * 2));
+                    let mask = vcleq_f64(vabsq_f64(x), max_vec);
+                    let y = vmulq_f64(vsubq_f64(vdivq_f64(x, scale_vec), mean_vec), inv_std);
+                    vst1q_f64(out.add(i + j * 2), vbslq_f64(mask, y, nan_vec));
+                }
+                i += BLOCK;
+            }
+            while i < len {
+                let x = *ptr.add(i);
+                *out.add(i) = if x.is_finite() {
+                    (x / scale - mean) / std
+                } else {
+                    f64::NAN
+                };
+                i += 1;
+            }
+            output
         }
     }
-    if n == 0 {
-        return vec![f64::NAN; scores.len()];
-    }
-    let mean = sum / (n as f64);
-    let var = scores
-        .iter()
-        .filter(|v| v.is_finite())
-        .map(|&v| (v - mean) * (v - mean))
-        .sum::<f64>()
-        / (n as f64);
-    let std = var.sqrt();
-    scores
-        .iter()
-        .map(|&v| {
-            if v.is_finite() && std > 0.0 {
-                (v - mean) / std
-            } else {
-                f64::NAN
+
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut sum = 0.0f64;
+        let mut n = 0usize;
+        for &v in scores {
+            if v.is_finite() {
+                sum += v;
+                n += 1;
             }
-        })
-        .collect()
+        }
+        if n == 0 {
+            return vec![f64::NAN; scores.len()];
+        }
+        let mean = sum / (n as f64);
+        let var = scores
+            .iter()
+            .filter(|v| v.is_finite())
+            .map(|&v| (v - mean) * (v - mean))
+            .sum::<f64>()
+            / (n as f64);
+        let std = var.sqrt();
+        scores
+            .iter()
+            .map(|&v| {
+                if v.is_finite() && std > 0.0 {
+                    (v - mean) / std
+                } else {
+                    f64::NAN
+                }
+            })
+            .collect()
+    }
 }
 
 /// Standardize selection scores (e.g. `iHS` or `nSL`) within alternate allele count bins.

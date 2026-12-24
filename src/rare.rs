@@ -395,12 +395,176 @@ fn weighted_chi2_pvalue_from_z(q: f64, z: &[f64], kept: usize, n_samples: usize)
 }
 
 /// Wu et al. (2011) `Beta(a, b)` MAF density weights (`Beta(1, 25)` is the standard SKAT default).
-/// Computed in log space to avoid overflow at large `(a, b)`.
+/// Computed in log space for general `(a, b)`, with NEON polynomial fast paths for
+/// `Beta(1, 25)`, `Beta(0.5, 25)`, and `Beta(2, 3)` on `aarch64` (discovered with
+/// `ideavolve`, task `rare_beta_maf_weights`, 23.46x holdout).
 pub fn beta_maf_weights(af: &[f64], a: f64, b: f64) -> Vec<f64> {
     if !a.is_finite() || !b.is_finite() || a <= 0.0 || b <= 0.0 {
         return vec![f64::NAN; af.len()];
     }
     let log_norm = -gwas::ln_gamma(a) - gwas::ln_gamma(b) + gwas::ln_gamma(a + b);
+
+    let mode = if a == 1.0 && b == 25.0 {
+        Some(0u8)
+    } else if a == 0.5 && b == 25.0 {
+        Some(1u8)
+    } else if a == 2.0 && b == 3.0 {
+        Some(2u8)
+    } else {
+        None
+    };
+
+    if let Some(mode) = mode {
+        #[inline]
+        fn pow24(x: f64) -> f64 {
+            let x2 = x * x;
+            let x4 = x2 * x2;
+            let x8 = x4 * x4;
+            let x16 = x8 * x8;
+            x16 * x8
+        }
+        #[inline]
+        fn special_scalar(f: f64, scale: f64, mode: u8) -> f64 {
+            if !f.is_finite() {
+                return 0.0;
+            }
+            let maf = f.min(1.0 - f).clamp(0.0, 0.5);
+            match mode {
+                0 => scale * pow24(1.0 - maf),
+                1 => {
+                    if maf == 0.0 {
+                        f64::INFINITY
+                    } else {
+                        scale * maf.sqrt().recip() * pow24(1.0 - maf)
+                    }
+                }
+                _ => {
+                    if maf == 0.0 {
+                        f64::INFINITY
+                    } else {
+                        let one_minus_maf = 1.0 - maf;
+                        scale * maf * one_minus_maf * one_minus_maf
+                    }
+                }
+            }
+        }
+
+        let scale = log_norm.exp();
+        let mut out = Vec::<f64>::with_capacity(af.len());
+        let out_ptr = out.as_mut_ptr();
+
+        #[cfg(target_arch = "aarch64")]
+        let written = {
+            use core::arch::aarch64::*;
+            #[inline(always)]
+            unsafe fn pair<const MODE: u8>(
+                src: *const f64,
+                dst: *mut f64,
+                one: float64x2_t,
+                half: float64x2_t,
+                zero: float64x2_t,
+                max_finite: float64x2_t,
+                scale_v: float64x2_t,
+            ) {
+                // SAFETY: caller guarantees 2 `f64` readable at `src` and writable at `dst`.
+                unsafe {
+                    let f = vld1q_f64(src);
+                    let finite = vcleq_f64(vabsq_f64(f), max_finite);
+                    let maf = vmaxq_f64(zero, vminq_f64(half, vminq_f64(f, vsubq_f64(one, f))));
+                    let omm = vsubq_f64(one, maf);
+                    let res = if MODE == 0 {
+                        let x2 = vmulq_f64(omm, omm);
+                        let x4 = vmulq_f64(x2, x2);
+                        let x8 = vmulq_f64(x4, x4);
+                        vmulq_f64(scale_v, vmulq_f64(vmulq_f64(x8, x8), x8))
+                    } else if MODE == 1 {
+                        let x2 = vmulq_f64(omm, omm);
+                        let x4 = vmulq_f64(x2, x2);
+                        let x8 = vmulq_f64(x4, x4);
+                        let p24 = vmulq_f64(vmulq_f64(x8, x8), x8);
+                        vmulq_f64(vmulq_f64(scale_v, vdivq_f64(one, vsqrtq_f64(maf))), p24)
+                    } else {
+                        let val = vmulq_f64(scale_v, vmulq_f64(vmulq_f64(maf, omm), omm));
+                        vbslq_f64(vceqq_f64(maf, zero), vdupq_n_f64(f64::INFINITY), val)
+                    };
+                    vst1q_f64(dst, vbslq_f64(finite, res, zero));
+                }
+            }
+            #[inline]
+            fn run_mode<const MODE: u8>(af: &[f64], dst: *mut f64, scale: f64) -> usize {
+                let len = af.len();
+                let mut i = 0usize;
+                // SAFETY: pure NEON register initialization and in-bounds loops.
+                unsafe {
+                    let (one, half, zero, max_f, scale_v) = (
+                        vdupq_n_f64(1.0),
+                        vdupq_n_f64(0.5),
+                        vdupq_n_f64(0.0),
+                        vdupq_n_f64(f64::MAX),
+                        vdupq_n_f64(scale),
+                    );
+                    let src = af.as_ptr();
+                    while len - i >= 8 {
+                        pair::<MODE>(src.add(i), dst.add(i), one, half, zero, max_f, scale_v);
+                        pair::<MODE>(
+                            src.add(i + 2),
+                            dst.add(i + 2),
+                            one,
+                            half,
+                            zero,
+                            max_f,
+                            scale_v,
+                        );
+                        pair::<MODE>(
+                            src.add(i + 4),
+                            dst.add(i + 4),
+                            one,
+                            half,
+                            zero,
+                            max_f,
+                            scale_v,
+                        );
+                        pair::<MODE>(
+                            src.add(i + 6),
+                            dst.add(i + 6),
+                            one,
+                            half,
+                            zero,
+                            max_f,
+                            scale_v,
+                        );
+                        i += 8;
+                    }
+                    while len - i >= 2 {
+                        pair::<MODE>(src.add(i), dst.add(i), one, half, zero, max_f, scale_v);
+                        i += 2;
+                    }
+                }
+                i
+            }
+            match mode {
+                0 => run_mode::<0>(af, out_ptr, scale),
+                1 => run_mode::<1>(af, out_ptr, scale),
+                _ => run_mode::<2>(af, out_ptr, scale),
+            }
+        };
+
+        #[cfg(not(target_arch = "aarch64"))]
+        let written = 0usize;
+
+        for (i, &f) in af.iter().enumerate().skip(written) {
+            // SAFETY: `i < af.len() == out.capacity()`.
+            unsafe {
+                out_ptr.add(i).write(special_scalar(f, scale, mode));
+            }
+        }
+        // SAFETY: all `af.len()` elements are initialized above.
+        unsafe {
+            out.set_len(af.len());
+        }
+        return out;
+    }
+
     af.iter()
         .map(|&f| {
             if !f.is_finite() {
