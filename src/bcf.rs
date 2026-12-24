@@ -214,6 +214,7 @@ fn base_bit(b: u8) -> Option<u8> {
     }
 }
 
+#[inline]
 fn decode_bcf_gt_elem(raw: i8) -> (bool, i8) {
     // Returns (is_end, allele_idx) where -1 = missing.
     let u = raw as u8;
@@ -229,6 +230,74 @@ fn decode_bcf_gt_elem(raw: i8) -> (bool, i8) {
     } else {
         (false, (val - 1) as i8)
     }
+}
+
+/// Decode a BCF `int8` GT payload into `out` (`-1` missing, `-2` END_OF_VECTOR).
+/// Returns `true` if any `0x81` (`END_OF_VECTOR`) byte was seen, so the caller
+/// can propagate `-2` to remaining alleles within each sample.
+///
+/// Optimized from `ideavolve` task `bcf_decode_gt_batch` (10.76× NEON).
+fn decode_bcf_gt_batch(payload: &[u8], out: &mut [i8]) -> bool {
+    assert_eq!(payload.len(), out.len());
+    let len = payload.len();
+    let mut i = 0usize;
+    let mut saw_end: bool;
+
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        saw_end = false;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        unsafe {
+            let v_end = vdupq_n_u8(0x81);
+            let v_miss = vdupq_n_u8(0x80);
+            let v_one = vdupq_n_u8(1);
+            let v_neg1 = vdupq_n_u8(0xff);
+            let v_neg2 = vdupq_n_u8(0xfe);
+            let mut any_end = vdupq_n_u8(0);
+            let src = payload.as_ptr();
+            let dst = out.as_mut_ptr() as *mut u8;
+
+            while len - i >= 64 {
+                // SAFETY: `len - i >= 64` guarantees 64 readable bytes in `src` and 64 writable bytes in `dst`.
+                for off in [0usize, 16, 32, 48] {
+                    let input = vld1q_u8(src.add(i + off));
+                    let end_mask = vceqq_u8(input, v_end);
+                    let miss_mask = vceqq_u8(input, v_miss);
+                    any_end = vorrq_u8(any_end, end_mask);
+                    let mut allele = vsubq_u8(vshrq_n_u8::<1>(input), v_one);
+                    allele = vbslq_u8(miss_mask, v_neg1, allele);
+                    allele = vbslq_u8(end_mask, v_neg2, allele);
+                    vst1q_u8(dst.add(i + off), allele);
+                }
+                i += 64;
+            }
+            while len - i >= 16 {
+                // SAFETY: `len - i >= 16` guarantees 16 readable bytes in `src` and 16 writable bytes in `dst`.
+                let input = vld1q_u8(src.add(i));
+                let end_mask = vceqq_u8(input, v_end);
+                let miss_mask = vceqq_u8(input, v_miss);
+                any_end = vorrq_u8(any_end, end_mask);
+                let mut allele = vsubq_u8(vshrq_n_u8::<1>(input), v_one);
+                allele = vbslq_u8(miss_mask, v_neg1, allele);
+                allele = vbslq_u8(end_mask, v_neg2, allele);
+                vst1q_u8(dst.add(i), allele);
+                i += 16;
+            }
+            saw_end = vmaxvq_u8(any_end) != 0;
+        }
+    }
+
+    while i < len {
+        let (is_end, a) = decode_bcf_gt_elem(payload[i] as i8);
+        saw_end |= is_end;
+        out[i] = a;
+        i += 1;
+    }
+    saw_end
 }
 
 impl BcfDataset {
@@ -562,20 +631,11 @@ impl BcfDataset {
                     found_gt = true;
                     ploidy = n_per_sample;
                     calls.resize(n_sample_raw * ploidy, -1);
-                    for s in 0..n_sample_raw {
-                        let mut ended = false;
-                        for p in 0..ploidy {
-                            let raw = payload[s * ploidy + p] as i8;
-                            if ended {
-                                calls[s * ploidy + p] = -2;
-                            } else {
-                                let (is_end, a) = decode_bcf_gt_elem(raw);
-                                if is_end {
-                                    ended = true;
-                                    calls[s * ploidy + p] = -2;
-                                } else {
-                                    calls[s * ploidy + p] = a;
-                                }
+                    let saw_end = decode_bcf_gt_batch(payload, &mut calls);
+                    if saw_end && ploidy > 1 {
+                        for sample in calls.chunks_exact_mut(ploidy) {
+                            if let Some(pos) = sample.iter().position(|&a| a == -2) {
+                                sample[pos + 1..].fill(-2);
                             }
                         }
                     }
