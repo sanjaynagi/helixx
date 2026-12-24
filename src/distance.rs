@@ -17,27 +17,168 @@ pub enum Metric {
     GeneticDistance { ploidy: u8 },
 }
 
-/// Cache-blocked `(32x32)` transpose from `(n_variants, n_samples)` to `(n_samples, n_variants)`.
+/// Cache-blocked `(32x32)` NEON `8x8` transpose from `(n_variants, n_samples)` to `(n_samples, n_variants)`.
+///
+/// Optimized from `ideavolve` task `distance_transpose_samples` (8.51× NEON speedup).
 fn transpose_samples(x: &[i8], n_variants: usize, n_samples: usize) -> Vec<i8> {
-    let mut out = vec![0i8; n_samples * n_variants];
-    const T: usize = 32;
-    let mut v0 = 0usize;
-    while v0 < n_variants {
-        let v1 = (v0 + T).min(n_variants);
+    if n_variants == 0 || n_samples == 0 {
+        return Vec::new();
+    }
+    let len = n_variants
+        .checked_mul(n_samples)
+        .expect("transpose shape overflow");
+    assert_eq!(x.len(), len);
+    let mut out = Vec::<std::mem::MaybeUninit<i8>>::with_capacity(len);
+    let dst = out.as_mut_ptr().cast::<i8>();
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        const CACHE_BLOCK: usize = 32;
+
+        #[inline(always)]
+        unsafe fn transpose_8x8(
+            x: *const i8,
+            n_samples: usize,
+            v0: usize,
+            s0: usize,
+        ) -> [int8x8_t; 8] {
+            // SAFETY: Caller ensures `v0 + 8 <= n_variants` and `s0 + 8 <= n_samples`.
+            unsafe {
+                let r0 = vld1_s8(x.add(v0 * n_samples + s0));
+                let r1 = vld1_s8(x.add((v0 + 1) * n_samples + s0));
+                let r2 = vld1_s8(x.add((v0 + 2) * n_samples + s0));
+                let r3 = vld1_s8(x.add((v0 + 3) * n_samples + s0));
+                let r4 = vld1_s8(x.add((v0 + 4) * n_samples + s0));
+                let r5 = vld1_s8(x.add((v0 + 5) * n_samples + s0));
+                let r6 = vld1_s8(x.add((v0 + 6) * n_samples + s0));
+                let r7 = vld1_s8(x.add((v0 + 7) * n_samples + s0));
+
+                let a0 = vtrn_s8(r0, r1);
+                let a1 = vtrn_s8(r2, r3);
+                let a2 = vtrn_s8(r4, r5);
+                let a3 = vtrn_s8(r6, r7);
+
+                let b0 = vtrn_s16(vreinterpret_s16_s8(a0.0), vreinterpret_s16_s8(a1.0));
+                let b1 = vtrn_s16(vreinterpret_s16_s8(a0.1), vreinterpret_s16_s8(a1.1));
+                let b2 = vtrn_s16(vreinterpret_s16_s8(a2.0), vreinterpret_s16_s8(a3.0));
+                let b3 = vtrn_s16(vreinterpret_s16_s8(a2.1), vreinterpret_s16_s8(a3.1));
+
+                let c0 = vtrn_s32(vreinterpret_s32_s16(b0.0), vreinterpret_s32_s16(b2.0));
+                let c1 = vtrn_s32(vreinterpret_s32_s16(b1.0), vreinterpret_s32_s16(b3.0));
+                let c2 = vtrn_s32(vreinterpret_s32_s16(b0.1), vreinterpret_s32_s16(b2.1));
+                let c3 = vtrn_s32(vreinterpret_s32_s16(b1.1), vreinterpret_s32_s16(b3.1));
+
+                [
+                    vreinterpret_s8_s32(c0.0),
+                    vreinterpret_s8_s32(c1.0),
+                    vreinterpret_s8_s32(c2.0),
+                    vreinterpret_s8_s32(c3.0),
+                    vreinterpret_s8_s32(c0.1),
+                    vreinterpret_s8_s32(c1.1),
+                    vreinterpret_s8_s32(c2.1),
+                    vreinterpret_s8_s32(c3.1),
+                ]
+            }
+        }
+
+        let src = x.as_ptr();
+        let mut s_block = 0usize;
+        while s_block < n_samples {
+            let s_end = s_block.saturating_add(CACHE_BLOCK).min(n_samples);
+            let mut v_block = 0usize;
+            while v_block < n_variants {
+                let v_end = v_block.saturating_add(CACHE_BLOCK).min(n_variants);
+                let mut s = s_block;
+                while s_end - s >= 8 {
+                    let mut v = v_block;
+                    while v_end - v >= 16 {
+                        // SAFETY: `v + 16 <= v_end <= n_variants` and `s + 8 <= s_end <= n_samples`.
+                        unsafe {
+                            let low = transpose_8x8(src, n_samples, v, s);
+                            let high = transpose_8x8(src, n_samples, v + 8, s);
+                            for col in 0..8 {
+                                vst1q_s8(
+                                    dst.add((s + col) * n_variants + v),
+                                    vcombine_s8(low[col], high[col]),
+                                );
+                            }
+                        }
+                        v += 16;
+                    }
+                    if v_end - v >= 8 {
+                        // SAFETY: `v + 8 <= v_end <= n_variants` and `s + 8 <= s_end <= n_samples`.
+                        unsafe {
+                            let cols = transpose_8x8(src, n_samples, v, s);
+                            for (col, &vec) in cols.iter().enumerate() {
+                                vst1_s8(dst.add((s + col) * n_variants + v), vec);
+                            }
+                        }
+                        v += 8;
+                    }
+                    while v < v_end {
+                        for col in 0..8 {
+                            // SAFETY: `v < n_variants` and `s + col < s_end <= n_samples`.
+                            unsafe {
+                                dst.add((s + col) * n_variants + v)
+                                    .write(src.add(v * n_samples + s + col).read());
+                            }
+                        }
+                        v += 1;
+                    }
+                    s += 8;
+                }
+                while s < s_end {
+                    for v in v_block..v_end {
+                        // SAFETY: `v < n_variants` and `s < n_samples`.
+                        unsafe {
+                            dst.add(s * n_variants + v)
+                                .write(src.add(v * n_samples + s).read());
+                        }
+                    }
+                    s += 1;
+                }
+                v_block = v_end;
+            }
+            s_block = s_end;
+        }
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        const VARIANT_BLOCK: usize = 64;
+        const SAMPLE_BLOCK: usize = 32;
         let mut s0 = 0usize;
         while s0 < n_samples {
-            let s1 = (s0 + T).min(n_samples);
-            for v in v0..v1 {
-                let row = &x[v * n_samples..];
+            let s1 = s0.saturating_add(SAMPLE_BLOCK).min(n_samples);
+            let mut v0 = 0usize;
+            while v0 < n_variants {
+                let v1 = v0.saturating_add(VARIANT_BLOCK).min(n_variants);
                 for s in s0..s1 {
-                    out[s * n_variants + v] = row[s];
+                    let out_row = s * n_variants;
+                    for v in v0..v1 {
+                        // SAFETY: `s < n_samples` and `v < n_variants`.
+                        unsafe {
+                            dst.add(out_row + v).write(x[v * n_samples + s]);
+                        }
+                    }
                 }
+                v0 = v1;
             }
             s0 = s1;
         }
-        v0 = v1;
     }
-    out
+
+    // SAFETY: Every element `0..len` in `out` has been initialized above.
+    unsafe {
+        out.set_len(len);
+        let mut initialized = std::mem::ManuallyDrop::new(out);
+        Vec::from_raw_parts(
+            initialized.as_mut_ptr().cast::<i8>(),
+            len,
+            initialized.capacity(),
+        )
+    }
 }
 
 #[inline]
@@ -325,52 +466,122 @@ pub enum GrmMethod {
 }
 
 /// 16-byte SIMD lane reduction for GRM variant scanning (`sum`, `called`, `has_missing`).
+///
+/// Optimized from `ideavolve` task `distance_scan_grm_row_u8` (1.86× NEON speedup).
 #[inline]
 fn scan_grm_row_u8(row: &[i8]) -> Result<(u64, usize, bool)> {
-    let mut sum = 0u64;
-    let mut called = 0usize;
-    let mut invalid = 0u8;
-    let mut miss_acc = 0u8;
-    let (chunks, tail) = row.as_chunks::<16>();
-    // Up to 120 chunks per flush: max per-lane sum = 2 * 120 = 240 <= 255.
-    for block in chunks.chunks(120) {
-        let mut s_lanes = [0u8; 16];
-        let mut c_lanes = [0u8; 16];
-        let mut inv_lanes = [0u8; 16];
-        let mut m_lanes = [0u8; 16];
-        for c in block {
-            for l in 0..16 {
-                let gu = c[l] as u8;
-                let ok = u8::from(gu <= 2);
-                inv_lanes[l] |= u8::from(gu.wrapping_sub(3) < 125);
-                m_lanes[l] |= u8::from(gu >= 128);
-                c_lanes[l] += ok;
-                s_lanes[l] += gu & 0u8.wrapping_sub(ok);
+    const ERROR: &str = "GRM expects diploid dosages in 0, 1, 2, or <0";
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        const BLOCK: usize = 127;
+        use std::arch::aarch64::*;
+
+        let mut sum = 0u64;
+        let mut called = 0usize;
+        let mut has_missing = false;
+        let full_len = row.len() & !15;
+        let full_vectors = full_len / 16;
+        let mut vector_index = 0usize;
+
+        // SAFETY: NEON is mandatory on aarch64. `vector_index * 16 + 64 <= full_len <= row.len()`.
+        unsafe {
+            let two_u8 = vdupq_n_u8(2);
+            while vector_index + 4 <= full_vectors {
+                let groups = ((full_vectors - vector_index) / 4).min(BLOCK);
+                let mut sum0 = vdupq_n_u8(0);
+                let mut sum1 = vdupq_n_u8(0);
+                let mut sum2 = vdupq_n_u8(0);
+                let mut sum3 = vdupq_n_u8(0);
+                let mut called0 = vdupq_n_u8(0);
+                let mut called1 = vdupq_n_u8(0);
+                let mut called2 = vdupq_n_u8(0);
+                let mut called3 = vdupq_n_u8(0);
+                let mut max_value = vdupq_n_s8(i8::MIN);
+
+                for _ in 0..groups {
+                    let p = row.as_ptr().add(vector_index * 16).cast::<u8>();
+                    let v0 = vld1q_u8(p);
+                    let v1 = vld1q_u8(p.add(16));
+                    let v2 = vld1q_u8(p.add(32));
+                    let v3 = vld1q_u8(p.add(48));
+                    vector_index += 4;
+
+                    let c0 = vcleq_u8(v0, two_u8);
+                    let c1 = vcleq_u8(v1, two_u8);
+                    let c2 = vcleq_u8(v2, two_u8);
+                    let c3 = vcleq_u8(v3, two_u8);
+
+                    sum0 = vaddq_u8(sum0, vandq_u8(v0, c0));
+                    sum1 = vaddq_u8(sum1, vandq_u8(v1, c1));
+                    sum2 = vaddq_u8(sum2, vandq_u8(v2, c2));
+                    sum3 = vaddq_u8(sum3, vandq_u8(v3, c3));
+                    called0 = vaddq_u8(called0, vshrq_n_u8::<7>(c0));
+                    called1 = vaddq_u8(called1, vshrq_n_u8::<7>(c1));
+                    called2 = vaddq_u8(called2, vshrq_n_u8::<7>(c2));
+                    called3 = vaddq_u8(called3, vshrq_n_u8::<7>(c3));
+
+                    let s0 = vreinterpretq_s8_u8(v0);
+                    let s1 = vreinterpretq_s8_u8(v1);
+                    let s2 = vreinterpretq_s8_u8(v2);
+                    let s3 = vreinterpretq_s8_u8(v3);
+                    max_value = vmaxq_s8(max_value, vmaxq_s8(vmaxq_s8(s0, s1), vmaxq_s8(s2, s3)));
+                }
+
+                if vmaxvq_s8(max_value) > 2 {
+                    return Err(ERROR.into());
+                }
+
+                let sum_wide = vaddq_u16(
+                    vaddq_u16(vpaddlq_u8(sum0), vpaddlq_u8(sum1)),
+                    vaddq_u16(vpaddlq_u8(sum2), vpaddlq_u8(sum3)),
+                );
+                let called_wide = vaddq_u16(
+                    vaddq_u16(vpaddlq_u8(called0), vpaddlq_u8(called1)),
+                    vaddq_u16(vpaddlq_u8(called2), vpaddlq_u8(called3)),
+                );
+                sum += u64::from(vaddvq_u16(sum_wide));
+                called += usize::from(vaddvq_u16(called_wide));
+                if called != vector_index * 16 {
+                    has_missing = true;
+                }
             }
         }
-        let mut bs = 0u32;
-        let mut bc = 0u32;
-        for l in 0..16 {
-            bs += u32::from(s_lanes[l]);
-            bc += u32::from(c_lanes[l]);
-            invalid |= inv_lanes[l];
-            miss_acc |= m_lanes[l];
+
+        for &value in &row[vector_index * 16..] {
+            let gu = value as u8;
+            if gu.wrapping_sub(3) < 125 {
+                return Err(ERROR.into());
+            }
+            if gu >= 128 {
+                has_missing = true;
+            } else {
+                sum += u64::from(gu);
+                called += 1;
+            }
         }
-        sum += u64::from(bs);
-        called += bc as usize;
+        Ok((sum, called, has_missing))
     }
-    for &g in tail {
-        let gu = g as u8;
-        let ok = u8::from(gu <= 2);
-        invalid |= u8::from(gu.wrapping_sub(3) < 125);
-        miss_acc |= u8::from(gu >= 128);
-        called += ok as usize;
-        sum += u64::from(gu & 0u8.wrapping_sub(ok));
+
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut sum = 0u64;
+        let mut called = 0usize;
+        let mut has_missing = false;
+        for &value in row {
+            let gu = value as u8;
+            if gu.wrapping_sub(3) < 125 {
+                return Err(ERROR.into());
+            }
+            if gu >= 128 {
+                has_missing = true;
+            } else {
+                sum += u64::from(gu);
+                called += 1;
+            }
+        }
+        Ok((sum, called, has_missing))
     }
-    if invalid != 0 {
-        return Err("GRM expects diploid dosages in 0, 1, 2, or <0".into());
-    }
-    Ok((sum, called, miss_acc != 0))
 }
 
 /// Pack a chunk of `bk` polymorphic variants directly from `dosages: &[i8]` into a
