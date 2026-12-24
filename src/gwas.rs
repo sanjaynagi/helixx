@@ -584,28 +584,106 @@ fn orthonormalize_subset(covars: Option<&[f64]>, n_cov: usize, keep: &[usize]) -
     cols
 }
 
-/// 8-way unrolled dot product between an `i8` dosage row and an `f64` vector.
+/// Dot product between an `i8` dosage row and an `f64` vector.
+///
+/// Uses a NEON `i8 -> i16 -> i32 -> f32 -> f64` widening + 8-accumulator `vfmaq_f64`
+/// kernel on `aarch64` (discovered with `ideavolve`, task `gwas_dot_i8_f64`, 2.39x holdout).
 #[inline]
 fn dot_i8_f64(g: &[i8], v: &[f64]) -> f64 {
-    let (gc, gt) = g.as_chunks::<8>();
-    let (vc, vt) = v.as_chunks::<8>();
-    let (mut s0, mut s1, mut s2, mut s3, mut s4, mut s5, mut s6, mut s7) =
-        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-    for (x, y) in gc.iter().zip(vc) {
-        s0 += f64::from(x[0]) * y[0];
-        s1 += f64::from(x[1]) * y[1];
-        s2 += f64::from(x[2]) * y[2];
-        s3 += f64::from(x[3]) * y[3];
-        s4 += f64::from(x[4]) * y[4];
-        s5 += f64::from(x[5]) * y[5];
-        s6 += f64::from(x[6]) * y[6];
-        s7 += f64::from(x[7]) * y[7];
+    assert_eq!(g.len(), v.len(), "dot_i8_f64 slice length mismatch");
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        let n = g.len();
+        let gp = g.as_ptr();
+        let vp = v.as_ptr();
+        let mut i = 0usize;
+        // SAFETY: `g.len() == v.len() == n`; each loop iteration reads 16 `i8` and 16 `f64`
+        // strictly inside `0..n`. Converting `i8 -> f32 -> f64` is exact for all `i8` values.
+        unsafe {
+            let (mut a0, mut a1, mut a2, mut a3) = (
+                vdupq_n_f64(0.0),
+                vdupq_n_f64(0.0),
+                vdupq_n_f64(0.0),
+                vdupq_n_f64(0.0),
+            );
+            let (mut a4, mut a5, mut a6, mut a7) = (
+                vdupq_n_f64(0.0),
+                vdupq_n_f64(0.0),
+                vdupq_n_f64(0.0),
+                vdupq_n_f64(0.0),
+            );
+            while n - i >= 16 {
+                let bytes = vld1q_s8(gp.add(i));
+                let h0 = vmovl_s8(vget_low_s8(bytes));
+                let h1 = vmovl_s8(vget_high_s8(bytes));
+                let f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(h0)));
+                let f1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(h0)));
+                let f2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(h1)));
+                let f3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(h1)));
+                a0 = vfmaq_f64(a0, vcvt_f64_f32(vget_low_f32(f0)), vld1q_f64(vp.add(i)));
+                a1 = vfmaq_f64(
+                    a1,
+                    vcvt_f64_f32(vget_high_f32(f0)),
+                    vld1q_f64(vp.add(i + 2)),
+                );
+                a2 = vfmaq_f64(a2, vcvt_f64_f32(vget_low_f32(f1)), vld1q_f64(vp.add(i + 4)));
+                a3 = vfmaq_f64(
+                    a3,
+                    vcvt_f64_f32(vget_high_f32(f1)),
+                    vld1q_f64(vp.add(i + 6)),
+                );
+                a4 = vfmaq_f64(a4, vcvt_f64_f32(vget_low_f32(f2)), vld1q_f64(vp.add(i + 8)));
+                a5 = vfmaq_f64(
+                    a5,
+                    vcvt_f64_f32(vget_high_f32(f2)),
+                    vld1q_f64(vp.add(i + 10)),
+                );
+                a6 = vfmaq_f64(
+                    a6,
+                    vcvt_f64_f32(vget_low_f32(f3)),
+                    vld1q_f64(vp.add(i + 12)),
+                );
+                a7 = vfmaq_f64(
+                    a7,
+                    vcvt_f64_f32(vget_high_f32(f3)),
+                    vld1q_f64(vp.add(i + 14)),
+                );
+                i += 16;
+            }
+            let mut sum = vaddvq_f64(vaddq_f64(
+                vaddq_f64(vaddq_f64(a0, a1), vaddq_f64(a2, a3)),
+                vaddq_f64(vaddq_f64(a4, a5), vaddq_f64(a6, a7)),
+            ));
+            while i < n {
+                sum += f64::from(*gp.add(i)) * *vp.add(i);
+                i += 1;
+            }
+            sum
+        }
     }
-    let mut sum = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7));
-    for (&x, &y) in gt.iter().zip(vt) {
-        sum += f64::from(x) * y;
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let (gc, gt) = g.as_chunks::<8>();
+        let (vc, vt) = v.as_chunks::<8>();
+        let (mut s0, mut s1, mut s2, mut s3, mut s4, mut s5, mut s6, mut s7) =
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        for (x, y) in gc.iter().zip(vc) {
+            s0 += f64::from(x[0]) * y[0];
+            s1 += f64::from(x[1]) * y[1];
+            s2 += f64::from(x[2]) * y[2];
+            s3 += f64::from(x[3]) * y[3];
+            s4 += f64::from(x[4]) * y[4];
+            s5 += f64::from(x[5]) * y[5];
+            s6 += f64::from(x[6]) * y[6];
+            s7 += f64::from(x[7]) * y[7];
+        }
+        let mut sum = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7));
+        for (&x, &y) in gt.iter().zip(vt) {
+            sum += f64::from(x) * y;
+        }
+        sum
     }
-    sum
 }
 
 /// Exact Frisch-Waugh-Lovell (FWL) linear regression GWAS across one or more phenotypes.

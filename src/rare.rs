@@ -187,25 +187,165 @@ fn weighted_chi2_pvalue_from_gram(q: f64, gram: &mut [f64], d: usize) -> f64 {
 }
 
 /// Cache-friendly blocked transpose of row-major `src` (`n_rows x n_cols`) into `(n_cols x n_rows)`.
+///
+/// Uses NEON `4x8` / `4x4` `vzip1q_f64` + `vzip2q_f64` micro-tiles on `aarch64`
+/// (discovered with `ideavolve`, task `rare_transpose_blocked`, 4.58x holdout).
 fn transpose_blocked(src: &[f64], n_rows: usize, n_cols: usize) -> Vec<f64> {
-    let mut dst = vec![0.0f64; n_rows * n_cols];
-    const BR: usize = 16;
-    const BC: usize = 64;
-    let mut r0 = 0usize;
-    while r0 < n_rows {
-        let r1 = (r0 + BR).min(n_rows);
-        let mut c0 = 0usize;
-        while c0 < n_cols {
-            let c1 = (c0 + BC).min(n_cols);
-            for r in r0..r1 {
-                let srow = &src[r * n_cols..r * n_cols + c1];
-                for (c, &val) in srow[c0..c1].iter().enumerate() {
-                    dst[(c0 + c) * n_rows + r] = val;
+    let len = n_rows
+        .checked_mul(n_cols)
+        .expect("matrix dimensions overflow");
+    assert_eq!(src.len(), len, "transpose_blocked input length mismatch");
+    if len == 0 {
+        return Vec::new();
+    }
+
+    let mut dst = Vec::<f64>::with_capacity(len);
+    let out = dst.as_mut_ptr();
+
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: `src.len() == len == n_rows * n_cols` and `dst` has capacity `len`;
+    // every element `(r, c)` in `0..n_rows x 0..n_cols` is written once before `set_len`.
+    unsafe {
+        use core::arch::aarch64::*;
+        const BLOCK: usize = 64;
+
+        #[inline(always)]
+        unsafe fn transpose4x8(
+            src: *const f64,
+            out: *mut f64,
+            n_rows: usize,
+            n_cols: usize,
+            r: usize,
+            c: usize,
+        ) {
+            // SAFETY: caller guarantees `r + 4 <= n_rows` and `c + 8 <= n_cols`.
+            unsafe {
+                let s0 = src.add(r * n_cols + c);
+                let s1 = s0.add(n_cols);
+                let s2 = s1.add(n_cols);
+                let s3 = s2.add(n_cols);
+                let a0 = vld1q_f64(s0);
+                let a1 = vld1q_f64(s1);
+                let a2 = vld1q_f64(s2);
+                let a3 = vld1q_f64(s3);
+                let b0 = vld1q_f64(s0.add(2));
+                let b1 = vld1q_f64(s1.add(2));
+                let b2 = vld1q_f64(s2.add(2));
+                let b3 = vld1q_f64(s3.add(2));
+                let e0 = vld1q_f64(s0.add(4));
+                let e1 = vld1q_f64(s1.add(4));
+                let e2 = vld1q_f64(s2.add(4));
+                let e3 = vld1q_f64(s3.add(4));
+                let f0 = vld1q_f64(s0.add(6));
+                let f1 = vld1q_f64(s1.add(6));
+                let f2 = vld1q_f64(s2.add(6));
+                let f3 = vld1q_f64(s3.add(6));
+                let d0 = out.add(c * n_rows + r);
+                let d1 = d0.add(n_rows);
+                let d2 = d1.add(n_rows);
+                let d3 = d2.add(n_rows);
+                let d4 = d3.add(n_rows);
+                let d5 = d4.add(n_rows);
+                let d6 = d5.add(n_rows);
+                let d7 = d6.add(n_rows);
+                vst1q_f64(d0, vzip1q_f64(a0, a1));
+                vst1q_f64(d0.add(2), vzip1q_f64(a2, a3));
+                vst1q_f64(d1, vzip2q_f64(a0, a1));
+                vst1q_f64(d1.add(2), vzip2q_f64(a2, a3));
+                vst1q_f64(d2, vzip1q_f64(b0, b1));
+                vst1q_f64(d2.add(2), vzip1q_f64(b2, b3));
+                vst1q_f64(d3, vzip2q_f64(b0, b1));
+                vst1q_f64(d3.add(2), vzip2q_f64(b2, b3));
+                vst1q_f64(d4, vzip1q_f64(e0, e1));
+                vst1q_f64(d4.add(2), vzip1q_f64(e2, e3));
+                vst1q_f64(d5, vzip2q_f64(e0, e1));
+                vst1q_f64(d5.add(2), vzip2q_f64(e2, e3));
+                vst1q_f64(d6, vzip1q_f64(f0, f1));
+                vst1q_f64(d6.add(2), vzip1q_f64(f2, f3));
+                vst1q_f64(d7, vzip2q_f64(f0, f1));
+                vst1q_f64(d7.add(2), vzip2q_f64(f2, f3));
+            }
+        }
+
+        let full_rows = n_rows & !3usize;
+        let full_cols = n_cols & !3usize;
+        let mut cb = 0usize;
+        while cb < full_cols {
+            let c_end = cb.saturating_add(BLOCK).min(full_cols);
+            let mut rb = 0usize;
+            while rb < full_rows {
+                let r_end = rb.saturating_add(BLOCK).min(full_rows);
+                let mut c = cb;
+                while c + 8 <= c_end {
+                    let mut r = rb;
+                    while r < r_end {
+                        transpose4x8(src.as_ptr(), out, n_rows, n_cols, r, c);
+                        r += 4;
+                    }
+                    c += 8;
+                }
+                while c < c_end {
+                    let mut r = rb;
+                    while r < r_end {
+                        let s0 = src.as_ptr().add(r * n_cols + c);
+                        let s1 = s0.add(n_cols);
+                        let s2 = s1.add(n_cols);
+                        let s3 = s2.add(n_cols);
+                        let a0 = vld1q_f64(s0);
+                        let a1 = vld1q_f64(s1);
+                        let a2 = vld1q_f64(s2);
+                        let a3 = vld1q_f64(s3);
+                        let b0 = vld1q_f64(s0.add(2));
+                        let b1 = vld1q_f64(s1.add(2));
+                        let b2 = vld1q_f64(s2.add(2));
+                        let b3 = vld1q_f64(s3.add(2));
+                        let d0 = out.add(c * n_rows + r);
+                        let d1 = d0.add(n_rows);
+                        let d2 = d1.add(n_rows);
+                        let d3 = d2.add(n_rows);
+                        vst1q_f64(d0, vzip1q_f64(a0, a1));
+                        vst1q_f64(d0.add(2), vzip1q_f64(a2, a3));
+                        vst1q_f64(d1, vzip2q_f64(a0, a1));
+                        vst1q_f64(d1.add(2), vzip2q_f64(a2, a3));
+                        vst1q_f64(d2, vzip1q_f64(b0, b1));
+                        vst1q_f64(d2.add(2), vzip1q_f64(b2, b3));
+                        vst1q_f64(d3, vzip2q_f64(b0, b1));
+                        vst1q_f64(d3.add(2), vzip2q_f64(b2, b3));
+                        r += 4;
+                    }
+                    c += 4;
+                }
+                rb = r_end;
+            }
+            cb = c_end;
+        }
+        for r in 0..full_rows {
+            for c in full_cols..n_cols {
+                *out.add(c * n_rows + r) = *src.as_ptr().add(r * n_cols + c);
+            }
+        }
+        for r in full_rows..n_rows {
+            for c in 0..n_cols {
+                *out.add(c * n_rows + r) = *src.as_ptr().add(r * n_cols + c);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for r in 0..n_rows {
+            for c in 0..n_cols {
+                // SAFETY: `r < n_rows`, `c < n_cols`, and `src.len() == len`.
+                unsafe {
+                    *out.add(c * n_rows + r) = *src.as_ptr().add(r * n_cols + c);
                 }
             }
-            c0 = c1;
         }
-        r0 = r1;
+    }
+
+    // SAFETY: all `len` elements are initialized above.
+    unsafe {
+        dst.set_len(len);
     }
     dst
 }

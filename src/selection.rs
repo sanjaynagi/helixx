@@ -30,40 +30,255 @@ fn validate_matrix(data: &[i8], n_variants: usize, n_cols: usize) -> Result<()> 
     Ok(())
 }
 
-/// Cache-blocked `(32x32)` transpose from `(n_variants, n_cols)` to `(n_cols, n_variants)`.
-/// Parallelises across output column strips when `parallel` is enabled and the matrix is large.
+/// Cache-blocked transpose from `(n_variants, n_cols)` to `(n_cols, n_variants)`.
+///
+/// Uses a NEON `16x16` / `8x8` panel transpose kernel on `aarch64` (discovered with
+/// `ideavolve`, task `selection_transpose`, 13.79x holdout) and preserves `rayon`
+/// strip parallelism when `parallel` is enabled for large matrices.
 fn transpose(data: &[i8], n_variants: usize, n_cols: usize) -> Vec<u8> {
-    let mut out = vec![0u8; n_variants * n_cols];
-    const T: usize = 32;
-    let fill_strip = |c0: usize, strip: &mut [u8]| {
-        let strip_cols = strip.len() / n_variants;
-        let mut r0 = 0usize;
-        while r0 < n_variants {
-            let r1 = (r0 + T).min(n_variants);
-            for r in r0..r1 {
-                let row = &data[r * n_cols + c0..r * n_cols + c0 + strip_cols];
-                for (lc, &val) in row.iter().enumerate() {
-                    strip[lc * n_variants + r] = val as u8;
-                }
-            }
-            r0 = r1;
-        }
-    };
     if n_variants == 0 || n_cols == 0 {
-        return out;
+        return Vec::new();
     }
+    let len = n_variants
+        .checked_mul(n_cols)
+        .expect("transpose dimensions overflow");
+    assert!(data.len() >= len, "transpose input slice too short");
+
     #[cfg(feature = "parallel")]
-    if n_variants.saturating_mul(n_cols) >= 65_536 && n_cols >= T {
+    if len >= 65_536 && n_cols >= 32 {
         use rayon::prelude::*;
+        const T: usize = 32;
+        let mut out = vec![0u8; len];
         out.par_chunks_mut(T * n_variants)
             .enumerate()
-            .for_each(|(si, strip)| fill_strip(si * T, strip));
+            .for_each(|(si, strip)| {
+                let c0 = si * T;
+                let strip_cols = strip.len() / n_variants;
+                let mut r0 = 0usize;
+                while r0 < n_variants {
+                    let r1 = (r0 + T).min(n_variants);
+                    for r in r0..r1 {
+                        let row = &data[r * n_cols + c0..r * n_cols + c0 + strip_cols];
+                        for (lc, &val) in row.iter().enumerate() {
+                            strip[lc * n_variants + r] = val as u8;
+                        }
+                    }
+                    r0 = r1;
+                }
+            });
         return out;
     }
-    for (si, strip) in out.chunks_mut(T * n_variants).enumerate() {
-        fill_strip(si * T, strip);
+
+    let mut uninit = Vec::<std::mem::MaybeUninit<u8>>::with_capacity(len);
+    // SAFETY: every element in `0..len` is written below before returning.
+    unsafe {
+        uninit.set_len(len);
     }
-    out
+    let out = uninit.as_mut_ptr().cast::<u8>();
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        const PANEL_ROWS: usize = 256;
+        const PANEL_COLS: usize = 4096;
+
+        #[inline]
+        unsafe fn transpose_16x16(
+            src: *const i8,
+            dst: *mut u8,
+            src_stride: usize,
+            dst_stride: usize,
+        ) {
+            // SAFETY: caller guarantees the 16x16 tile is in bounds for `src` and `dst`.
+            unsafe {
+                let zero = vdupq_n_u8(0);
+                let mut a = [zero; 16];
+                let mut t = [zero; 16];
+                let mut u = [zero; 16];
+                let mut v = [zero; 16];
+                let mut w = [zero; 16];
+                for (i, ai) in a.iter_mut().enumerate() {
+                    *ai = vld1q_u8(src.add(i * src_stride).cast::<u8>());
+                }
+                for p in 0..8 {
+                    t[2 * p] = vtrn1q_u8(a[2 * p], a[2 * p + 1]);
+                    t[2 * p + 1] = vtrn2q_u8(a[2 * p], a[2 * p + 1]);
+                }
+                for p in 0..4 {
+                    let x0 = vreinterpretq_u16_u8(t[4 * p]);
+                    let x1 = vreinterpretq_u16_u8(t[4 * p + 2]);
+                    let y0 = vreinterpretq_u16_u8(t[4 * p + 1]);
+                    let y1 = vreinterpretq_u16_u8(t[4 * p + 3]);
+                    u[4 * p] = vreinterpretq_u8_u16(vtrn1q_u16(x0, x1));
+                    u[4 * p + 2] = vreinterpretq_u8_u16(vtrn2q_u16(x0, x1));
+                    u[4 * p + 1] = vreinterpretq_u8_u16(vtrn1q_u16(y0, y1));
+                    u[4 * p + 3] = vreinterpretq_u8_u16(vtrn2q_u16(y0, y1));
+                }
+                for p in 0..2 {
+                    for k in 0..4 {
+                        let x0 = vreinterpretq_u32_u8(u[8 * p + k]);
+                        let x1 = vreinterpretq_u32_u8(u[8 * p + 4 + k]);
+                        v[8 * p + k] = vreinterpretq_u8_u32(vtrn1q_u32(x0, x1));
+                        v[8 * p + 4 + k] = vreinterpretq_u8_u32(vtrn2q_u32(x0, x1));
+                    }
+                }
+                for k in 0..8 {
+                    let x0 = vreinterpretq_u64_u8(v[k]);
+                    let x1 = vreinterpretq_u64_u8(v[8 + k]);
+                    w[k] = vreinterpretq_u8_u64(vtrn1q_u64(x0, x1));
+                    w[8 + k] = vreinterpretq_u8_u64(vtrn2q_u64(x0, x1));
+                }
+                for (c, wc) in w.iter().enumerate() {
+                    vst1q_u8(dst.add(c * dst_stride), *wc);
+                }
+            }
+        }
+
+        #[inline]
+        unsafe fn transpose_8x8(
+            src: *const i8,
+            dst: *mut u8,
+            src_stride: usize,
+            dst_stride: usize,
+        ) {
+            // SAFETY: caller guarantees the 8x8 tile is in bounds for `src` and `dst`.
+            unsafe {
+                let a0 = vld1_u8(src.cast::<u8>());
+                let a1 = vld1_u8(src.add(src_stride).cast::<u8>());
+                let a2 = vld1_u8(src.add(2 * src_stride).cast::<u8>());
+                let a3 = vld1_u8(src.add(3 * src_stride).cast::<u8>());
+                let a4 = vld1_u8(src.add(4 * src_stride).cast::<u8>());
+                let a5 = vld1_u8(src.add(5 * src_stride).cast::<u8>());
+                let a6 = vld1_u8(src.add(6 * src_stride).cast::<u8>());
+                let a7 = vld1_u8(src.add(7 * src_stride).cast::<u8>());
+                let b01 = vtrn_u8(a0, a1);
+                let b23 = vtrn_u8(a2, a3);
+                let b45 = vtrn_u8(a4, a5);
+                let b67 = vtrn_u8(a6, a7);
+                let c0 = vtrn_u16(vreinterpret_u16_u8(b01.0), vreinterpret_u16_u8(b23.0));
+                let c1 = vtrn_u16(vreinterpret_u16_u8(b01.1), vreinterpret_u16_u8(b23.1));
+                let c2 = vtrn_u16(vreinterpret_u16_u8(b45.0), vreinterpret_u16_u8(b67.0));
+                let c3 = vtrn_u16(vreinterpret_u16_u8(b45.1), vreinterpret_u16_u8(b67.1));
+                let d0 = vtrn_u32(vreinterpret_u32_u16(c0.0), vreinterpret_u32_u16(c2.0));
+                let d1 = vtrn_u32(vreinterpret_u32_u16(c0.1), vreinterpret_u32_u16(c2.1));
+                let d2 = vtrn_u32(vreinterpret_u32_u16(c1.0), vreinterpret_u32_u16(c3.0));
+                let d3 = vtrn_u32(vreinterpret_u32_u16(c1.1), vreinterpret_u32_u16(c3.1));
+                vst1_u8(dst, vreinterpret_u8_u32(d0.0));
+                vst1_u8(dst.add(dst_stride), vreinterpret_u8_u32(d2.0));
+                vst1_u8(dst.add(2 * dst_stride), vreinterpret_u8_u32(d1.0));
+                vst1_u8(dst.add(3 * dst_stride), vreinterpret_u8_u32(d3.0));
+                vst1_u8(dst.add(4 * dst_stride), vreinterpret_u8_u32(d0.1));
+                vst1_u8(dst.add(5 * dst_stride), vreinterpret_u8_u32(d2.1));
+                vst1_u8(dst.add(6 * dst_stride), vreinterpret_u8_u32(d1.1));
+                vst1_u8(dst.add(7 * dst_stride), vreinterpret_u8_u32(d3.1));
+            }
+        }
+
+        let full_rows_16 = n_variants & !15;
+        let full_cols_16 = n_cols & !15;
+        let full_rows_8 = n_variants & !7;
+        let full_cols_8 = n_cols & !7;
+
+        let mut cp = 0usize;
+        while cp < full_cols_16 {
+            let c_end = (cp + PANEL_COLS).min(full_cols_16);
+            let mut rp = 0usize;
+            while rp < full_rows_16 {
+                let r_end = (rp + PANEL_ROWS).min(full_rows_16);
+                let mut c0 = cp;
+                while c0 < c_end {
+                    let mut r0 = rp;
+                    while r0 < r_end {
+                        // SAFETY: `r0 + 16 <= n_variants` and `c0 + 16 <= n_cols`.
+                        unsafe {
+                            transpose_16x16(
+                                data.as_ptr().add(r0 * n_cols + c0),
+                                out.add(c0 * n_variants + r0),
+                                n_cols,
+                                n_variants,
+                            );
+                        }
+                        r0 += 16;
+                    }
+                    c0 += 16;
+                }
+                rp = r_end;
+            }
+            cp = c_end;
+        }
+        let mut r = full_rows_16;
+        while r < full_rows_8 {
+            let mut c = 0usize;
+            while c < full_cols_8 {
+                // SAFETY: `r + 8 <= n_variants` and `c + 8 <= n_cols`.
+                unsafe {
+                    transpose_8x8(
+                        data.as_ptr().add(r * n_cols + c),
+                        out.add(c * n_variants + r),
+                        n_cols,
+                        n_variants,
+                    );
+                }
+                c += 8;
+            }
+            r += 8;
+        }
+        let mut c = full_cols_16;
+        while c < full_cols_8 {
+            let mut r = 0usize;
+            while r < full_rows_16 {
+                // SAFETY: `r + 8 <= n_variants` and `c + 8 <= n_cols`.
+                unsafe {
+                    transpose_8x8(
+                        data.as_ptr().add(r * n_cols + c),
+                        out.add(c * n_variants + r),
+                        n_cols,
+                        n_variants,
+                    );
+                }
+                r += 8;
+            }
+            c += 8;
+        }
+        for r in full_rows_8..n_variants {
+            for c in 0..n_cols {
+                // SAFETY: `r < n_variants` and `c < n_cols`.
+                unsafe {
+                    *out.add(c * n_variants + r) = *data.as_ptr().add(r * n_cols + c) as u8;
+                }
+            }
+        }
+        for c in full_cols_8..n_cols {
+            for r in 0..full_rows_8 {
+                // SAFETY: `r < n_variants` and `c < n_cols`.
+                unsafe {
+                    *out.add(c * n_variants + r) = *data.as_ptr().add(r * n_cols + c) as u8;
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for r in 0..n_variants {
+            for c in 0..n_cols {
+                // SAFETY: `r < n_variants` and `c < n_cols`.
+                unsafe {
+                    *out.add(c * n_variants + r) = *data.as_ptr().add(r * n_cols + c) as u8;
+                }
+            }
+        }
+    }
+
+    let uninit = std::mem::ManuallyDrop::new(uninit);
+    // SAFETY: all `len` bytes are initialized and layout matches `MaybeUninit<u8>`.
+    unsafe {
+        Vec::from_raw_parts(
+            uninit.as_ptr().cast::<u8>() as *mut u8,
+            len,
+            uninit.capacity(),
+        )
+    }
 }
 
 /// Cache-blocked `(32x32)` transpose returning `None` if any element is negative (`< 0`).

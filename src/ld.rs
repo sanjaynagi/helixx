@@ -11,45 +11,200 @@ fn validate_dosages(dosages: &[i8], n_variants: usize, n_samples: usize) -> Resu
     Ok(())
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn summarize_complete_row(row: &[i8]) -> Option<(i64, i64)> {
+    use core::arch::aarch64::{
+        vaddlvq_s8, vaddlvq_s16, vget_high_s8, vget_low_s8, vld1q_s8, vminvq_s8, vmull_s8,
+    };
+    const BLOCK: usize = 256;
+    let mut sum = 0i64;
+    let mut sum_squares = 0i64;
+    let vector_end = row.len() & !15;
+    let ptr = row.as_ptr();
+    let mut j = 0usize;
+    while j < vector_end {
+        let block_end = j.saturating_add(BLOCK).min(vector_end);
+        while j < block_end {
+            // SAFETY: `j + 16 <= vector_end <= row.len()`. After `vminvq_s8 < 0` check,
+            // every lane is in `0..=127`, so `vmull_s8` yields `<= 16_129 <= i16::MAX`.
+            unsafe {
+                let values = vld1q_s8(ptr.add(j));
+                if vminvq_s8(values) < 0 {
+                    return None;
+                }
+                sum += i64::from(vaddlvq_s8(values));
+                let low = vget_low_s8(values);
+                let high = vget_high_s8(values);
+                sum_squares += i64::from(vaddlvq_s16(vmull_s8(low, low)));
+                sum_squares += i64::from(vaddlvq_s16(vmull_s8(high, high)));
+            }
+            j += 16;
+        }
+    }
+    while j < row.len() {
+        let x = row[j];
+        if x < 0 {
+            return None;
+        }
+        let value = i64::from(x);
+        sum += value;
+        sum_squares += value * value;
+        j += 1;
+    }
+    Some((sum, sum_squares))
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn normalize_row_neon(row: &[i8], dst: &mut [f64], mean: f64, inv_norm: f64) {
+    use core::arch::aarch64::{
+        vcvtq_f64_s64, vdupq_n_f64, vfmaq_f64, vget_high_s8, vget_high_s16, vget_high_s32,
+        vget_low_s8, vget_low_s16, vget_low_s32, vld1q_s8, vmovl_s8, vmovl_s16, vmovl_s32,
+        vst1q_f64,
+    };
+    assert!(dst.len() >= row.len(), "normalize dst slice too short");
+    // SAFETY: pure NEON register initialization.
+    let (inv_v, offset_v) = unsafe { (vdupq_n_f64(inv_norm), vdupq_n_f64(-mean * inv_norm)) };
+    let vector_end = row.len() & !15;
+    let src = row.as_ptr();
+    let out = dst.as_mut_ptr();
+    let mut j = 0usize;
+    while j < vector_end {
+        // SAFETY: `j + 16 <= vector_end <= row.len() <= dst.len()`.
+        unsafe {
+            let values = vld1q_s8(src.add(j));
+            let lo16 = vmovl_s8(vget_low_s8(values));
+            let hi16 = vmovl_s8(vget_high_s8(values));
+            let a = vmovl_s16(vget_low_s16(lo16));
+            let b = vmovl_s16(vget_high_s16(lo16));
+            let c = vmovl_s16(vget_low_s16(hi16));
+            let d = vmovl_s16(vget_high_s16(hi16));
+            vst1q_f64(
+                out.add(j),
+                vfmaq_f64(offset_v, vcvtq_f64_s64(vmovl_s32(vget_low_s32(a))), inv_v),
+            );
+            vst1q_f64(
+                out.add(j + 2),
+                vfmaq_f64(offset_v, vcvtq_f64_s64(vmovl_s32(vget_high_s32(a))), inv_v),
+            );
+            vst1q_f64(
+                out.add(j + 4),
+                vfmaq_f64(offset_v, vcvtq_f64_s64(vmovl_s32(vget_low_s32(b))), inv_v),
+            );
+            vst1q_f64(
+                out.add(j + 6),
+                vfmaq_f64(offset_v, vcvtq_f64_s64(vmovl_s32(vget_high_s32(b))), inv_v),
+            );
+            vst1q_f64(
+                out.add(j + 8),
+                vfmaq_f64(offset_v, vcvtq_f64_s64(vmovl_s32(vget_low_s32(c))), inv_v),
+            );
+            vst1q_f64(
+                out.add(j + 10),
+                vfmaq_f64(offset_v, vcvtq_f64_s64(vmovl_s32(vget_high_s32(c))), inv_v),
+            );
+            vst1q_f64(
+                out.add(j + 12),
+                vfmaq_f64(offset_v, vcvtq_f64_s64(vmovl_s32(vget_low_s32(d))), inv_v),
+            );
+            vst1q_f64(
+                out.add(j + 14),
+                vfmaq_f64(offset_v, vcvtq_f64_s64(vmovl_s32(vget_high_s32(d))), inv_v),
+            );
+        }
+        j += 16;
+    }
+    while j < row.len() {
+        dst[j] = (row[j] as f64 - mean) * inv_norm;
+        j += 1;
+    }
+}
+
 /// Pre-center and L2-normalize complete rows so pairwise correlations reduce to dot products.
+///
+/// Uses a single-pass NEON summarize + normalize kernel on `aarch64` (discovered with
+/// `ideavolve`, task `ld_normalize_complete_rows`, 7.25x holdout).
 fn normalize_complete_rows(
     dosages: &[i8],
     n_variants: usize,
     n_samples: usize,
 ) -> (Vec<bool>, Vec<f64>, Vec<bool>) {
-    let complete: Vec<bool> = dosages
-        .chunks_exact(n_samples)
-        .map(|row| row.iter().all(|&x| x >= 0))
-        .collect();
-    let mut normalized = vec![0.0f64; n_variants * n_samples];
-    let mut valid_norm = vec![false; n_variants];
-    let inv_n = if n_samples > 0 {
-        1.0 / (n_samples as f64)
-    } else {
-        0.0
-    };
-    for i in 0..n_variants {
-        if !complete[i] || n_samples < 2 {
-            continue;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let output_len = n_variants * n_samples;
+        assert!(dosages.len() >= output_len, "dosages slice too short");
+        let mut complete = vec![false; n_variants];
+        let mut normalized = vec![0.0f64; output_len];
+        let mut valid_norm = vec![false; n_variants];
+        if n_samples == 0 {
+            complete.fill(true);
+            return (complete, normalized, valid_norm);
         }
-        let src = &dosages[i * n_samples..(i + 1) * n_samples];
-        let dst = &mut normalized[i * n_samples..(i + 1) * n_samples];
-        let mean: f64 = src.iter().map(|&x| x as f64).sum::<f64>() * inv_n;
-        let mut ss = 0.0f64;
-        for (d, &x) in dst.iter_mut().zip(src) {
-            let v = x as f64 - mean;
-            *d = v;
-            ss += v * v;
-        }
-        if ss > 0.0 {
-            let inv_norm = 1.0 / ss.sqrt();
-            for d in dst.iter_mut() {
-                *d *= inv_norm;
+        let n = n_samples as f64;
+        for i in 0..n_variants {
+            let start = i * n_samples;
+            let row = &dosages[start..start + n_samples];
+            let Some((sum, sum_squares)) = summarize_complete_row(row) else {
+                continue;
+            };
+            complete[i] = true;
+            if n_samples < 2 {
+                continue;
             }
-            valid_norm[i] = true;
+            let sum_f = sum as f64;
+            let mean = sum_f / n;
+            let ss = sum_squares as f64 - (sum_f * sum_f) / n;
+            if ss > 0.0 {
+                let inv_norm = 1.0 / ss.sqrt();
+                normalize_row_neon(
+                    row,
+                    &mut normalized[start..start + n_samples],
+                    mean,
+                    inv_norm,
+                );
+                valid_norm[i] = true;
+            }
         }
+        (complete, normalized, valid_norm)
     }
-    (complete, normalized, valid_norm)
+
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let complete: Vec<bool> = dosages
+            .chunks_exact(n_samples)
+            .map(|row| row.iter().all(|&x| x >= 0))
+            .collect();
+        let mut normalized = vec![0.0f64; n_variants * n_samples];
+        let mut valid_norm = vec![false; n_variants];
+        let inv_n = if n_samples > 0 {
+            1.0 / (n_samples as f64)
+        } else {
+            0.0
+        };
+        for i in 0..n_variants {
+            if !complete[i] || n_samples < 2 {
+                continue;
+            }
+            let src = &dosages[i * n_samples..(i + 1) * n_samples];
+            let dst = &mut normalized[i * n_samples..(i + 1) * n_samples];
+            let mean: f64 = src.iter().map(|&x| x as f64).sum::<f64>() * inv_n;
+            let mut ss = 0.0f64;
+            for (d, &x) in dst.iter_mut().zip(src) {
+                let v = x as f64 - mean;
+                *d = v;
+                ss += v * v;
+            }
+            if ss > 0.0 {
+                let inv_norm = 1.0 / ss.sqrt();
+                for d in dst.iter_mut() {
+                    *d *= inv_norm;
+                }
+                valid_norm[i] = true;
+            }
+        }
+        (complete, normalized, valid_norm)
+    }
 }
 
 #[inline]

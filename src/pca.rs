@@ -239,47 +239,304 @@ fn dlarfg(x: &[f64], v_out: &mut [f64], l: usize) -> (f64, f64) {
     ((beta - alpha) / beta, beta)
 }
 
+/// Symmetric lower-triangular matrix-vector product `w[..l] = A[..l, ..l] * v[..l]`.
+///
+/// Uses an 8-row unrolled NEON `vfmaq_f64` kernel on `aarch64`
+/// (discovered with `ideavolve`, task `pca_symmv_lower_4`, 1.86x holdout).
 #[inline]
 fn symmv_lower_4(a: &[f64], m: usize, v: &[f64], w: &mut [f64], l: usize) {
+    assert!(
+        l <= m && a.len() >= l * m && v.len() >= l && w.len() >= l,
+        "symmv_lower_4 slice bounds"
+    );
     w[..l].fill(0.0);
-    let mut r = 0usize;
-    while r + 3 < l {
-        let row0 = &a[r * m..r * m + r + 1];
-        let row1 = &a[(r + 1) * m..(r + 1) * m + r + 2];
-        let row2 = &a[(r + 2) * m..(r + 2) * m + r + 3];
-        let row3 = &a[(r + 3) * m..(r + 3) * m + r + 4];
-        let (v0, v1, v2, v3) = (v[r], v[r + 1], v[r + 2], v[r + 3]);
-        let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
-        for c in 0..r {
-            let (a0, a1, a2, a3) = (row0[c], row1[c], row2[c], row3[c]);
-            let vc = v[c];
-            s0 += a0 * vc;
-            s1 += a1 * vc;
-            s2 += a2 * vc;
-            s3 += a3 * vc;
-            w[c] += (a0 * v0 + a1 * v1) + (a2 * v2 + a3 * v3);
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{
+            vaddq_f64, vdupq_n_f64, vfmaq_f64, vgetq_lane_f64, vld1q_f64, vmulq_f64, vst1q_f64,
+        };
+        let ap = a.as_ptr();
+        let vp = v.as_ptr();
+        let wp = w.as_mut_ptr();
+        let mut r = 0usize;
+        while r + 7 < l {
+            // SAFETY: `assert!` above guarantees all accesses in rows `r..r+8`, cols `0..=r+7`
+            // are strictly inside `a`, `v`, and `w`.
+            unsafe {
+                let p0 = ap.add(r * m);
+                let p1 = ap.add((r + 1) * m);
+                let p2 = ap.add((r + 2) * m);
+                let p3 = ap.add((r + 3) * m);
+                let p4 = ap.add((r + 4) * m);
+                let p5 = ap.add((r + 5) * m);
+                let p6 = ap.add((r + 6) * m);
+                let p7 = ap.add((r + 7) * m);
+                let (v0, v1, v2, v3, v4, v5, v6, v7) = (
+                    *vp.add(r),
+                    *vp.add(r + 1),
+                    *vp.add(r + 2),
+                    *vp.add(r + 3),
+                    *vp.add(r + 4),
+                    *vp.add(r + 5),
+                    *vp.add(r + 6),
+                    *vp.add(r + 7),
+                );
+                let (d0, d1, d2, d3, d4, d5, d6, d7) = (
+                    vdupq_n_f64(v0),
+                    vdupq_n_f64(v1),
+                    vdupq_n_f64(v2),
+                    vdupq_n_f64(v3),
+                    vdupq_n_f64(v4),
+                    vdupq_n_f64(v5),
+                    vdupq_n_f64(v6),
+                    vdupq_n_f64(v7),
+                );
+                let (mut s0, mut s1, mut s2, mut s3, mut s4, mut s5, mut s6, mut s7) = (
+                    vdupq_n_f64(0.0),
+                    vdupq_n_f64(0.0),
+                    vdupq_n_f64(0.0),
+                    vdupq_n_f64(0.0),
+                    vdupq_n_f64(0.0),
+                    vdupq_n_f64(0.0),
+                    vdupq_n_f64(0.0),
+                    vdupq_n_f64(0.0),
+                );
+                let mut c = 0usize;
+                while c + 1 < r {
+                    let x0 = vld1q_f64(p0.add(c));
+                    let x1 = vld1q_f64(p1.add(c));
+                    let x2 = vld1q_f64(p2.add(c));
+                    let x3 = vld1q_f64(p3.add(c));
+                    let x4 = vld1q_f64(p4.add(c));
+                    let x5 = vld1q_f64(p5.add(c));
+                    let x6 = vld1q_f64(p6.add(c));
+                    let x7 = vld1q_f64(p7.add(c));
+                    let vc = vld1q_f64(vp.add(c));
+                    s0 = vfmaq_f64(s0, x0, vc);
+                    s1 = vfmaq_f64(s1, x1, vc);
+                    s2 = vfmaq_f64(s2, x2, vc);
+                    s3 = vfmaq_f64(s3, x3, vc);
+                    s4 = vfmaq_f64(s4, x4, vc);
+                    s5 = vfmaq_f64(s5, x5, vc);
+                    s6 = vfmaq_f64(s6, x6, vc);
+                    s7 = vfmaq_f64(s7, x7, vc);
+                    let mut upd0 = vmulq_f64(x0, d0);
+                    upd0 = vfmaq_f64(upd0, x1, d1);
+                    upd0 = vfmaq_f64(upd0, x2, d2);
+                    upd0 = vfmaq_f64(upd0, x3, d3);
+                    let mut upd1 = vmulq_f64(x4, d4);
+                    upd1 = vfmaq_f64(upd1, x5, d5);
+                    upd1 = vfmaq_f64(upd1, x6, d6);
+                    upd1 = vfmaq_f64(upd1, x7, d7);
+                    vst1q_f64(
+                        wp.add(c),
+                        vaddq_f64(vld1q_f64(wp.add(c)), vaddq_f64(upd0, upd1)),
+                    );
+                    c += 2;
+                }
+                let mut q0 = vgetq_lane_f64::<0>(s0) + vgetq_lane_f64::<1>(s0);
+                let mut q1 = vgetq_lane_f64::<0>(s1) + vgetq_lane_f64::<1>(s1);
+                let mut q2 = vgetq_lane_f64::<0>(s2) + vgetq_lane_f64::<1>(s2);
+                let mut q3 = vgetq_lane_f64::<0>(s3) + vgetq_lane_f64::<1>(s3);
+                let mut q4 = vgetq_lane_f64::<0>(s4) + vgetq_lane_f64::<1>(s4);
+                let mut q5 = vgetq_lane_f64::<0>(s5) + vgetq_lane_f64::<1>(s5);
+                let mut q6 = vgetq_lane_f64::<0>(s6) + vgetq_lane_f64::<1>(s6);
+                let mut q7 = vgetq_lane_f64::<0>(s7) + vgetq_lane_f64::<1>(s7);
+                if c < r {
+                    let vc = *vp.add(c);
+                    let (x0, x1, x2, x3, x4, x5, x6, x7) = (
+                        *p0.add(c),
+                        *p1.add(c),
+                        *p2.add(c),
+                        *p3.add(c),
+                        *p4.add(c),
+                        *p5.add(c),
+                        *p6.add(c),
+                        *p7.add(c),
+                    );
+                    q0 += x0 * vc;
+                    q1 += x1 * vc;
+                    q2 += x2 * vc;
+                    q3 += x3 * vc;
+                    q4 += x4 * vc;
+                    q5 += x5 * vc;
+                    q6 += x6 * vc;
+                    q7 += x7 * vc;
+                    *wp.add(c) += (((((x0 * v0 + x1 * v1) + x2 * v2) + x3 * v3) + x4 * v4)
+                        + x5 * v5)
+                        + x6 * v6
+                        + x7 * v7;
+                }
+                let a00 = *p0.add(r);
+                let (a10, a11) = (*p1.add(r), *p1.add(r + 1));
+                let (a20, a21, a22) = (*p2.add(r), *p2.add(r + 1), *p2.add(r + 2));
+                let (a30, a31, a32, a33) =
+                    (*p3.add(r), *p3.add(r + 1), *p3.add(r + 2), *p3.add(r + 3));
+                let (a40, a41, a42, a43, a44) = (
+                    *p4.add(r),
+                    *p4.add(r + 1),
+                    *p4.add(r + 2),
+                    *p4.add(r + 3),
+                    *p4.add(r + 4),
+                );
+                let (a50, a51, a52, a53, a54, a55) = (
+                    *p5.add(r),
+                    *p5.add(r + 1),
+                    *p5.add(r + 2),
+                    *p5.add(r + 3),
+                    *p5.add(r + 4),
+                    *p5.add(r + 5),
+                );
+                let (a60, a61, a62, a63, a64, a65, a66) = (
+                    *p6.add(r),
+                    *p6.add(r + 1),
+                    *p6.add(r + 2),
+                    *p6.add(r + 3),
+                    *p6.add(r + 4),
+                    *p6.add(r + 5),
+                    *p6.add(r + 6),
+                );
+                let (a70, a71, a72, a73, a74, a75, a76, a77) = (
+                    *p7.add(r),
+                    *p7.add(r + 1),
+                    *p7.add(r + 2),
+                    *p7.add(r + 3),
+                    *p7.add(r + 4),
+                    *p7.add(r + 5),
+                    *p7.add(r + 6),
+                    *p7.add(r + 7),
+                );
+                *wp.add(r) += q0
+                    + a00 * v0
+                    + a10 * v1
+                    + a20 * v2
+                    + a30 * v3
+                    + a40 * v4
+                    + a50 * v5
+                    + a60 * v6
+                    + a70 * v7;
+                *wp.add(r + 1) += q1
+                    + a10 * v0
+                    + a11 * v1
+                    + a21 * v2
+                    + a31 * v3
+                    + a41 * v4
+                    + a51 * v5
+                    + a61 * v6
+                    + a71 * v7;
+                *wp.add(r + 2) += q2
+                    + a20 * v0
+                    + a21 * v1
+                    + a22 * v2
+                    + a32 * v3
+                    + a42 * v4
+                    + a52 * v5
+                    + a62 * v6
+                    + a72 * v7;
+                *wp.add(r + 3) += q3
+                    + a30 * v0
+                    + a31 * v1
+                    + a32 * v2
+                    + a33 * v3
+                    + a43 * v4
+                    + a53 * v5
+                    + a63 * v6
+                    + a73 * v7;
+                *wp.add(r + 4) += q4
+                    + a40 * v0
+                    + a41 * v1
+                    + a42 * v2
+                    + a43 * v3
+                    + a44 * v4
+                    + a54 * v5
+                    + a64 * v6
+                    + a74 * v7;
+                *wp.add(r + 5) += q5
+                    + a50 * v0
+                    + a51 * v1
+                    + a52 * v2
+                    + a53 * v3
+                    + a54 * v4
+                    + a55 * v5
+                    + a65 * v6
+                    + a75 * v7;
+                *wp.add(r + 6) += q6
+                    + a60 * v0
+                    + a61 * v1
+                    + a62 * v2
+                    + a63 * v3
+                    + a64 * v4
+                    + a65 * v5
+                    + a66 * v6
+                    + a76 * v7;
+                *wp.add(r + 7) += q7
+                    + a70 * v0
+                    + a71 * v1
+                    + a72 * v2
+                    + a73 * v3
+                    + a74 * v4
+                    + a75 * v5
+                    + a76 * v6
+                    + a77 * v7;
+            }
+            r += 8;
         }
-        let a00 = row0[r];
-        let (a10, a11) = (row1[r], row1[r + 1]);
-        let (a20, a21, a22) = (row2[r], row2[r + 1], row2[r + 2]);
-        let (a30, a31, a32, a33) = (row3[r], row3[r + 1], row3[r + 2], row3[r + 3]);
-        w[r] += s0 + a00 * v0 + a10 * v1 + a20 * v2 + a30 * v3;
-        w[r + 1] += s1 + a10 * v0 + a11 * v1 + a21 * v2 + a31 * v3;
-        w[r + 2] += s2 + a20 * v0 + a21 * v1 + a22 * v2 + a32 * v3;
-        w[r + 3] += s3 + a30 * v0 + a31 * v1 + a32 * v2 + a33 * v3;
-        r += 4;
+        while r < l {
+            let row = &a[r * m..r * m + r + 1];
+            let vr = v[r];
+            let mut sr = 0.0f64;
+            for c in 0..r {
+                let ac = row[c];
+                sr += ac * v[c];
+                w[c] += ac * vr;
+            }
+            w[r] += sr + row[r] * vr;
+            r += 1;
+        }
     }
-    while r < l {
-        let row = &a[r * m..r * m + r + 1];
-        let vr = v[r];
-        let mut sr = 0.0f64;
-        for c in 0..r {
-            let ac = row[c];
-            sr += ac * v[c];
-            w[c] += ac * vr;
+
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut r = 0usize;
+        while r + 3 < l {
+            let row0 = &a[r * m..r * m + r + 1];
+            let row1 = &a[(r + 1) * m..(r + 1) * m + r + 2];
+            let row2 = &a[(r + 2) * m..(r + 2) * m + r + 3];
+            let row3 = &a[(r + 3) * m..(r + 3) * m + r + 4];
+            let (v0, v1, v2, v3) = (v[r], v[r + 1], v[r + 2], v[r + 3]);
+            let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+            for c in 0..r {
+                let (a0, a1, a2, a3) = (row0[c], row1[c], row2[c], row3[c]);
+                let vc = v[c];
+                s0 += a0 * vc;
+                s1 += a1 * vc;
+                s2 += a2 * vc;
+                s3 += a3 * vc;
+                w[c] += (a0 * v0 + a1 * v1) + (a2 * v2 + a3 * v3);
+            }
+            let a00 = row0[r];
+            let (a10, a11) = (row1[r], row1[r + 1]);
+            let (a20, a21, a22) = (row2[r], row2[r + 1], row2[r + 2]);
+            let (a30, a31, a32, a33) = (row3[r], row3[r + 1], row3[r + 2], row3[r + 3]);
+            w[r] += s0 + a00 * v0 + a10 * v1 + a20 * v2 + a30 * v3;
+            w[r + 1] += s1 + a10 * v0 + a11 * v1 + a21 * v2 + a31 * v3;
+            w[r + 2] += s2 + a20 * v0 + a21 * v1 + a22 * v2 + a32 * v3;
+            w[r + 3] += s3 + a30 * v0 + a31 * v1 + a32 * v2 + a33 * v3;
+            r += 4;
         }
-        w[r] += sr + row[r] * vr;
-        r += 1;
+        while r < l {
+            let row = &a[r * m..r * m + r + 1];
+            let vr = v[r];
+            let mut sr = 0.0f64;
+            for c in 0..r {
+                let ac = row[c];
+                sr += ac * v[c];
+                w[c] += ac * vr;
+            }
+            w[r] += sr + row[r] * vr;
+            r += 1;
+        }
     }
 }
 
