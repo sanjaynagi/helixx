@@ -393,13 +393,12 @@ fn parse_gt_dosage(gt: &[u8]) -> Result<i8> {
             if sep != b'/' && sep != b'|' {
                 return Err("expected diploid GT field in VCF".into());
             }
-            if a == b'.' || b == b'.' {
-                return Ok(-1);
-            }
             let da = a.wrapping_sub(b'0');
             let db = b.wrapping_sub(b'0');
-            if da > 9 || db > 9 {
+            if (a != b'.' && da > 9) || (b != b'.' && db > 9) {
                 Err("invalid diploid GT field in VCF".into())
+            } else if a == b'.' || b == b'.' {
+                Ok(-1)
             } else if da <= 1 && db <= 1 {
                 Ok((da + db) as i8)
             } else {

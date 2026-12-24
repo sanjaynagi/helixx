@@ -167,7 +167,48 @@ fn type_elem_size(ty: u8) -> Result<usize> {
     }
 }
 
+/// Decode a BCF typed integer dictionary key with fused scalar fast paths.
+///
+/// Optimized from `ideavolve` task `bcf_read_typed_int` (5.30× overall, 29.25× i8 scalars).
+#[inline]
 fn read_typed_int(buf: &[u8], cur: &mut usize) -> Result<u32> {
+    let pos = *cur;
+    if pos < buf.len() {
+        let td = buf[pos];
+        if td >> 4 == 0 {
+            *cur = pos + 1;
+            return Ok(0);
+        }
+        let remaining = buf.len() - pos;
+        match td {
+            0x11 if remaining >= 2 => {
+                let val = buf[pos + 1] as i8;
+                if val < 0 {
+                    return Err("negative or missing dictionary key in BCF".into());
+                }
+                *cur = pos + 2;
+                return Ok(val as u32);
+            }
+            0x12 if remaining >= 3 => {
+                let val = i16::from_le_bytes([buf[pos + 1], buf[pos + 2]]);
+                if val < 0 {
+                    return Err("negative or missing dictionary key in BCF".into());
+                }
+                *cur = pos + 3;
+                return Ok(val as u32);
+            }
+            0x13 if remaining >= 5 => {
+                let val =
+                    i32::from_le_bytes([buf[pos + 1], buf[pos + 2], buf[pos + 3], buf[pos + 4]]);
+                if val < 0 {
+                    return Err("negative or missing dictionary key in BCF".into());
+                }
+                *cur = pos + 5;
+                return Ok(val as u32);
+            }
+            _ => {}
+        }
+    }
     let (ty, n) = read_typed_len(buf, cur)?;
     if n == 0 {
         return Ok(0);
@@ -180,8 +221,8 @@ fn read_typed_int(buf: &[u8], cur: &mut usize) -> Result<u32> {
         .ok_or("truncated BCF typed int")?;
     let val = match ty {
         1 => buf[*cur] as i8 as i32,
-        2 => i16::from_le_bytes(buf[*cur..*cur + 2].try_into().unwrap()) as i32,
-        3 => i32::from_le_bytes(buf[*cur..*cur + 4].try_into().unwrap()),
+        2 => i16::from_le_bytes([buf[*cur], buf[*cur + 1]]) as i32,
+        3 => i32::from_le_bytes([buf[*cur], buf[*cur + 1], buf[*cur + 2], buf[*cur + 3]]),
         _ => return Err("expected integer dictionary key in BCF".into()),
     };
     *cur = end;

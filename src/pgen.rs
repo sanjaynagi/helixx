@@ -616,6 +616,49 @@ fn decode_1bit_row(raw: &[u8], pair: u8, out: &mut [i8]) -> Result<()> {
     Ok(())
 }
 
+/// Flip `0 <-> 2` across an entire dosage row while preserving `-1`, `1`, and other bytes.
+///
+/// Optimized from `ideavolve` task `pgen_invert_dosage_row` (16.15× NEON speedup).
+fn invert_dosage_row(out: &mut [i8]) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        // SAFETY: NEON is mandatory on aarch64. `i` advances by 128/16 within `out.len()`.
+        unsafe {
+            let outside_bit_1 = vdupq_n_u8(0xfd);
+            let bit_1 = vdupq_n_u8(2);
+            let mut i = 0usize;
+            while out.len() - i >= 128 {
+                let p = out.as_mut_ptr().add(i).cast::<u8>();
+                for off in [0usize, 16, 32, 48, 64, 80, 96, 112] {
+                    let x = vld1q_u8(p.add(off));
+                    let has_other_bits = vtstq_u8(x, outside_bit_1);
+                    let flip = vandq_u8(vmvnq_u8(has_other_bits), bit_1);
+                    vst1q_u8(p.add(off), veorq_u8(x, flip));
+                }
+                i += 128;
+            }
+            while out.len() - i >= 16 {
+                let p = out.as_mut_ptr().add(i).cast::<u8>();
+                let x = vld1q_u8(p);
+                let has_other_bits = vtstq_u8(x, outside_bit_1);
+                let flip = vandq_u8(vmvnq_u8(has_other_bits), bit_1);
+                vst1q_u8(p, veorq_u8(x, flip));
+                i += 16;
+            }
+            for slot in &mut out[i..] {
+                *slot = invert_dosage(*slot);
+            }
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        for slot in out.iter_mut() {
+            *slot = invert_dosage(*slot);
+        }
+    }
+}
+
 /// Decode a single PLINK 2 mode `0x10` variant record into `out`.
 ///
 /// `prev_non_ld` must hold the most recent variant whose `vrtype & 0x07` was NOT `0x02` or
@@ -665,9 +708,7 @@ fn decode_var_record(
             apply_difflist(data, &mut pos, out)?;
             // PLINK 2 stores `vrtype = 0x3` difflist exceptions in pre-inversion polarity
             // (verified against PLINK v2.00a3: exception 2 decodes to dosage 0 after 0<->2 flip).
-            for slot in out.iter_mut() {
-                *slot = invert_dosage(*slot);
-            }
+            invert_dosage_row(out);
         }
         0x4..=0x7 => {
             let maj = code_to_dosage(kind - 0x4);

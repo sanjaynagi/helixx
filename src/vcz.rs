@@ -229,6 +229,52 @@ fn parse_allele_bit(allele: &[u8], contig: &str, pos: u64) -> Result<u8> {
     }
 }
 
+#[inline(always)]
+fn read_u32_le(raw: &[u8], pos: usize) -> u32 {
+    u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap())
+}
+
+#[inline(always)]
+fn skip_vlen_row(raw: &[u8], cursor: &mut usize, width: usize) -> Result<()> {
+    let mut pos = *cursor;
+    if width == 2
+        && pos <= raw.len()
+        && raw.len() - pos >= 10
+        && read_u32_le(raw, pos) == 1
+        && read_u32_le(raw, pos + 5) == 1
+    {
+        *cursor = pos + 10;
+        return Ok(());
+    }
+    if width == 4
+        && pos <= raw.len()
+        && raw.len() - pos >= 18
+        && read_u32_le(raw, pos) == 1
+        && read_u32_le(raw, pos + 5) == 1
+        && read_u32_le(raw, pos + 10) == 0
+        && read_u32_le(raw, pos + 14) == 0
+    {
+        *cursor = pos + 18;
+        return Ok(());
+    }
+    for _ in 0..width {
+        if pos > raw.len() || raw.len() - pos < 4 {
+            return Err("invalid allele offsets".into());
+        }
+        let len = read_u32_le(raw, pos) as usize;
+        let data_start = pos + 4;
+        if len > raw.len() - data_start {
+            return Err("invalid allele offsets".into());
+        }
+        pos = data_start + len;
+    }
+    *cursor = pos;
+    Ok(())
+}
+
+/// Validate variable-length Zarr allele tile with width-2/width-4 fast paths.
+///
+/// Optimized from `ideavolve` task `vcz_validate_vlen_alleles` (1.83× overall, 2.11× sparse).
 fn validate_vlen_alleles(
     raw: &[u8],
     rows: usize,
@@ -240,59 +286,81 @@ fn validate_vlen_alleles(
     if raw.len() < 4 {
         return Err("truncated allele chunk".into());
     }
-    let count = u32::from_le_bytes(raw[..4].try_into().unwrap()) as usize;
-    if count != total {
+    if read_u32_le(raw, 0) as usize != total {
         return Err("invalid allele tile length".into());
     }
     let mut row_idx = 0usize;
-    let mut site_idx = 0usize;
     let mut cursor = 4usize;
-    while site_idx < sites.len() {
-        let target = sites[site_idx].row;
-        while row_idx < target {
-            for _ in 0..width {
-                let len_bytes = raw
-                    .get(cursor..cursor + 4)
-                    .ok_or("invalid allele offsets")?;
-                let len = u32::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
-                cursor = cursor
-                    .checked_add(4 + len)
-                    .filter(|&end| end <= raw.len())
-                    .ok_or("invalid allele offsets")?;
-            }
+    for s in sites.iter_mut() {
+        while row_idx < s.row {
+            skip_vlen_row(raw, &mut cursor, width)?;
             row_idx += 1;
         }
-        let s = &mut sites[site_idx];
-        // Fast path for the common biallelic single-byte SNP encoding: [len=1, A/C/G/T, len=1, A/C/G/T].
-        if width == 2
-            && cursor + 10 <= raw.len()
-            && raw[cursor..cursor + 4] == [1, 0, 0, 0]
-            && raw[cursor + 5..cursor + 9] == [1, 0, 0, 0]
-        {
-            let b0 = parse_allele_bit(&raw[cursor + 4..cursor + 5], contig, s.pos)?;
-            let b1 = parse_allele_bit(&raw[cursor + 9..cursor + 10], contig, s.pos)?;
-            if b0 == 0 || b0 == b1 {
-                return Err("duplicate or missing reference allele".into());
+        // Fast path: biallelic single-byte SNP for width 2.
+        if width == 2 && cursor <= raw.len() && raw.len() - cursor >= 10 {
+            let head = u64::from_le_bytes(raw[cursor..cursor + 8].try_into().unwrap());
+            let tail = u16::from_le_bytes(raw[cursor + 8..cursor + 10].try_into().unwrap());
+            if head & !(0xffu64 << 32) == (1u64 | (1u64 << 40)) && tail & 0xff == 0 {
+                let b0 = parse_allele_bit(&raw[cursor + 4..cursor + 5], contig, s.pos)?;
+                let b1 = parse_allele_bit(&raw[cursor + 9..cursor + 10], contig, s.pos)?;
+                if b0 == 0 || b0 == b1 {
+                    return Err("duplicate or missing reference allele".into());
+                }
+                s.alleles = 2;
+                cursor += 10;
+                row_idx += 1;
+                continue;
             }
-            s.alleles = 2;
-            cursor += 10;
-            row_idx += 1;
-            site_idx += 1;
-            continue;
+        }
+        // Fast path: biallelic / triallelic single-byte SNP for width 4.
+        if width == 4 && cursor <= raw.len() && raw.len() - cursor >= 18 {
+            let w0 = u64::from_le_bytes(raw[cursor..cursor + 8].try_into().unwrap());
+            let w1 = u64::from_le_bytes(raw[cursor + 8..cursor + 16].try_into().unwrap());
+            let w2 = u16::from_le_bytes(raw[cursor + 16..cursor + 18].try_into().unwrap());
+            if w0 & !(0xffu64 << 32) == (1u64 | (1u64 << 40))
+                && w1 & !(0xffu64 << 8) == 0
+                && w2 == 0
+            {
+                let b0 = parse_allele_bit(&raw[cursor + 4..cursor + 5], contig, s.pos)?;
+                let b1 = parse_allele_bit(&raw[cursor + 9..cursor + 10], contig, s.pos)?;
+                if b0 == 0 || b0 == b1 {
+                    return Err("duplicate or missing reference allele".into());
+                }
+                s.alleles = 2;
+                cursor += 18;
+                row_idx += 1;
+                continue;
+            }
+            if raw.len() - cursor >= 19
+                && read_u32_le(raw, cursor) == 1
+                && read_u32_le(raw, cursor + 5) == 1
+                && read_u32_le(raw, cursor + 10) == 1
+                && read_u32_le(raw, cursor + 15) == 0
+            {
+                let b0 = parse_allele_bit(&raw[cursor + 4..cursor + 5], contig, s.pos)?;
+                let b1 = parse_allele_bit(&raw[cursor + 9..cursor + 10], contig, s.pos)?;
+                let b2 = parse_allele_bit(&raw[cursor + 14..cursor + 15], contig, s.pos)?;
+                if b0 == b1 || b0 == b2 || b1 == b2 {
+                    return Err("duplicate or non-trailing empty allele".into());
+                }
+                s.alleles = 3;
+                cursor += 19;
+                row_idx += 1;
+                continue;
+            }
         }
         let mut seen = 0u8;
         for j in 0..width {
-            let len_bytes = raw
-                .get(cursor..cursor + 4)
-                .ok_or("invalid allele offsets")?;
-            let len = u32::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
+            if cursor > raw.len() || raw.len() - cursor < 4 {
+                return Err("invalid allele offsets".into());
+            }
+            let len = read_u32_le(raw, cursor) as usize;
             let start = cursor + 4;
-            let end = start
-                .checked_add(len)
-                .filter(|&e| e <= raw.len())
-                .ok_or("invalid allele offsets")?;
-            let allele = &raw[start..end];
-            cursor = end;
+            if len > raw.len() - start {
+                return Err("invalid allele offsets".into());
+            }
+            let allele = &raw[start..start + len];
+            cursor = start + len;
             let bit = parse_allele_bit(allele, contig, s.pos)?;
             if bit == 0 {
                 continue;
@@ -307,7 +375,6 @@ fn validate_vlen_alleles(
             return Err("missing reference allele".into());
         }
         row_idx += 1;
-        site_idx += 1;
     }
     Ok(())
 }
