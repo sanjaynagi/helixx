@@ -101,6 +101,9 @@ pub fn is_segregating(c: &Counts) -> bool {
 
 /// Watterson's theta per base over the inclusive interval `[start, stop]`.
 /// Positions must be sorted ascending and aligned with `counts`.
+///
+/// Uses range-slice `partition_point` scanning for `Callable::Intervals`
+/// (discovered with `ideavolve`, task `sfs_watterson_theta`, 9.26x holdout on intervals).
 pub fn watterson_theta(
     positions: &[u64],
     counts: &[Counts],
@@ -114,27 +117,53 @@ pub fn watterson_theta(
     }
     let mut seg = 0u64;
     let mut max_n = 0u64;
-    let mut prev = 0u64;
-    for (&pos, c) in positions.iter().zip(counts) {
-        if pos < prev {
-            return Err("positions must be sorted ascending".into());
-        }
-        prev = pos;
-        if pos < start || pos > stop || !callable.contains(pos) {
-            continue;
-        }
-        if is_segregating(c) {
-            seg += 1;
-        }
-        max_n = max_n.max(c.called());
-    }
     let accessible = match callable {
-        Callable::All => stop - start + 1,
-        Callable::Intervals(ranges) => ranges[ranges.partition_point(|&(_, b)| b < start)..]
-            .iter()
-            .take_while(|&&(a, _)| a <= stop)
-            .map(|&(a, b)| b.min(stop) - a.max(start) + 1)
-            .sum(),
+        Callable::All => {
+            let mut prev = 0u64;
+            for (&pos, c) in positions.iter().zip(counts) {
+                if pos < prev {
+                    return Err("positions must be sorted ascending".into());
+                }
+                prev = pos;
+                if pos < start || pos > stop {
+                    continue;
+                }
+                if is_segregating(c) {
+                    seg += 1;
+                }
+                max_n = max_n.max(c.called());
+            }
+            stop - start + 1
+        }
+        Callable::Intervals(ranges) => {
+            for w in positions.windows(2) {
+                if w[1] < w[0] {
+                    return Err("positions must be sorted ascending".into());
+                }
+            }
+            let mut total = 0u64;
+            for &(a, b) in ranges {
+                if b < start {
+                    continue;
+                }
+                if a > stop {
+                    break;
+                }
+                let lo = a.max(start);
+                let hi = b.min(stop);
+                if lo > hi {
+                    continue;
+                }
+                total += hi - lo + 1;
+                let first = positions.partition_point(|&pos| pos < lo);
+                let end = positions.partition_point(|&pos| pos <= hi);
+                for c in &counts[first..end] {
+                    seg += u64::from(is_segregating(c));
+                    max_n = max_n.max(c.called());
+                }
+            }
+            total
+        }
     };
     if max_n < 2 || accessible == 0 {
         return Ok(f64::NAN);

@@ -32,12 +32,92 @@ fn alt_freq(ac: &Counts) -> (f64, f64) {
 }
 
 /// Per-variant unbiased Patterson `f2(A, B)` matching `scikit-allel.patterson_f2`.
+///
+/// Uses a NEON `vdivq_f64` pairwise kernel on `aarch64` (discovered with
+/// `ideavolve`, task `admixture_patterson_f2`, 3.17x holdout).
 pub fn patterson_f2(aca: &[Counts], acb: &[Counts]) -> Result<Vec<f64>> {
     let n = aca.len();
     if acb.len() != n {
         return Err("allele count arrays must have equal length".into());
     }
     let mut out = Vec::with_capacity(n);
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        let mut i = 0usize;
+        while i + 2 <= n {
+            let ca0 = &aca[i];
+            let cb0 = &acb[i];
+            let ca1 = &aca[i + 1];
+            let cb1 = &acb[i + 1];
+            check_biallelic(ca0)?;
+            check_biallelic(cb0)?;
+            check_biallelic(ca1)?;
+            check_biallelic(cb1)?;
+            let ana0 = ca0.alleles[0].wrapping_add(ca0.alleles[1]);
+            let ana1 = ca1.alleles[0].wrapping_add(ca1.alleles[1]);
+            let anb0 = cb0.alleles[0].wrapping_add(cb0.alleles[1]);
+            let anb1 = cb1.alleles[0].wrapping_add(cb1.alleles[1]);
+            if ca0.alleles[0] > u64::MAX - ca0.alleles[1]
+                || cb0.alleles[0] > u64::MAX - cb0.alleles[1]
+                || ca1.alleles[0] > u64::MAX - ca1.alleles[1]
+                || cb1.alleles[0] > u64::MAX - cb1.alleles[1]
+                || ana0 < 2
+                || ana1 < 2
+                || anb0 < 2
+                || anb1 < 2
+            {
+                for (ca, cb) in [(ca0, cb0), (ca1, cb1)] {
+                    let (a, sa) = alt_freq(ca);
+                    let (b, sb) = alt_freq(cb);
+                    let ha = h_hat(ca);
+                    let hb = h_hat(cb);
+                    let diff = a - b;
+                    out.push(diff * diff - (ha / sa) - (hb / sb));
+                }
+            } else {
+                // SAFETY: pure NEON arithmetic on two validated non-overflowing biallelic sites.
+                unsafe {
+                    let a = vdivq_f64(
+                        vld1q_f64([ca0.alleles[1] as f64, ca1.alleles[1] as f64].as_ptr()),
+                        vld1q_f64([ana0 as f64, ana1 as f64].as_ptr()),
+                    );
+                    let b = vdivq_f64(
+                        vld1q_f64([cb0.alleles[1] as f64, cb1.alleles[1] as f64].as_ptr()),
+                        vld1q_f64([anb0 as f64, anb1 as f64].as_ptr()),
+                    );
+                    let one = vdupq_n_f64(1.0);
+                    let ha = vdivq_f64(
+                        vmulq_f64(a, vsubq_f64(one, a)),
+                        vld1q_f64([(ana0 - 1) as f64, (ana1 - 1) as f64].as_ptr()),
+                    );
+                    let hb = vdivq_f64(
+                        vmulq_f64(b, vsubq_f64(one, b)),
+                        vld1q_f64([(anb0 - 1) as f64, (anb1 - 1) as f64].as_ptr()),
+                    );
+                    let diff = vsubq_f64(a, b);
+                    let res = vsubq_f64(vmulq_f64(diff, diff), vaddq_f64(ha, hb));
+                    out.push(vgetq_lane_f64::<0>(res));
+                    out.push(vgetq_lane_f64::<1>(res));
+                }
+            }
+            i += 2;
+        }
+        while i < n {
+            let ca = &aca[i];
+            let cb = &acb[i];
+            check_biallelic(ca)?;
+            check_biallelic(cb)?;
+            let (a, sa) = alt_freq(ca);
+            let (b, sb) = alt_freq(cb);
+            let ha = h_hat(ca);
+            let hb = h_hat(cb);
+            let diff = a - b;
+            out.push(diff * diff - (ha / sa) - (hb / sb));
+            i += 1;
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     for (ca, cb) in aca.iter().zip(acb) {
         check_biallelic(ca)?;
         check_biallelic(cb)?;
@@ -53,6 +133,9 @@ pub fn patterson_f2(aca: &[Counts], acb: &[Counts]) -> Result<Vec<f64>> {
 
 /// Per-variant Patterson `f3(C; A, B)` numerator and denominator `(T, B)`
 /// matching `scikit-allel.patterson_f3`.
+///
+/// Uses portable reciprocal-multiply arithmetic (discovered with `ideavolve`,
+/// task `admixture_patterson_f3`, 2.27x holdout).
 pub fn patterson_f3(
     acc: &[Counts],
     aca: &[Counts],
@@ -68,11 +151,34 @@ pub fn patterson_f3(
         check_biallelic(cc)?;
         check_biallelic(ca)?;
         check_biallelic(cb)?;
-        let (c, sc) = alt_freq(cc);
-        let (a, _) = alt_freq(ca);
-        let (b, _) = alt_freq(cb);
-        let hc = h_hat(cc);
-        let n_val = (c - a) * (c - b) - (hc / sc);
+        let sc_u = cc.alleles[0].wrapping_add(cc.alleles[1]);
+        let sa_u = ca.alleles[0].wrapping_add(ca.alleles[1]);
+        let sb_u = cb.alleles[0].wrapping_add(cb.alleles[1]);
+        let inv_sc = if sc_u == 0 {
+            f64::NAN
+        } else {
+            1.0 / sc_u as f64
+        };
+        let inv_sa = if sa_u == 0 {
+            f64::NAN
+        } else {
+            1.0 / sa_u as f64
+        };
+        let inv_sb = if sb_u == 0 {
+            f64::NAN
+        } else {
+            1.0 / sb_u as f64
+        };
+        let c = cc.alleles[1] as f64 * inv_sc;
+        let a = ca.alleles[1] as f64 * inv_sa;
+        let b = cb.alleles[1] as f64 * inv_sb;
+        let hc = if sc_u < 2 {
+            f64::NAN
+        } else {
+            let sc = sc_u as f64;
+            (cc.alleles[0] as f64 * cc.alleles[1] as f64) * (1.0 / (sc * (sc - 1.0)))
+        };
+        let n_val = (c - a) * (c - b) - (hc * inv_sc);
         let d_val = if n_val.is_nan() { f64::NAN } else { 2.0 * hc };
         num.push(n_val);
         den.push(d_val);
