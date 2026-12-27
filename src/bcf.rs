@@ -940,3 +940,108 @@ impl BcfDataset {
         Ok(emitted)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_bcf_gt_batch_matches_scalar_all_lengths_and_values() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_u8 = || -> u8 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as u8
+        };
+
+        // Cover every byte value 0..=255 and lengths spanning 0..=140.
+        let all_vals: Vec<u8> = (0u16..=255).map(|v| v as u8).collect();
+        let mut got = vec![0i8; all_vals.len()];
+        let saw_end = decode_bcf_gt_batch(&all_vals, &mut got);
+        assert!(saw_end);
+        for (i, &raw) in all_vals.iter().enumerate() {
+            let (_, exp) = decode_bcf_gt_elem(raw as i8);
+            assert_eq!(got[i], exp, "raw={raw:#x}");
+        }
+
+        for len in 0..=140 {
+            let payload: Vec<u8> = (0..len)
+                .map(|_| {
+                    let v = next_u8();
+                    if v == 0x81 { 0x02 } else { v }
+                })
+                .collect();
+            let mut out = vec![123i8; len];
+            assert!(!decode_bcf_gt_batch(&payload, &mut out));
+            for (i, &raw) in payload.iter().enumerate() {
+                let (_, exp) = decode_bcf_gt_elem(raw as i8);
+                assert_eq!(out[i], exp, "len={len} i={i} raw={raw:#x}");
+            }
+            if len > 0 {
+                let mut with_end = payload.clone();
+                with_end[len / 2] = 0x81;
+                assert!(decode_bcf_gt_batch(&with_end, &mut out));
+                assert_eq!(out[len / 2], -2);
+            }
+        }
+    }
+
+    #[test]
+    fn read_typed_int_and_skip_typed_handle_edge_cases() {
+        // Missing (0x00), i8 (0x11), i16 (0x12), i32 (0x13), extended len (0xf1 + 0x11 + len=2).
+        let mut buf = vec![0x00];
+        buf.extend_from_slice(&[0x11, 42]);
+        buf.extend_from_slice(&[0x12, 0x34, 0x12]);
+        buf.extend_from_slice(&[0x13, 0x78, 0x56, 0x34, 0x12]);
+        let mut cur = 0usize;
+        assert_eq!(read_typed_int(&buf, &mut cur).unwrap(), 0);
+        assert_eq!(read_typed_int(&buf, &mut cur).unwrap(), 42);
+        assert_eq!(read_typed_int(&buf, &mut cur).unwrap(), 0x1234);
+        assert_eq!(read_typed_int(&buf, &mut cur).unwrap(), 0x1234_5678);
+        assert_eq!(cur, buf.len());
+
+        // Skip all valid BCF types and verify exact cursor advance.
+        let skip_buf = [
+            0x00, // null (0 bytes)
+            0x31, 1, 2, 3, // int8 x 3
+            0x22, 1, 0, 2, 0, // int16 x 2
+            0x13, 1, 0, 0, 0, // int32 x 1
+            0x15, 0, 0, 0, 0, // float x 1
+            0x47, b'a', b'b', b'c', b'd', // char x 4
+            0xf1, 0x11, 2, 9, 8, // extended len=2 of int8
+        ];
+        let mut sc = 0usize;
+        for _ in 0..7 {
+            skip_typed(&skip_buf, &mut sc).unwrap();
+        }
+        assert_eq!(sc, skip_buf.len());
+
+        // Negative keys, truncated payloads, negative vector lengths, unsupported types must fail.
+        for bad in [
+            &[0x11, 0x80][..],
+            &[0x11, 0xff],
+            &[0x12, 0x00, 0x80],
+            &[0x13, 0x00, 0x00, 0x00, 0x80],
+            &[0x12, 0x01],
+            &[0x13, 0x01, 0x02],
+            &[0xf1, 0x11, 0xff],
+            &[0x1f],
+            &[],
+        ] {
+            let mut c = 0usize;
+            assert!(read_typed_int(bad, &mut c).is_err(), "bad={bad:x?}");
+        }
+        for bad_skip in [
+            &[0x21, 1][..],
+            &[0x12, 1],
+            &[0x13, 1, 2],
+            &[0xf1, 0x11, 0xfe],
+            &[0x14, 0, 0, 0, 0],
+            &[],
+        ] {
+            let mut c = 0usize;
+            assert!(skip_typed(bad_skip, &mut c).is_err(), "bad={bad_skip:x?}");
+        }
+    }
+}

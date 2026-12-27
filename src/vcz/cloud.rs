@@ -1044,6 +1044,29 @@ mod tests {
             hex_lower(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
+        // Padding boundary lengths (55/56/63/64/65/119/120/128/1000) vs reference portable impl.
+        for len in [0, 1, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129, 1000] {
+            let msg: Vec<u8> = (0..len).map(|i| ((i * 73 + 19) & 0xff) as u8).collect();
+            let got = sha256(&msg);
+            let mut h: [u32; 8] = [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ];
+            let mut padded = msg.clone();
+            padded.push(0x80);
+            while padded.len() % 64 != 56 {
+                padded.push(0);
+            }
+            padded.extend_from_slice(&((msg.len() as u64) * 8).to_be_bytes());
+            for blk in padded.as_chunks::<64>().0 {
+                sha256_compress_portable(&mut h, blk);
+            }
+            let mut exp = [0u8; 32];
+            for (i, w) in h.iter().enumerate() {
+                exp[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+            }
+            assert_eq!(got, exp, "sha256 mismatch at len={len}");
+        }
     }
 
     #[test]
@@ -1114,6 +1137,7 @@ mod tests {
                     thread::sleep(Duration::from_millis(1));
                     continue;
                 };
+                stream.set_nonblocking(false).unwrap();
                 let data = Arc::clone(&data_srv);
                 thread::spawn(move || {
                     let mut reader = BufReader::new(stream.try_clone().unwrap());

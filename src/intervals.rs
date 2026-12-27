@@ -541,3 +541,103 @@ pub fn feature_callable_for_contig(features: &[Feature], contig: &str) -> Vec<(u
         .collect();
     merge_intervals(&raw)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ref_merge(intervals: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        let mut s: Vec<(u64, u64)> = intervals
+            .iter()
+            .copied()
+            .filter(|&(a, b)| a > 0 && b >= a)
+            .collect();
+        if s.is_empty() {
+            return s;
+        }
+        s.sort_unstable();
+        let mut out = Vec::with_capacity(s.len());
+        let (mut a, mut b) = s[0];
+        for &(x, y) in &s[1..] {
+            if x <= b.saturating_add(1) {
+                b = b.max(y);
+            } else {
+                out.push((a, b));
+                a = x;
+                b = y;
+            }
+        }
+        out.push((a, b));
+        out
+    }
+
+    fn ref_percent_decode(s: &str) -> String {
+        let hv = |b: u8| match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        };
+        let bytes = s.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let (Some(h), Some(l)) = (hv(bytes[i + 1]), hv(bytes[i + 2]))
+            {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[test]
+    fn merge_intervals_matches_reference_on_random_and_edge_cases() {
+        let edges = [
+            (0, 0),
+            (0, 10),
+            (10, 5),
+            (1, 1),
+            (2, 2),
+            (u64::MAX - 1, u64::MAX),
+            (u64::MAX, u64::MAX),
+        ];
+        assert_eq!(merge_intervals(&[]), vec![]);
+        assert_eq!(merge_intervals(&edges), ref_merge(&edges));
+
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..40 {
+            let n = (next() % 500) as usize;
+            let ivs: Vec<(u64, u64)> = (0..n)
+                .map(|_| {
+                    let s = next() % 1_000_000;
+                    let e = s.saturating_add(next() % 1_000);
+                    (s, e)
+                })
+                .collect();
+            assert_eq!(merge_intervals(&ivs), ref_merge(&ivs));
+        }
+    }
+
+    #[test]
+    fn percent_decode_matches_reference_at_all_offsets() {
+        for pad in 0..=40 {
+            let p = "a".repeat(pad);
+            for suffix in ["", "%20", "%2F%3a", "%zz", "%2", "%", "%ff%fe", "x%0Ay%2B"] {
+                let s = format!("{p}{suffix}");
+                assert_eq!(percent_decode(&s), ref_percent_decode(&s), "s={s:?}");
+            }
+        }
+    }
+}

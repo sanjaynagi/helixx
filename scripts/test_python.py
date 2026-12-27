@@ -14,15 +14,24 @@ from pathlib import Path
 import allel
 import numpy as np
 
-dylib = Path("target/release/libhelixx.dylib")
-so_src = dylib if dylib.exists() else Path("target/release/libhelixx.so")
-assert so_src.exists(), f"missing compiled extension {so_src}"
+import contextlib
 
-with tempfile.TemporaryDirectory() as tmp:
-    target = Path(tmp) / "helixx.so"
-    shutil.copyfile(so_src, target)
-    sys.path.insert(0, tmp)
+if "--installed" in sys.argv:
     import helixx
+
+    cm = contextlib.nullcontext()
+else:
+    dylib = Path("target/release/libhelixx.dylib")
+    so_src = dylib if dylib.exists() else Path("target/release/libhelixx.so")
+    assert so_src.exists(), f"missing compiled extension {so_src}"
+    cm = tempfile.TemporaryDirectory()
+
+with cm as tmp:
+    if tmp is not None:
+        target = Path(tmp) / "helixx.so"
+        shutil.copyfile(so_src, target)
+        sys.path.insert(0, tmp)
+        import helixx
 
     rng = np.random.default_rng(42)
 

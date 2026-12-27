@@ -1368,3 +1368,125 @@ impl PgenDataset {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_varint(mut v: usize, dst: &mut Vec<u8>) {
+        while v >= 0x80 {
+            dst.push(((v as u8) & 0x7f) | 0x80);
+            v >>= 7;
+        }
+        dst.push(v as u8);
+    }
+
+    #[test]
+    fn decode_1bit_row_and_invert_dosage_match_scalar() {
+        let mut seed = 0xd1b5_4a32_d192_ed03u64;
+        let mut next_u8 = || -> u8 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 56) as u8
+        };
+
+        // Every valid (lo, hi) allele pair across lengths 0..=140.
+        for lo in 0u8..4 {
+            for delta in 0u8..(4 - lo) {
+                let pair = (lo << 2) | delta;
+                let v0 = code_to_dosage(lo);
+                let v1 = code_to_dosage(lo + delta);
+                for len in [0usize, 1, 7, 8, 9, 15, 63, 64, 65, 131] {
+                    let nbytes = len.div_ceil(8);
+                    let raw: Vec<u8> = (0..nbytes).map(|_| next_u8()).collect();
+                    let mut got = vec![99i8; len];
+                    decode_1bit_row(&raw, pair, &mut got).unwrap();
+                    for (i, &g) in got.iter().enumerate() {
+                        let exp = if (raw[i / 8] >> (i % 8)) & 1 == 0 {
+                            v0
+                        } else {
+                            v1
+                        };
+                        assert_eq!(g, exp, "pair={pair:#x} len={len} i={i}");
+                    }
+                }
+            }
+        }
+        // Invalid pair (lo=3, delta=1 -> hi=4) and truncated input must error.
+        assert!(decode_1bit_row(&[0; 2], (3 << 2) | 1, &mut [0; 8]).is_err());
+        assert!(decode_1bit_row(&[0; 1], 0x01, &mut [0; 9]).is_err());
+
+        // invert_dosage_row across all 256 byte values and lengths 0..=160 (incl. unaligned offset).
+        for len in 0..=160 {
+            let mut buf: Vec<i8> = (0..len + 3).map(|_| next_u8() as i8).collect();
+            let offset = len % 3;
+            let orig = buf[offset..offset + len].to_vec();
+            invert_dosage_row(&mut buf[offset..offset + len]);
+            for (i, (&before, &after)) in orig.iter().zip(&buf[offset..offset + len]).enumerate() {
+                assert_eq!(
+                    after,
+                    invert_dosage(before),
+                    "len={len} i={i} before={before}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn apply_difflist_matches_reference_across_group_sizes() {
+        for (n_samples, indices) in [
+            (100usize, vec![]),
+            (100, vec![0usize]),
+            (200, vec![1, 5, 10, 11]),
+            (200, (0..8).map(|i| i * 3 + 2).collect::<Vec<_>>()),
+            (300, (0..64).map(|i| i * 4).collect::<Vec<_>>()),
+            (400, (0..65).map(|i| i * 5).collect::<Vec<_>>()),
+            (2000, (0..130).map(|i| i * 15).collect::<Vec<_>>()),
+            (5000, vec![1, 300, 1200, 4999]), // multi-byte deltas
+        ] {
+            let count = indices.len();
+            let mut data = Vec::new();
+            let mut expected = vec![0i8; n_samples];
+            if count > 0 {
+                write_varint(count, &mut data);
+                let group_ct = count.div_ceil(64);
+                let sid_bytes = sample_id_byte_ct(n_samples);
+                for g in 0..group_ct {
+                    let s = indices[g * 64];
+                    for b in 0..sid_bytes {
+                        data.push(((s >> (8 * b)) & 0xff) as u8);
+                    }
+                }
+                data.extend(std::iter::repeat_n(0u8, group_ct - 1));
+                let val_bytes = count.div_ceil(4);
+                let mut vals = vec![0u8; val_bytes];
+                for (k, &s_idx) in indices.iter().enumerate() {
+                    let code = ((k % 3) + 1) as u8;
+                    vals[k / 4] |= code << (2 * (k % 4));
+                    expected[s_idx] = code_to_dosage(code);
+                }
+                data.extend_from_slice(&vals);
+                for g in 0..group_ct {
+                    let start = g * 64;
+                    let end = (start + 64).min(count);
+                    for k in (start + 1)..end {
+                        write_varint(indices[k] - indices[k - 1], &mut data);
+                    }
+                }
+            }
+            let mut out = vec![0i8; n_samples];
+            let mut pos = 0usize;
+            apply_difflist(&data, &mut pos, &mut out).unwrap();
+            assert_eq!(out, expected, "n_samples={n_samples} count={count}");
+            assert_eq!(pos, data.len());
+        }
+
+        // Out-of-bounds count, out-of-bounds sample index, and truncated data must error.
+        let mut out = vec![0i8; 10];
+        let mut pos = 0usize;
+        assert!(apply_difflist(&[11], &mut pos, &mut out).is_err());
+        pos = 0;
+        assert!(apply_difflist(&[1, 10, 0, 1], &mut pos, &mut out).is_err());
+        pos = 0;
+        assert!(apply_difflist(&[2, 0, 0], &mut pos, &mut out).is_err());
+    }
+}

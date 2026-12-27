@@ -1629,3 +1629,79 @@ pub fn all_pairs_fst(populations: &[&[Counts]]) -> Result<Vec<f64>> {
     }
     Ok(pairs.into_iter().map(eval).collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transpose_samples_and_scan_grm_row_match_scalar() {
+        let mut seed = 0xfeed_face_cafe_babeu64;
+        let mut next_u8 = || -> u8 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 56) as u8
+        };
+
+        for nv in [0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 49] {
+            for ns in [0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 49] {
+                let x: Vec<i8> = (0..nv * ns).map(|_| next_u8() as i8).collect();
+                let got = transpose_samples(&x, nv, ns);
+                assert_eq!(got.len(), nv * ns);
+                for v in 0..nv {
+                    for s in 0..ns {
+                        assert_eq!(
+                            got[s * nv + v],
+                            x[v * ns + s],
+                            "nv={nv} ns={ns} v={v} s={s}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // scan_grm_row_u8: every tail length 0..=140 plus BLOCK=127 boundary (8128, 8129).
+        let ref_scan = |row: &[i8]| -> std::result::Result<(u64, usize, bool), ()> {
+            let mut sum = 0u64;
+            let mut called = 0usize;
+            let mut miss = false;
+            for &g in row {
+                if g > 2 {
+                    return Err(());
+                }
+                if g < 0 {
+                    miss = true;
+                } else {
+                    sum += g as u64;
+                    called += 1;
+                }
+            }
+            Ok((sum, called, miss))
+        };
+        for len in (0..=140).chain([8127, 8128, 8129, 16256, 16257]) {
+            let row: Vec<i8> = (0..len)
+                .map(|_| match next_u8() % 4 {
+                    0 => 0,
+                    1 => 1,
+                    2 => 2,
+                    _ => -((next_u8() % 127) as i8 + 1),
+                })
+                .collect();
+            assert_eq!(scan_grm_row_u8(&row).ok(), ref_scan(&row).ok(), "len={len}");
+            if len > 0 {
+                let mut bad = row.clone();
+                bad[len - 1] = 3;
+                assert!(scan_grm_row_u8(&bad).is_err(), "len={len} val=3");
+                bad[len - 1] = 127;
+                assert!(scan_grm_row_u8(&bad).is_err(), "len={len} val=127");
+            }
+        }
+        // All-2s at BLOCK=127 boundary to verify zero u8 overflow (2 * 127 = 254 <= 255).
+        let all2 = vec![2i8; 8128 + 64];
+        assert_eq!(
+            scan_grm_row_u8(&all2).unwrap(),
+            ((all2.len() * 2) as u64, all2.len(), false)
+        );
+    }
+}

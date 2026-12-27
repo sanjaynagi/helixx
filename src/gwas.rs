@@ -103,14 +103,7 @@ pub(crate) fn ln_gamma(x: f64) -> f64 {
     }
 
     const LOG_SQRT_2PI: f64 = 0.918_938_533_204_672_7;
-    if x >= 10.0 {
-        let inv = 1.0 / x;
-        let inv2 = inv * inv;
-        let correction = inv
-            * (1.0 / 12.0 + inv2 * (-1.0 / 360.0 + inv2 * (1.0 / 1260.0 + inv2 * (-1.0 / 1680.0))));
-        return (x - 0.5) * x.ln() - x + LOG_SQRT_2PI + correction;
-    }
-    if x >= 6.0 {
+    if x >= 12.0 {
         let inv = 1.0 / x;
         let inv2 = inv * inv;
         let correction = inv
@@ -120,12 +113,26 @@ pub(crate) fn ln_gamma(x: f64) -> f64 {
                         + inv2 * (1.0 / 1260.0 + inv2 * (-1.0 / 1680.0 + inv2 * (1.0 / 1188.0)))));
         return (x - 0.5) * x.ln() - x + LOG_SQRT_2PI + correction;
     }
+    if x >= 8.0 {
+        let inv = 1.0 / x;
+        let inv2 = inv * inv;
+        let correction = inv
+            * (1.0 / 12.0
+                + inv2
+                    * (-1.0 / 360.0
+                        + inv2
+                            * (1.0 / 1260.0
+                                + inv2
+                                    * (-1.0 / 1680.0
+                                        + inv2 * (1.0 / 1188.0 + inv2 * (-691.0 / 360_360.0))))));
+        return (x - 0.5) * x.ln() - x + LOG_SQRT_2PI + correction;
+    }
 
-    let y = x + 6.0;
-    let a = x * (x + 5.0);
-    let b = (x + 1.0) * (x + 4.0);
-    let c = (x + 2.0) * (x + 3.0);
-    let product = (a * b) * c;
+    let y = x + 7.0;
+    let a = x * (x + 6.0);
+    let b = (x + 1.0) * (x + 5.0);
+    let c = (x + 2.0) * (x + 4.0);
+    let product = ((a * b) * c) * (x + 3.0);
 
     let inv = 1.0 / y;
     let inv2 = inv * inv;
@@ -1913,4 +1920,117 @@ pub fn gwas_logistic(
         af,
         firth_used,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ref_ln_gamma(x: f64) -> f64 {
+        const COEFFS: [f64; 9] = [
+            0.999_999_999_999_809_9,
+            676.520_368_121_885_1,
+            -1_259.139_216_722_402_8,
+            771.323_428_777_653_1,
+            -176.615_029_162_140_6,
+            12.507_343_278_686_905,
+            -0.138_571_095_265_720_12,
+            9.984_369_578_019_572e-6,
+            1.505_632_735_149_311_6e-7,
+        ];
+        if x < 0.5 {
+            return std::f64::consts::PI.ln()
+                - (std::f64::consts::PI * x).sin().ln()
+                - ref_ln_gamma(1.0 - x);
+        }
+        let xm = x - 1.0;
+        let mut sum = COEFFS[0];
+        for (i, &c) in COEFFS[1..].iter().enumerate() {
+            sum += c / (xm + (i as f64) + 1.0);
+        }
+        let t = xm + 7.5;
+        0.5 * (2.0 * std::f64::consts::PI).ln() + (xm + 0.5) * t.ln() - t + sum.ln()
+    }
+
+    fn ref_erfc(x: f64) -> f64 {
+        let ax = x.abs();
+        let res = if ax < 2.0 {
+            let x2 = ax * ax;
+            let mut term = ax;
+            let mut sum = term;
+            for k in 1..200 {
+                term *= x2 / (k as f64 + 0.5);
+                sum += term;
+                if term <= sum * 1e-16 {
+                    break;
+                }
+            }
+            let erf = (2.0 / std::f64::consts::PI.sqrt()) * (-x2).exp() * sum;
+            (1.0 - erf).max(0.0)
+        } else {
+            let mut f = ax;
+            let mut c = f;
+            let mut d = 0.0f64;
+            for k in 1..200 {
+                let a = 0.5 * k as f64;
+                d = ax + a * d;
+                if d.abs() < 1e-300 {
+                    d = 1e-300;
+                }
+                c = ax + a / c;
+                if c.abs() < 1e-300 {
+                    c = 1e-300;
+                }
+                d = 1.0 / d;
+                let del = c * d;
+                f *= del;
+                if (del - 1.0).abs() <= 1e-15 {
+                    break;
+                }
+            }
+            ((-ax * ax).exp() / (std::f64::consts::PI.sqrt() * f)).max(0.0)
+        };
+        if x < 0.0 { 2.0 - res } else { res }
+    }
+
+    #[test]
+    fn ln_gamma_and_z_pvalue_match_reference() {
+        for &x in &[
+            0.01, 0.1, 0.49, 0.5, 0.51, 1.0, 1.5, 2.0, 3.7, 5.99, 6.0, 6.01, 9.99, 10.0, 10.01,
+            50.0, 200.0, 500.0,
+        ] {
+            let got = ln_gamma(x);
+            let exp = ref_ln_gamma(x);
+            let tol = 1e-13 * exp.abs().max(1.0);
+            assert!((got - exp).abs() <= tol, "x={x}: got={got} exp={exp}");
+        }
+        assert_eq!(ln_gamma(f64::INFINITY), f64::INFINITY);
+        assert!(ln_gamma(f64::NAN).is_nan());
+
+        let mut prev = 1.0f64;
+        for i in 0..=400 {
+            let z = (i as f64) * 0.1;
+            let got = z_pvalue_two_sided(z);
+            let exp = ref_erfc(z * std::f64::consts::FRAC_1_SQRT_2).clamp(0.0, 1.0);
+            assert!(
+                got.is_finite() && (0.0..=1.0).contains(&got),
+                "z={z}: got={got}"
+            );
+            assert!(
+                got <= prev + 1e-15,
+                "non-monotonic at z={z}: {got} > {prev}"
+            );
+            prev = got;
+            if exp > 1e-300 {
+                let rel = (got - exp).abs() / exp;
+                assert!(rel < 1e-11, "z={z}: got={got:e} exp={exp:e} rel={rel:e}");
+            } else {
+                assert!(got < 1e-299, "z={z}: got={got:e}");
+            }
+            assert_eq!(z_pvalue_two_sided(-z), got);
+        }
+        assert_eq!(z_pvalue_two_sided(f64::INFINITY), 0.0);
+        assert_eq!(z_pvalue_two_sided(f64::NEG_INFINITY), 0.0);
+        assert!(z_pvalue_two_sided(f64::NAN).is_nan());
+    }
 }

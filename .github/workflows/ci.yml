@@ -41,6 +41,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - run: cargo test --features cli,cloud
       - run: cargo test --release --features cli,cloud
       - run: cargo test --no-default-features
 
@@ -58,12 +59,15 @@ jobs:
         with:
           python-version: "3.12"
       - uses: Swatinem/rust-cache@v2
-      - name: Install maturin, numpy & dask
-        run: python -m pip install --upgrade pip maturin numpy "dask[array]"
+      - name: Install maturin, numpy, dask & scikit-allel
+        run: python -m pip install --upgrade pip maturin numpy "dask[array]" scikit-allel
       - name: Build & install wheel
         run: |
           maturin build --release --out dist
           python -m pip install --force-reinstall dist/helixx-*.whl
+      - name: Run Python parity suite (scikit-allel)
+        if: runner.os != 'Windows'
+        run: python scripts/test_python.py --installed
       - name: Smoke test Python bindings & helixx.dask
         run: |
           python -c "

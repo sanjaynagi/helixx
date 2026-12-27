@@ -1336,4 +1336,143 @@ mod tests {
         assert_eq!(blk.dosages, vec![0, 1, 2, -1]);
         Ok(())
     }
+
+    #[test]
+    fn adversarial_vcf_parsers_match_reference() {
+        // 1. parse_u64_ascii: lengths 0..=21, leading zeros, u64::MAX, overflow, non-digits.
+        let ref_u64 = |b: &[u8]| -> Option<u64> {
+            if b.is_empty() {
+                return None;
+            }
+            std::str::from_utf8(b)
+                .ok()
+                .filter(|s| s.bytes().all(|c| c.is_ascii_digit()))
+                .and_then(|s| s.parse::<u64>().ok())
+        };
+        for s in [
+            "",
+            "0",
+            "1",
+            "1234567",
+            "12345678",
+            "123456789",
+            "0000000123",
+            "1234567890123456",
+            "123456789012345678",
+            "18446744073709551615",
+            "18446744073709551616",
+            "99999999999999999999",
+            "1234567a",
+            "12345678/",
+            "-1",
+            " 1234567",
+            "123456789012345x",
+        ] {
+            let b = s.as_bytes();
+            assert_eq!(parse_u64_ascii(b).ok(), ref_u64(b), "input={s:?}");
+        }
+
+        // 2. parse_gt_dosage: explicitly catch `./x`, `x/.`, `.|a`, non-digits, multiallelic.
+        for (gt, exp) in [
+            ("0/0", Some(0)),
+            ("0|0", Some(0)),
+            ("0/1", Some(1)),
+            ("1/0", Some(1)),
+            ("0|1", Some(1)),
+            ("1|0", Some(1)),
+            ("1/1", Some(2)),
+            ("1|1", Some(2)),
+            ("./.", Some(-1)),
+            (".|.", Some(-1)),
+            (".", Some(-1)),
+            ("0/.", Some(-1)),
+            ("./1", Some(-1)),
+            ("0/2", Some(-1)),
+            ("9|8", Some(-1)),
+            ("./x", None),
+            ("x/.", None),
+            (".|a", None),
+            ("a|.", None),
+            ("0:1", None),
+            ("0/0/0", None),
+            ("", None),
+            ("1", None),
+            ("x", None),
+        ] {
+            assert_eq!(parse_gt_dosage(gt.as_bytes()).ok(), exp, "gt={gt:?}");
+        }
+
+        // 3. find_gt_field + extract_gt_subfield across every byte offset (SWAR ':' boundary).
+        assert_eq!(find_gt_field(b"GT"), Some(0));
+        assert_eq!(find_gt_field(b"DP:GT:GQ"), Some(1));
+        assert_eq!(find_gt_field(b"AD:DP:GQ:PL:GT"), Some(4));
+        assert_eq!(find_gt_field(b"DP:GTX:GQ"), None);
+        assert_eq!(find_gt_field(b""), None);
+        for pad in 0..=32 {
+            let prefix = "x".repeat(pad);
+            let sample = format!("{prefix}:0/1:20:30:40");
+            assert_eq!(extract_gt_subfield(sample.as_bytes(), 0), prefix.as_bytes());
+            assert_eq!(extract_gt_subfield(sample.as_bytes(), 1), b"0/1");
+            assert_eq!(extract_gt_subfield(sample.as_bytes(), 2), b"20");
+            assert_eq!(extract_gt_subfield(sample.as_bytes(), 3), b"30");
+            assert_eq!(extract_gt_subfield(sample.as_bytes(), 4), b"40");
+            assert_eq!(extract_gt_subfield(sample.as_bytes(), 5), b".");
+        }
+
+        // 4. parse_snp_alleles: biallelic, triallelic, quadallelic, dupes, indels, empty/'.'.
+        assert_eq!(
+            parse_snp_alleles(b"A", b".", false).unwrap(),
+            Some((1, b'A', 0))
+        );
+        assert_eq!(
+            parse_snp_alleles(b"A", b"", false).unwrap(),
+            Some((1, b'A', 0))
+        );
+        assert_eq!(
+            parse_snp_alleles(b"A", b"C", false).unwrap(),
+            Some((2, b'A', b'C'))
+        );
+        assert_eq!(
+            parse_snp_alleles(b"A", b"C,G", false).unwrap(),
+            Some((3, b'A', b'C'))
+        );
+        assert_eq!(
+            parse_snp_alleles(b"A", b"C,G,T", false).unwrap(),
+            Some((4, b'A', b'C'))
+        );
+        for (r, a) in [
+            (&b"A"[..], &b"A"[..]),
+            (b"A", b"C,C"),
+            (b"A", b"C,A"),
+            (b"A", b"C,G,T,A"),
+            (b"AT", b"A"),
+            (b"a", b"c"),
+            (b"N", b"A"),
+            (b"A", b"C;G"),
+        ] {
+            assert!(parse_snp_alleles(r, a, false).is_err(), "({r:?}, {a:?})");
+            assert_eq!(parse_snp_alleles(r, a, true).unwrap(), None);
+        }
+
+        // 5. parse_gt_alleles: fast paths + arbitrary ploidy + malformed inputs.
+        let mut buf = Vec::new();
+        assert_eq!(parse_gt_alleles(b"0", 0, &mut buf).unwrap(), 1);
+        assert_eq!(buf, [0]);
+        assert_eq!(parse_gt_alleles(b"0/0", 0, &mut buf).unwrap(), 2);
+        assert_eq!(buf, [0, 0]);
+        assert_eq!(parse_gt_alleles(b"10|11/.", 12, &mut buf).unwrap(), 3);
+        assert_eq!(buf, [10, 11, -1]);
+        for bad in [
+            &b""[..],
+            b"0/",
+            b"/0",
+            b"0//1",
+            b".a",
+            b"2/0",
+            b"0/x",
+            b"9999999999999999999999",
+        ] {
+            assert!(parse_gt_alleles(bad, 2, &mut buf).is_err(), "bad={bad:?}");
+        }
+    }
 }
