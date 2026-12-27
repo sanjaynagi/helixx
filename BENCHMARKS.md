@@ -348,6 +348,30 @@ Head-to-head vs official **`ancIBD 0.8`** (`FiveStateTransitions` + `HaplotypeSh
 - **`pseudohaploid_pmr`** (`20,000` SNPs × `200` pseudo-haploid samples, `20%` missing = `398M` SNP-pairs): **`15.21 ms`** median (**`26.2B` SNP-pairs/s**), `READ`-estimated baseline `P0 = 0.5000`.
 - **`qp_dstat` / `qp_f3`**: one-call `ADMIXTOOLS`-style `D(A, B; C, D)` and `f3(C; A, B)` reusing `patterson_d`/`patterson_f3` and `block_jackknife_ratio` over configurable genomic blocks (default `5 Mbp`).
 
+## Post-Waves 8–13 end-to-end Python snapshot (Apple M4, `c297e0e`)
+
+Measured via PyO3 bindings against `scikit-allel 1.3.13` (median of 3–5 runs, 1 warmup, warm memory):
+
+| Benchmark | Shape | Reference | `helixx` | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| `observed_heterozygosity` | `10,000 × 1,246` | 110.60 ms | **0.30 ms** | **362.6×** |
+| `rogers_huff_r` (complete) | `500 × 2,000` | 221.19 ms | **0.60 ms** | **365.8×** |
+| `rogers_huff_r` (5% miss) | `500 × 2,000` | 310.62 ms | **1.06 ms** | **294.3×** |
+| `xpehh` (`use_threads=True`) | `10,000 × 200` | 499.58 ms | **2.22 ms** | **224.7×** |
+| `weir_cockerham_fst` (4 pops) | `20,000 × 400` | 237.58 ms | **1.24 ms** | **192.1×** |
+| `pairwise_distance` (euclidean) | `2,000 × 500` | 103.47 ms | **1.33 ms** | **77.5×** |
+| `xpehh` (`use_threads=True`) | `5,000 × 100` | 71.71 ms | **1.03 ms** | **69.5×** |
+| `windowed_garud_h` (win=500) | `100,000 × 200` | 21.36 ms | **1.74 ms** | **12.3×** |
+| `windowed_tajima_d` (win=500) | `100,000` sites, `n=100` | 6.30 ms | **0.57 ms** | **11.1×** |
+| `tajima_d` | `1,000,000` sites, `n=100` | 21.21 ms | **5.20 ms** | **4.1×** |
+| `prs_score` (no impute) | `10,000 × 1,000` | 3.70 ms (NumPy BLAS) | **3.34 ms** | **1.1×** |
+| `gwas_linear` | `10,000 × 500` | — | **0.63 ms** | — |
+| `gwas_logistic` | `2,000 × 500` | — | **1.69 ms** | — |
+| `king_kinship` | `10,000 × 500` | — | **1.72 ms** | — |
+| `grm` | `10,000 × 500` | — | **11.61 ms** | — |
+| `ld_clump` | `4,000` vars, `32,000` edges | — | **0.16 ms** | — |
+| `maximal_independent_set` | `256` samples, dense | — | **0.13 ms** | — |
+
 ## Environment and limits
 
 Apple M4, macOS 26.5.2, Rust 1.100.1 (aarch64, Cargo release defaults), Python 3.12, scikit-allel 1.3.13, bio2zarr 0.2.1. Cross-compilation for `x86_64-apple-darwin` passed (`cargo check --locked --release --target x86_64-apple-darwin --all-targets`). Runtime `x86_64` verification and external benchmarks were executed on Ubuntu 22.04, 72-core Intel Xeon Gold 6254 (AVX-512F). See [reproduction commands](README.md), [Cargo.lock](Cargo.lock) and [Python versions](scripts/requirements.txt). Both comparisons use warm local storage. Worker settings do not guarantee equal CPU utilisation. Cold caches, broad hardware coverage, very wide cohorts, and a public redistributable real-data store remain Phase 4 release checks.
