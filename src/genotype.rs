@@ -117,6 +117,54 @@ fn count_diploid_het_neon(row: &[i8]) -> Option<(u64, u64)> {
     Some((called_total, het_total))
 }
 
+/// AVX2 diploid `(called, het)` row counter on `x86_64` (16 diploid samples per 32-byte load).
+///
+/// # Safety
+/// Caller must verify `std::arch::is_x86_feature_detected!("avx2")`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn count_diploid_het_avx2(row: &[i8]) -> Option<(u64, u64)> {
+    use core::arch::x86_64::*;
+    let samples = row.len() / 2;
+    let mut called_total = 0u64;
+    let mut het_total = 0u64;
+    let mut i = 0usize;
+    let m2 = _mm256_set1_epi8(-2);
+    let ptr = row.as_ptr();
+    while samples - i >= 16 {
+        // SAFETY: `samples - i >= 16` guarantees 32 readable bytes at `ptr.add(i * 2)`.
+        let v = unsafe { _mm256_loadu_si256(ptr.add(i * 2).cast()) };
+        let below = _mm256_cmpgt_epi8(m2, v);
+        if _mm256_movemask_epi8(below) != 0 {
+            return None;
+        }
+        let eq_m2 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, m2)) as u32;
+        if (eq_m2 & !(eq_m2 >> 1)) & 0x5555_5555 != 0 {
+            return None;
+        }
+        let neg = _mm256_movemask_epi8(v) as u32;
+        let both_nonneg = ((neg | (neg >> 1)) & 0x5555_5555) ^ 0x5555_5555;
+        let swapped = _mm256_or_si256(_mm256_srli_epi16(v, 8), _mm256_slli_epi16(v, 8));
+        let eq_pair = _mm256_movemask_epi8(_mm256_cmpeq_epi16(v, swapped)) as u32;
+        let diff_mask = (!eq_pair) & 0x5555_5555;
+        called_total += u64::from(both_nonneg.count_ones());
+        het_total += u64::from((both_nonneg & diff_mask).count_ones());
+        i += 16;
+    }
+    while i < samples {
+        let a = row[i * 2];
+        let b = row[i * 2 + 1];
+        if a < -2 || b < -2 || (a == -2 && b != -2) {
+            return None;
+        }
+        let ok = a >= 0 && b >= 0;
+        called_total += u64::from(ok);
+        het_total += u64::from(ok && a != b);
+        i += 1;
+    }
+    Some((called_total, het_total))
+}
+
 /// Per-variant observed heterozygosity (matching `scikit-allel.heterozygosity_observed`).
 /// Returns `NaN` for variants with zero complete called genotypes.
 pub fn observed_heterozygosity(
@@ -145,7 +193,35 @@ pub fn observed_heterozygosity(
                     }
                 }
             }
-            #[cfg(not(target_arch = "aarch64"))]
+            #[cfg(target_arch = "x86_64")]
+            {
+                let res = if is_x86_feature_detected!("avx2") {
+                    // SAFETY: runtime-verified `avx2` support above.
+                    unsafe { count_diploid_het_avx2(row) }
+                } else {
+                    let mut bad = false;
+                    let (mut c, mut h) = (0u64, 0u64);
+                    for &[a, b] in row.as_chunks::<2>().0 {
+                        if a < -2 || b < -2 || (a == -2 && b != -2) {
+                            bad = true;
+                            break;
+                        }
+                        let ok = a >= 0 && b >= 0;
+                        c += u64::from(ok);
+                        h += u64::from(ok && a != b);
+                    }
+                    if bad { None } else { Some((c, h)) }
+                };
+                if let Some((c, h)) = res {
+                    called = c;
+                    het = h;
+                } else {
+                    for &[a, b] in row.as_chunks::<2>().0 {
+                        classify_call(&[a, b])?;
+                    }
+                }
+            }
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
             {
                 let mut bad = 0u8;
                 for &[a, b] in row.as_chunks::<2>().0 {

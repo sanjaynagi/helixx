@@ -2,7 +2,7 @@
 name = "helixx"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 authors = ["Sanjay Curtis Nagi"]
 license = "MIT"
 description = "Ultrafast population & statistical genetics in Rust with streaming VCF Zarr, PLINK 1/2, VCF/BCF, tskit, cloud I/O, CLI, and Python bindings"

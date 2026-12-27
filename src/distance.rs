@@ -563,7 +563,77 @@ fn scan_grm_row_u8(row: &[i8]) -> Result<(u64, usize, bool)> {
         Ok((sum, called, has_missing))
     }
 
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2")]
+        unsafe fn scan_avx2(row: &[i8]) -> Result<(u64, usize, bool)> {
+            use core::arch::x86_64::*;
+            let mut sum = 0u64;
+            let mut called = 0usize;
+            let mut has_missing = false;
+            let mut i = 0usize;
+            let two = _mm256_set1_epi8(2);
+            let zero = _mm256_setzero_si256();
+            let ptr = row.as_ptr();
+            while row.len() - i >= 32 {
+                // SAFETY: `row.len() - i >= 32` guarantees 32 readable bytes at `ptr.add(i)`.
+                let v = unsafe { _mm256_loadu_si256(ptr.add(i).cast()) };
+                if _mm256_movemask_epi8(_mm256_cmpgt_epi8(v, two)) != 0 {
+                    return Err(ERROR.into());
+                }
+                let is_miss = _mm256_cmpgt_epi8(zero, v);
+                let called_mask = !(_mm256_movemask_epi8(is_miss) as u32);
+                called += called_mask.count_ones() as usize;
+                if called_mask != u32::MAX {
+                    has_missing = true;
+                }
+                let vals = _mm256_andnot_si256(is_miss, v);
+                let sad = _mm256_sad_epu8(vals, zero);
+                let lo =
+                    _mm256_extract_epi64::<0>(sad) as u64 + _mm256_extract_epi64::<1>(sad) as u64;
+                let hi =
+                    _mm256_extract_epi64::<2>(sad) as u64 + _mm256_extract_epi64::<3>(sad) as u64;
+                sum += lo + hi;
+                i += 32;
+            }
+            for &value in &row[i..] {
+                let gu = value as u8;
+                if gu.wrapping_sub(3) < 125 {
+                    return Err(ERROR.into());
+                }
+                if gu >= 128 {
+                    has_missing = true;
+                } else {
+                    sum += u64::from(gu);
+                    called += 1;
+                }
+            }
+            Ok((sum, called, has_missing))
+        }
+
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime-verified `avx2` support above.
+            return unsafe { scan_avx2(row) };
+        }
+        let mut sum = 0u64;
+        let mut called = 0usize;
+        let mut has_missing = false;
+        for &value in row {
+            let gu = value as u8;
+            if gu.wrapping_sub(3) < 125 {
+                return Err(ERROR.into());
+            }
+            if gu >= 128 {
+                has_missing = true;
+            } else {
+                sum += u64::from(gu);
+                called += 1;
+            }
+        }
+        Ok((sum, called, has_missing))
+    }
+
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         let mut sum = 0u64;
         let mut called = 0usize;

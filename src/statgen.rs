@@ -303,7 +303,38 @@ pub fn prs_score(
                     }
                 }
             }
-            #[cfg(not(target_arch = "aarch64"))]
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx2")]
+                unsafe fn validate_avx2(row: &[i8]) -> bool {
+                    use core::arch::x86_64::*;
+                    let two = _mm256_set1_epi8(2);
+                    let mut i = 0usize;
+                    let ptr = row.as_ptr();
+                    while row.len() - i >= 32 {
+                        // SAFETY: `row.len() - i >= 32` guarantees 32 readable bytes.
+                        let invalid = _mm256_cmpgt_epi8(
+                            unsafe { _mm256_loadu_si256(ptr.add(i).cast()) },
+                            two,
+                        );
+                        if _mm256_movemask_epi8(invalid) != 0 {
+                            return false;
+                        }
+                        i += 32;
+                    }
+                    row[i..].iter().all(|&g| g <= 2)
+                }
+                let ok = if is_x86_feature_detected!("avx2") {
+                    // SAFETY: runtime-verified `avx2` support above.
+                    unsafe { validate_avx2(row) }
+                } else {
+                    row.iter().all(|&g| g <= 2)
+                };
+                if !ok {
+                    return Err("prs_score expects diploid dosages in 0, 1, 2, or <0".into());
+                }
+            }
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
             {
                 for &g in row {
                     if g > 2 {

@@ -131,6 +131,7 @@ pub(crate) fn gram_tile_4x4(
 /// Caller must verify `avx2` and `fma` support; all eight slices must have equal length.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
 #[inline]
 unsafe fn gram_tile_4x4_avx2(
     r0: &[f64],

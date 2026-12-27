@@ -342,7 +342,7 @@ fn decode_bcf_gt_batch(payload: &[u8], out: &mut [i8]) -> bool {
     let mut i = 0usize;
     let mut saw_end: bool;
 
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         saw_end = false;
     }
@@ -387,6 +387,49 @@ fn decode_bcf_gt_batch(payload: &[u8], out: &mut [i8]) -> bool {
                 i += 16;
             }
             saw_end = vmaxvq_u8(any_end) != 0;
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2")]
+        unsafe fn decode_avx2(payload: &[u8], out: &mut [i8]) -> (usize, bool) {
+            use core::arch::x86_64::*;
+            let len = payload.len();
+            let mut idx = 0usize;
+            let v_end = _mm256_set1_epi8(0x81_u8 as i8);
+            let v_miss = _mm256_set1_epi8(0x80_u8 as i8);
+            let v_one = _mm256_set1_epi8(1);
+            let v_neg1 = _mm256_set1_epi8(-1);
+            let v_neg2 = _mm256_set1_epi8(-2);
+            let v_7f = _mm256_set1_epi8(0x7f);
+            let mut any_end = _mm256_setzero_si256();
+            let src = payload.as_ptr();
+            let dst = out.as_mut_ptr();
+            while len - idx >= 32 {
+                // SAFETY: `len - idx >= 32` guarantees 32 readable/writable bytes.
+                unsafe {
+                    let input = _mm256_loadu_si256(src.add(idx).cast());
+                    let end_mask = _mm256_cmpeq_epi8(input, v_end);
+                    let miss_mask = _mm256_cmpeq_epi8(input, v_miss);
+                    any_end = _mm256_or_si256(any_end, end_mask);
+                    let shifted = _mm256_and_si256(_mm256_srli_epi16(input, 1), v_7f);
+                    let mut allele = _mm256_sub_epi8(shifted, v_one);
+                    allele = _mm256_blendv_epi8(allele, v_neg1, miss_mask);
+                    allele = _mm256_blendv_epi8(allele, v_neg2, end_mask);
+                    _mm256_storeu_si256(dst.add(idx).cast(), allele);
+                }
+                idx += 32;
+            }
+            (idx, _mm256_movemask_epi8(any_end) != 0)
+        }
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime-verified `avx2` support above.
+            let (done, found_end) = unsafe { decode_avx2(payload, out) };
+            i = done;
+            saw_end = found_end;
+        } else {
+            saw_end = false;
         }
     }
 

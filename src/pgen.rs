@@ -655,7 +655,41 @@ fn invert_dosage_row(out: &mut [i8]) {
             }
         }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[target_feature(enable = "avx2")]
+        unsafe fn invert_avx2(out: &mut [i8]) {
+            use core::arch::x86_64::*;
+            let outside = _mm256_set1_epi8(0xfd_u8 as i8);
+            let bit1 = _mm256_set1_epi8(2);
+            let zero = _mm256_setzero_si256();
+            let mut i = 0usize;
+            let ptr = out.as_mut_ptr();
+            while out.len() - i >= 32 {
+                // SAFETY: `out.len() - i >= 32` guarantees 32 writable bytes at `ptr.add(i)`.
+                unsafe {
+                    let p = ptr.add(i).cast();
+                    let x = _mm256_loadu_si256(p);
+                    let eq = _mm256_cmpeq_epi8(_mm256_and_si256(x, outside), zero);
+                    let flip = _mm256_and_si256(eq, bit1);
+                    _mm256_storeu_si256(p, _mm256_xor_si256(x, flip));
+                }
+                i += 32;
+            }
+            for slot in &mut out[i..] {
+                *slot = invert_dosage(*slot);
+            }
+        }
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime-verified `avx2` support above.
+            unsafe { invert_avx2(out) };
+            return;
+        }
+        for slot in out.iter_mut() {
+            *slot = invert_dosage(*slot);
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         for slot in out.iter_mut() {
             *slot = invert_dosage(*slot);
