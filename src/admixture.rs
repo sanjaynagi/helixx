@@ -12,18 +12,22 @@ fn check_biallelic(c: &Counts) -> Result<()> {
 /// population heterozygosity (Patterson et al. 2012).
 #[inline]
 pub fn h_hat(ac: &Counts) -> f64 {
-    let n0 = ac.alleles[0];
-    let n1 = ac.alleles[1];
+    let n0 = u128::from(ac.alleles[0]);
+    let n1 = u128::from(ac.alleles[1]);
     let an = n0 + n1;
     if an < 2 {
         return f64::NAN;
     }
-    (n0 as u128 * n1 as u128) as f64 / (an as u128 * (an - 1) as u128) as f64
+    if an <= (u64::MAX as u128) {
+        (n0 * n1) as f64 / (an * (an - 1)) as f64
+    } else {
+        (n0 as f64 * n1 as f64) / (an as f64 * (an - 1) as f64)
+    }
 }
 
 #[inline]
 fn alt_freq(ac: &Counts) -> (f64, f64) {
-    let an = ac.alleles[0] + ac.alleles[1];
+    let an = u128::from(ac.alleles[0]) + u128::from(ac.alleles[1]);
     if an == 0 {
         (f64::NAN, 0.0)
     } else {
@@ -151,9 +155,9 @@ pub fn patterson_f3(
         check_biallelic(cc)?;
         check_biallelic(ca)?;
         check_biallelic(cb)?;
-        let sc_u = cc.alleles[0].wrapping_add(cc.alleles[1]);
-        let sa_u = ca.alleles[0].wrapping_add(ca.alleles[1]);
-        let sb_u = cb.alleles[0].wrapping_add(cb.alleles[1]);
+        let sc_u = u128::from(cc.alleles[0]) + u128::from(cc.alleles[1]);
+        let sa_u = u128::from(ca.alleles[0]) + u128::from(ca.alleles[1]);
+        let sb_u = u128::from(cb.alleles[0]) + u128::from(cb.alleles[1]);
         let inv_sc = if sc_u == 0 {
             f64::NAN
         } else {

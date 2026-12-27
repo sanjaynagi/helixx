@@ -407,8 +407,12 @@ fn apply_difflist(data: &[u8], pos: &mut usize, out: &mut [i8]) -> Result<()> {
                     let bit_shift = (val_idx & 3) * 2;
                     let b0 = vals[byte_idx] as u32;
                     let b1 = vals[byte_idx + 1] as u32;
-                    let b2 = vals[byte_idx + 2] as u32;
-                    let codes = (b0 | (b1 << 8) | (b2 << 16)) >> bit_shift;
+                    let codes = if bit_shift == 0 {
+                        b0 | (b1 << 8)
+                    } else {
+                        let b2 = vals[byte_idx + 2] as u32;
+                        (b0 | (b1 << 8) | (b2 << 16)) >> bit_shift
+                    };
                     out[s_idx + c1] = DOSAGES[(codes & 3) as usize];
                     out[s_idx + c2] = DOSAGES[((codes >> 2) & 3) as usize];
                     out[s_idx + c3] = DOSAGES[((codes >> 4) & 3) as usize];
@@ -1442,6 +1446,11 @@ mod tests {
             (400, (0..65).map(|i| i * 5).collect::<Vec<_>>()),
             (2000, (0..130).map(|i| i * 15).collect::<Vec<_>>()),
             (5000, vec![1, 300, 1200, 4999]), // multi-byte deltas
+            // Regression: remaining == 8 and val_idx % 4 == 0 (count=12 -> vals.len()=3).
+            (
+                400,
+                vec![0, 128, 256, 384, 385, 386, 387, 388, 389, 390, 391, 392],
+            ),
         ] {
             let count = indices.len();
             let mut data = Vec::new();

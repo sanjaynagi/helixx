@@ -626,7 +626,7 @@ impl ReadableStorageTraits for CloudStore {
                     let Some(c) = self.fetch_into(rel, Some(header), &mut buf)? else {
                         return Ok(None);
                     };
-                    if c == 206 || c == 200 {
+                    if c == 206 {
                         dc.write(&ck, &buf);
                     }
                     c
@@ -650,10 +650,19 @@ impl ReadableStorageTraits for CloudStore {
             return Ok(Some(Box::new(std::iter::once(Ok(slice.into())))));
         }
 
-        // Coalesce sorted bounded ranges separated by <= COALESCE_GAP bytes.
+        // Zero-length bounded ranges are already empty — never coalesce them into a cluster
+        // where a past-EOF offset could extend `c_end` past the object size.
         type Span = (usize, u64, Option<u64>);
         type Cluster = (u64, Option<u64>, Vec<Span>);
-        let mut ordered: Vec<Span> = resolved;
+        let mut ordered: Vec<Span> = resolved
+            .into_iter()
+            .filter(|&(_, s, e)| e != Some(s))
+            .collect();
+        if ordered.is_empty() {
+            return Ok(Some(Box::new(
+                (0..requested.len()).map(|_| Ok(Vec::new().into())),
+            )));
+        }
         ordered.sort_by_key(|&(_, s, _)| s);
         let mut clusters: Vec<Cluster> = Vec::new();
         for item in ordered {
@@ -687,7 +696,7 @@ impl ReadableStorageTraits for CloudStore {
                     let Some(c) = self.fetch_into(rel, Some(header), &mut buf)? else {
                         return Ok(None);
                     };
-                    if c == 206 || c == 200 {
+                    if c == 206 {
                         dc.write(&ck, &buf);
                     }
                     c

@@ -154,8 +154,9 @@ fn normalize_complete_rows(
             }
             let sum_f = sum as f64;
             let mean = sum_f / n;
-            let ss = sum_squares as f64 - (sum_f * sum_f) / n;
-            if ss > 0.0 {
+            let num = (n_samples as i128) * (sum_squares as i128) - (sum as i128) * (sum as i128);
+            if num > 0 {
+                let ss = (num as f64) / n;
                 let inv_norm = 1.0 / ss.sqrt();
                 normalize_row_neon(
                     row,
@@ -373,9 +374,9 @@ fn pair_corrcoef(a: &[i8], b: &[i8], a_complete: bool, b_complete: bool) -> f64 
     if n < 2 {
         return f64::NAN;
     }
-    let cov = (n * sxy - sx * sy) as f64;
-    let vx = (n * sxx - sx * sx) as f64;
-    let vy = (n * syy - sy * sy) as f64;
+    let cov = (i128::from(n) * i128::from(sxy) - i128::from(sx) * i128::from(sy)) as f64;
+    let vx = (i128::from(n) * i128::from(sxx) - i128::from(sx) * i128::from(sx)) as f64;
+    let vy = (i128::from(n) * i128::from(syy) - i128::from(sy) * i128::from(sy)) as f64;
     if vx <= 0.0 || vy <= 0.0 {
         return f64::NAN;
     }
@@ -637,9 +638,9 @@ fn finalize_r(n: i64, sx: i64, sy: i64, sxx: i64, syy: i64, sxy: i64) -> f64 {
     if n < 2 {
         return f64::NAN;
     }
-    let cov = (n * sxy - sx * sy) as f64;
-    let vx = (n * sxx - sx * sx) as f64;
-    let vy = (n * syy - sy * sy) as f64;
+    let cov = (i128::from(n) * i128::from(sxy) - i128::from(sx) * i128::from(sy)) as f64;
+    let vx = (i128::from(n) * i128::from(sxx) - i128::from(sx) * i128::from(sx)) as f64;
+    let vy = (i128::from(n) * i128::from(syy) - i128::from(sy) * i128::from(sy)) as f64;
     if vx <= 0.0 || vy <= 0.0 {
         return f64::NAN;
     }

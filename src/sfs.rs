@@ -134,7 +134,7 @@ pub fn watterson_theta(
     }
     let mut seg = 0u64;
     let mut max_n = 0u64;
-    let accessible = match callable {
+    let accessible: u128 = match callable {
         Callable::All => {
             let mut prev = 0u64;
             for (&pos, c) in positions.iter().zip(counts) {
@@ -150,7 +150,7 @@ pub fn watterson_theta(
                 }
                 max_n = max_n.max(c.called());
             }
-            stop - start + 1
+            u128::from(stop - start) + 1
         }
         Callable::Intervals(ranges) => {
             for w in positions.windows(2) {
@@ -158,7 +158,7 @@ pub fn watterson_theta(
                     return Err("positions must be sorted ascending".into());
                 }
             }
-            let mut total = 0u64;
+            let mut total = 0u128;
             for &(a, b) in ranges {
                 if b < start {
                     continue;
@@ -171,7 +171,7 @@ pub fn watterson_theta(
                 if lo > hi {
                     continue;
                 }
-                total += hi - lo + 1;
+                total += u128::from(hi - lo) + 1;
                 let first = positions.partition_point(|&pos| pos < lo);
                 let end = positions.partition_point(|&pos| pos <= hi);
                 for c in &counts[first..end] {
@@ -376,12 +376,10 @@ pub fn joint_sfs(
     let total = rows.checked_mul(cols).ok_or("joint_sfs shape overflow")?;
     let mut out = vec![0u64; total];
     for (&a, &b) in dac1.iter().zip(dac2) {
-        let i = a as usize;
-        let j = b as usize;
-        if i > n1 || j > n2 {
+        if a > n1 as u64 || b > n2 as u64 {
             return Err("derived allele count exceeds n".into());
         }
-        out[i * cols + j] += 1;
+        out[a as usize * cols + b as usize] += 1;
     }
     Ok((out, n1 + 1, cols))
 }
@@ -524,10 +522,10 @@ pub fn fay_wu_h(dac: &[u64], n: usize, normed: bool) -> Result<f64> {
     let mut theta_h = 0.0f64;
     let mut seg = 0u64;
     for &c in dac {
-        let ci = c as usize;
-        if ci > n {
+        if c > n as u64 {
             return Err("derived allele count exceeds n".into());
         }
+        let ci = c as usize;
         if ci > 0 && ci < n {
             let cf = ci as f64;
             theta_pi += 2.0 * cf * (nf - cf);

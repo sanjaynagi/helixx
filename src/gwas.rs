@@ -219,7 +219,13 @@ pub fn t_pvalue_two_sided(t: f64, df: f64) -> f64 {
     if !t.is_finite() || !df.is_finite() || df <= 0.0 {
         return f64::NAN;
     }
-    let x = df / (df + t * t);
+    let t2 = t * t;
+    // For huge df, `df / (df + t^2)` loses precision to cancellation; switch smoothly
+    // to the exact normal limit (error O(t^4 / df), < 1e-10 for df >= 1e12).
+    if df >= 1e12 {
+        return z_pvalue_two_sided(t);
+    }
+    let x = df / (df + t2);
     betai(0.5 * df, 0.5, x).clamp(0.0, 1.0)
 }
 

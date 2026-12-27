@@ -434,6 +434,11 @@ pub fn find_ibd(
     if !options.min_cm.is_finite() || options.min_cm < 0.0 {
         return Err("IBIS min_cm must be finite and non-negative".into());
     }
+    if let Some(m2) = options.min_cm_ibd2
+        && (!m2.is_finite() || m2 < 0.0)
+    {
+        return Err("IBIS min_cm_ibd2 must be finite and non-negative".into());
+    }
     if let Some(m) = options.map_cm
         && (m.len() != n_variants
             || m.iter().any(|x| !x.is_finite())

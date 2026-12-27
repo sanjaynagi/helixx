@@ -125,7 +125,8 @@ fn read_allele_pair_bytes(
                         .ok_or("invalid allele offsets")?;
                     let len = u32::from_le_bytes(lb.try_into().unwrap()) as usize;
                     cursor = cursor
-                        .checked_add(4 + len)
+                        .checked_add(4)
+                        .and_then(|c| c.checked_add(len))
                         .filter(|&e| e <= raw.len())
                         .ok_or("invalid allele offsets")?;
                 }

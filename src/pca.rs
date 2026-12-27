@@ -39,8 +39,14 @@ pub struct PcaResult {
 impl PcaResult {
     /// Project additional `(n_features, n_samples)` genotype dosages into this PC space.
     pub fn transform(&self, gn: &[f64], n_features: usize, n_samples: usize) -> Result<Vec<f64>> {
-        if n_features != self.n_features || gn.len() != n_features * n_samples {
+        let expected = n_features
+            .checked_mul(n_samples)
+            .ok_or("genotype matrix shape overflow for PCA transform")?;
+        if n_features != self.n_features || gn.len() != expected {
             return Err("invalid dosage matrix shape for PCA transform".into());
+        }
+        if gn.iter().any(|x| !x.is_finite()) {
+            return Err("PCA transform input contains non-finite value".into());
         }
         let mut coords = vec![0.0f64; n_samples * self.n_components];
         for f in 0..n_features {

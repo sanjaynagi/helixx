@@ -801,7 +801,7 @@ fn weir_cockerham_fst_flat(
                         het1 += h1;
                         let an_p = a0 + a1;
                         an[p] = an_p;
-                        n_pop[p] = (an_p / 2) as f64;
+                        n_pop[p] = an_p as f64 * 0.5;
                     }
                     let off = l * 2;
                     write_wc_row(
@@ -911,7 +911,7 @@ fn weir_cockerham_fst_flat(
                         het1 += t[3];
                         let an_p = t[0] + t[1];
                         an[p] = an_p;
-                        n_pop[p] = (an_p / 2) as f64;
+                        n_pop[p] = an_p as f64 * 0.5;
                     }
                     let off = l * 2;
                     write_wc_row(
@@ -1017,7 +1017,7 @@ fn weir_cockerham_fst_flat(
                     }
                 }
             }
-            n_pop[p_idx] = (an[p_idx] / 2) as f64;
+            n_pop[p_idx] = an[p_idx] as f64 * 0.5;
         }
         write_wc_row(
             n_alleles, r, rf, ac, an, n_pop, het_allele, ac_total, a_row, b_row, c_row,

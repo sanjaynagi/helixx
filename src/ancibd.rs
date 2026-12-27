@@ -443,7 +443,7 @@ fn pack_gp_sample_major(gp: &[f64], af: &[f64], n_samples: usize, err: f64) -> V
                 continue;
             }
             let gs = g0 + g1 + g2;
-            if gs <= 0.0 {
+            if !gs.is_finite() || gs <= 0.0 {
                 dst[l] = [lc.sq_q, lc.sq_p];
                 continue;
             }
@@ -1699,7 +1699,8 @@ fn resolve_af_from_gp(
             let mut c = 0usize;
             for chunk in row.as_chunks::<3>().0 {
                 let tot = chunk[0] + chunk[1] + chunk[2];
-                if chunk.iter().all(|x| x.is_finite() && *x >= 0.0) && tot > 0.0 {
+                if chunk.iter().all(|x| x.is_finite() && *x >= 0.0) && tot > 0.0 && tot.is_finite()
+                {
                     s += (chunk[1] + 2.0 * chunk[2]) / (2.0 * tot);
                     c += 1;
                 }

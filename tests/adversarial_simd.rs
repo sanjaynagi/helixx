@@ -358,3 +358,72 @@ fn genotype_het_and_sfs_tajima_boundary_checks() {
         );
     }
 }
+
+#[test]
+fn audit_regression_checks() {
+    // 1. rare::beta_maf_weights returns 0.0 (not +inf) at maf == 0 for a > 1.
+    let w23 = helixx::rare::beta_maf_weights(&[0.0, 1.0, 0.2], 2.0, 3.0);
+    assert_eq!(w23[0], 0.0);
+    assert_eq!(w23[1], 0.0);
+    assert!(w23[2].is_finite() && w23[2] > 0.0);
+    let w25 = helixx::rare::beta_maf_weights(&[0.0, 1.0], 2.0, 5.0);
+    assert_eq!(w25, vec![0.0, 0.0]);
+    let w_half = helixx::rare::beta_maf_weights(&[0.0], 0.5, 25.0);
+    assert!(w_half[0].is_infinite() && w_half[0] > 0.0);
+
+    // 2. genotype::weir_cockerham_fst handles half-called genotypes without FST > 1.0.
+    let calls = [0i8, 0, 0, 0, 0, -1, 1, 1, 1, 1];
+    let wc = helixx::genotype::weir_cockerham_fst(&calls, 1, 5, &[&[0, 1, 2], &[3, 4]], 1).unwrap();
+    let (a, b, c) = (&wc.a[0], &wc.b[0], &wc.c[0]);
+    let fst = (a[0] + a[1]) / (a[0] + a[1] + b[0] + b[1] + c[0] + c[1]);
+    assert!(
+        (fst - 1.0).abs() < 1e-12,
+        "fixed SNP with half-call gave FST={fst}"
+    );
+
+    // 3. gwas::t_pvalue_two_sided avoids catastrophic rounding to 1.0 at huge df.
+    let p_huge = helixx::gwas::t_pvalue_two_sided(10.0, 1e18);
+    let z_ref = helixx::gwas::z_pvalue_two_sided(10.0);
+    assert!(
+        (p_huge - z_ref).abs() < 1e-30 && p_huge > 0.0,
+        "t_pvalue_two_sided(10, 1e18)={p_huge:e} vs z={z_ref:e}"
+    );
+    let p_16 = helixx::gwas::t_pvalue_two_sided(1.0, 1e16);
+    assert!((p_16 - 0.31731050786291415).abs() < 1e-10);
+
+    // 4. admixture::h_hat / patterson_f2 / patterson_f3 avoid u64 overflow.
+    let c_ov = Counts {
+        alleles: [u64::MAX, 2, 0, 0],
+        complete: 0,
+        incomplete: 0,
+    };
+    let c_ok = Counts {
+        alleles: [10, 10, 0, 0],
+        complete: 10,
+        incomplete: 0,
+    };
+    assert!(helixx::admixture::h_hat(&c_ov).is_finite());
+    assert!(helixx::admixture::patterson_f2(&[c_ov], &[c_ok]).unwrap()[0].is_finite());
+    let (f3n, f3d) = helixx::admixture::patterson_f3(&[c_ov], &[c_ok], &[c_ok]).unwrap();
+    assert!(f3n[0].is_finite() && f3d[0].is_finite());
+
+    // 5. sfs::watterson_theta handles full 1..=u64::MAX without overflow.
+    let theta =
+        helixx::sfs::watterson_theta(&[1, 2], &[c_ok, c_ok], 1, u64::MAX, helixx::Callable::All)
+            .unwrap();
+    assert!(theta.is_finite() && theta > 0.0);
+
+    // 6. ibis::find_ibd validates min_cm_ibd2.
+    assert!(
+        helixx::ibis::find_ibd(
+            &[0, 1, 2, 0],
+            &[10, 20],
+            2,
+            helixx::ibis::IbisOptions {
+                min_cm_ibd2: Some(f64::NAN),
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+}

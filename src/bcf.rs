@@ -128,14 +128,14 @@ fn read_typed_len(buf: &[u8], cur: &mut usize) -> Result<(u8, usize)> {
     if n == 15 {
         let len_td = *buf.get(*cur).ok_or("truncated BCF length descriptor")?;
         *cur += 1;
-        n = match len_td & 0x0f {
-            1 => {
+        n = match len_td {
+            0x11 => {
                 let raw = *buf.get(*cur).ok_or("truncated BCF int8 length")? as i8;
                 let v = usize::try_from(raw).map_err(|_| "negative BCF int8 vector length")?;
                 *cur += 1;
                 v
             }
-            2 => {
+            0x12 => {
                 let b = buf
                     .get(*cur..*cur + 2)
                     .ok_or("truncated BCF int16 length")?;
@@ -143,7 +143,7 @@ fn read_typed_len(buf: &[u8], cur: &mut usize) -> Result<(u8, usize)> {
                 let raw = i16::from_le_bytes(b.try_into().unwrap());
                 usize::try_from(raw).map_err(|_| "negative BCF int16 vector length")?
             }
-            3 => {
+            0x13 => {
                 let b = buf
                     .get(*cur..*cur + 4)
                     .ok_or("truncated BCF int32 length")?;
@@ -176,6 +176,7 @@ fn read_typed_int(buf: &[u8], cur: &mut usize) -> Result<u32> {
     if pos < buf.len() {
         let td = buf[pos];
         if td >> 4 == 0 {
+            let _ = type_elem_size(td & 0x0f)?;
             *cur = pos + 1;
             return Ok(0);
         }
@@ -249,19 +250,19 @@ fn skip_typed(buf: &[u8], cur: &mut usize) -> Result<()> {
     if n == 15 {
         let len_td = *buf.get(pos).ok_or("truncated BCF length descriptor")?;
         pos += 1;
-        n = match len_td & 0x0f {
-            1 => {
+        n = match len_td {
+            0x11 => {
                 let raw = *buf.get(pos).ok_or("truncated BCF int8 length")? as i8;
                 pos += 1;
                 usize::try_from(raw).map_err(|_| "negative BCF int8 vector length")?
             }
-            2 => {
+            0x12 => {
                 let b = buf.get(pos..pos + 2).ok_or("truncated BCF int16 length")?;
                 pos += 2;
                 let raw = i16::from_le_bytes([b[0], b[1]]);
                 usize::try_from(raw).map_err(|_| "negative BCF int16 vector length")?
             }
-            3 => {
+            0x13 => {
                 let b = buf.get(pos..pos + 4).ok_or("truncated BCF int32 length")?;
                 pos += 4;
                 let raw = i32::from_le_bytes([b[0], b[1], b[2], b[3]]);
@@ -667,21 +668,25 @@ impl BcfDataset {
                     .ok_or("BCF PASS filtering requires PASS in header")?;
                 let mut f_ok = f_n == 1;
                 if f_n == 1 {
-                    let fid = match f_ty {
-                        1 => *shared.get(cur).ok_or("truncated BCF filter")? as u32,
+                    let fid_i = match f_ty {
+                        1 => *shared.get(cur).ok_or("truncated BCF filter")? as i8 as i32,
                         2 => {
                             let b = shared.get(cur..cur + 2).ok_or("truncated BCF filter")?;
-                            u16::from_le_bytes(b.try_into().unwrap()) as u32
+                            i16::from_le_bytes(b.try_into().unwrap()) as i32
                         }
                         3 => {
                             let b = shared.get(cur..cur + 4).ok_or("truncated BCF filter")?;
-                            u32::from_le_bytes(b.try_into().unwrap())
+                            i32::from_le_bytes(b.try_into().unwrap())
                         }
                         _ => {
                             f_ok = false;
-                            u32::MAX
+                            -1
                         }
                     };
+                    if fid_i < 0 {
+                        f_ok = false;
+                    }
+                    let fid = fid_i.max(0) as u32;
                     passed = f_ok
                         && (fid == pass_id
                             || self.filter_ids.get(&fid).map(String::as_str) == Some("PASS"));
@@ -826,6 +831,8 @@ impl BcfDataset {
                                 Some(f) if f != a => het = true,
                                 Some(_) => {}
                             }
+                        } else {
+                            return Err("BCF allele index out of range".into());
                         }
                     }
                     if missing || first.is_none() {
@@ -1026,6 +1033,8 @@ mod tests {
             &[0x12, 0x01],
             &[0x13, 0x01, 0x02],
             &[0xf1, 0x11, 0xff],
+            &[0x04],
+            &[0xf1, 0x01, 2],
             &[0x1f],
             &[],
         ] {

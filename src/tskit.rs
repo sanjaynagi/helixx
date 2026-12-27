@@ -22,7 +22,7 @@ const DTYPE_FLOAT64: u8 = 9;
 struct AlleleScratch<'a, const K: usize> {
     bytes: Vec<&'a [u8]>,
     counts: Vec<[u32; K]>,
-    idx: Vec<u16>,
+    idx: Vec<usize>,
 }
 
 impl<const K: usize> AlleleScratch<'_, K> {
@@ -322,25 +322,48 @@ impl TreeSequence {
             if p < 0 || (p as usize) >= n_nodes || c < 0 || (c as usize) >= n_nodes {
                 return Err("edge node index out of bounds".into());
             }
-            if !matches!(
-                edge_left[e].partial_cmp(&edge_right[e]),
-                Some(std::cmp::Ordering::Less)
-            ) {
-                return Err("edge left must be < right".into());
+            if p == c {
+                return Err("edge parent and child must differ".into());
+            }
+            if !edge_left[e].is_finite()
+                || !edge_right[e].is_finite()
+                || edge_left[e] < 0.0
+                || edge_right[e] > sequence_length
+                || !matches!(
+                    edge_left[e].partial_cmp(&edge_right[e]),
+                    Some(std::cmp::Ordering::Less)
+                )
+            {
+                return Err(
+                    "edge interval must satisfy 0 <= left < right <= sequence_length".into(),
+                );
             }
         }
 
-        let edge_insertion_order: Vec<u32> = match ks.get_i32_opt("indexes/edge_insertion_order")? {
-            Some(v) if v.len() == n_edges => {
-                let mut out = Vec::with_capacity(n_edges);
-                for x in v {
-                    if x < 0 || (x as usize) >= n_edges {
-                        return Err("edge_insertion_order index out of bounds".into());
-                    }
-                    out.push(x as u32);
+        let validate_order = |v: Vec<i32>, coords: &[f64], label: &str| -> Result<Vec<u32>> {
+            let mut out = Vec::with_capacity(n_edges);
+            let mut seen = vec![false; n_edges];
+            let mut prev = f64::NEG_INFINITY;
+            for x in v {
+                if x < 0 || (x as usize) >= n_edges {
+                    return Err(format!("{label} index out of bounds").into());
                 }
-                out
+                let idx = x as usize;
+                if seen[idx] {
+                    return Err(format!("{label} contains duplicate edge index").into());
+                }
+                seen[idx] = true;
+                let cur = coords[idx];
+                if cur < prev {
+                    return Err(format!("{label} is not sorted by edge coordinate").into());
+                }
+                prev = cur;
+                out.push(x as u32);
             }
+            Ok(out)
+        };
+        let edge_insertion_order: Vec<u32> = match ks.get_i32_opt("indexes/edge_insertion_order")? {
+            Some(v) if v.len() == n_edges => validate_order(v, &edge_left, "edge_insertion_order")?,
             _ => {
                 let mut ord: Vec<u32> = (0..n_edges as u32).collect();
                 ord.sort_by(|&a, &b| {
@@ -358,16 +381,7 @@ impl TreeSequence {
             }
         };
         let edge_removal_order: Vec<u32> = match ks.get_i32_opt("indexes/edge_removal_order")? {
-            Some(v) if v.len() == n_edges => {
-                let mut out = Vec::with_capacity(n_edges);
-                for x in v {
-                    if x < 0 || (x as usize) >= n_edges {
-                        return Err("edge_removal_order index out of bounds".into());
-                    }
-                    out.push(x as u32);
-                }
-                out
-            }
+            Some(v) if v.len() == n_edges => validate_order(v, &edge_right, "edge_removal_order")?,
             _ => {
                 let mut ord: Vec<u32> = (0..n_edges as u32).collect();
                 ord.sort_by(|&a, &b| {
@@ -1107,12 +1121,12 @@ impl TreeSequence {
                     i
                 }
             };
-            scratch.idx.push(aid as u16);
+            scratch.idx.push(aid);
             let mp = self.mutation_parent[mid];
             let paid = if mp == -1 {
                 0
             } else {
-                scratch.idx[(mp as usize) - m_start] as usize
+                scratch.idx[(mp as usize) - m_start]
             };
             if aid != paid {
                 let wu = weights[self.mutation_node[mid] as usize];
@@ -2613,6 +2627,9 @@ impl TreeSequence {
                       left_child: &mut [i32],
                       left_sib: &mut [i32],
                       right_sib: &mut [i32]| {
+            if parent[c] < 0 {
+                return;
+            }
             let p = parent[c] as usize;
             let ls = left_sib[c];
             let rs = right_sib[c];

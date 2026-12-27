@@ -439,12 +439,8 @@ pub fn beta_maf_weights(af: &[f64], a: f64, b: f64) -> Vec<f64> {
                     }
                 }
                 _ => {
-                    if maf == 0.0 {
-                        f64::INFINITY
-                    } else {
-                        let one_minus_maf = 1.0 - maf;
-                        scale * maf * one_minus_maf * one_minus_maf
-                    }
+                    let one_minus_maf = 1.0 - maf;
+                    scale * maf * one_minus_maf * one_minus_maf
                 }
             }
         }
@@ -484,8 +480,7 @@ pub fn beta_maf_weights(af: &[f64], a: f64, b: f64) -> Vec<f64> {
                         let p24 = vmulq_f64(vmulq_f64(x8, x8), x8);
                         vmulq_f64(vmulq_f64(scale_v, vdivq_f64(one, vsqrtq_f64(maf))), p24)
                     } else {
-                        let val = vmulq_f64(scale_v, vmulq_f64(vmulq_f64(maf, omm), omm));
-                        vbslq_f64(vceqq_f64(maf, zero), vdupq_n_f64(f64::INFINITY), val)
+                        vmulq_f64(scale_v, vmulq_f64(vmulq_f64(maf, omm), omm))
                     };
                     vst1q_f64(dst, vbslq_f64(finite, res, zero));
                 }
@@ -574,7 +569,7 @@ pub fn beta_maf_weights(af: &[f64], a: f64, b: f64) -> Vec<f64> {
             let t1 = if a == 1.0 {
                 0.0
             } else if maf == 0.0 {
-                return f64::INFINITY;
+                return if a < 1.0 { f64::INFINITY } else { 0.0 };
             } else {
                 (a - 1.0) * maf.ln()
             };
