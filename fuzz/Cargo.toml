@@ -1,0 +1,41 @@
+[package]
+name = "helixx-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tempfile = "3"
+
+[dependencies.helixx]
+path = ".."
+default-features = false
+features = ["gzip"]
+
+[[bin]]
+name = "fuzz_intervals"
+path = "fuzz_targets/fuzz_intervals.rs"
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_vcf"
+path = "fuzz_targets/fuzz_vcf.rs"
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_bcf"
+path = "fuzz_targets/fuzz_bcf.rs"
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_pgen"
+path = "fuzz_targets/fuzz_pgen.rs"
+doc = false
+bench = false

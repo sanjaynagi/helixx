@@ -1226,4 +1226,166 @@ mod tests {
         // Must beat sequential floor (8 * 25 ms = 200 ms) by a wide margin.
         assert!(elapsed_ms < (N_CLUSTERS as f64 * RTT_MS as f64) * 0.6);
     }
+
+    #[test]
+    fn cloud_edge_cases_head_200_cache_and_zero_len_range() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let body: Arc<Vec<u8>> = Arc::new((0u32..200).map(|i| (i & 0xff) as u8).collect());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let data_srv = Arc::clone(&body);
+
+        let srv = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(1));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut range_hdr = None;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(rest) = line
+                        .strip_prefix("Range:")
+                        .or_else(|| line.strip_prefix("range:"))
+                    {
+                        range_hdr = Some(rest.trim().to_owned());
+                    }
+                }
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                match (method, path) {
+                    ("HEAD", "/no-cl") => {
+                        let _ = write!(stream, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+                    }
+                    ("HEAD", "/missing") => {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                    }
+                    ("HEAD", "/ok") => {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data_srv.len()
+                        );
+                    }
+                    // Always ignore Range and respond 200 with full body.
+                    ("GET", "/ignore-range") => {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data_srv.len()
+                        );
+                        let _ = stream.write_all(&data_srv);
+                    }
+                    // Proper 206 clamped to EOF.
+                    ("GET", "/partial") => {
+                        if let Some(r) =
+                            range_hdr.and_then(|s| s.strip_prefix("bytes=").map(str::to_owned))
+                        {
+                            let (a, b) = r.split_once('-').unwrap();
+                            let start: usize = a.parse().unwrap();
+                            let req_end: usize = b.parse().unwrap();
+                            let end = req_end.min(data_srv.len() - 1);
+                            let slice = &data_srv[start..=end];
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                data_srv.len(),
+                                slice.len()
+                            );
+                            let _ = stream.write_all(slice);
+                        }
+                    }
+                    _ => {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                    }
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = CloudStore::open(&format!("http://{addr}")).unwrap();
+        store.disk_cache = Some(DiskCache {
+            dir: tmp.path().to_path_buf(),
+            refresh: false,
+        });
+
+        // 1. head_size distinguishes 404, 200 without Content-Length, and 200 with Content-Length.
+        assert_eq!(store.head_size("missing").unwrap(), None);
+        assert!(!store.head_exists("missing").unwrap());
+        assert_eq!(store.head_size("no-cl").unwrap(), Some(None));
+        assert!(store.head_exists("no-cl").unwrap());
+        assert_eq!(store.head_size("ok").unwrap(), Some(Some(200)));
+        assert!(
+            store
+                .get_partial_many(
+                    &StoreKey::new("no-cl").unwrap(),
+                    Box::new(std::iter::once(ByteRange::Suffix(10))),
+                )
+                .is_err()
+        );
+
+        // 2. HTTP 200 full-object response to a range GET must NOT be cached under the range key.
+        let k_ign = StoreKey::new("ignore-range").unwrap();
+        for _ in 0..2 {
+            let got: Vec<Vec<u8>> = store
+                .get_partial_many(
+                    &k_ign,
+                    Box::new(std::iter::once(ByteRange::FromStart(50, Some(10)))),
+                )
+                .unwrap()
+                .unwrap()
+                .map(|r| r.unwrap().to_vec())
+                .collect();
+            assert_eq!(got, vec![body[50..60].to_vec()]);
+        }
+        let ck = store.cache_key("ignore-range", Some("bytes=50-59"));
+        let mut cached = Vec::new();
+        assert!(!store.disk_cache.as_ref().unwrap().read(&ck, &mut cached));
+
+        // 3. Zero-length bounded range past EOF coalesced near a valid range returns empty slice.
+        let k_par = StoreKey::new("partial").unwrap();
+        let got: Vec<Vec<u8>> = store
+            .get_partial_many(
+                &k_par,
+                Box::new(
+                    [
+                        ByteRange::FromStart(0, Some(10)),
+                        ByteRange::FromStart(500, Some(0)),
+                    ]
+                    .into_iter(),
+                ),
+            )
+            .unwrap()
+            .unwrap()
+            .map(|r| r.unwrap().to_vec())
+            .collect();
+        assert_eq!(got, vec![body[0..10].to_vec(), Vec::new()]);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+    }
 }
