@@ -453,7 +453,7 @@ impl CloudStore {
         Ok(self.head_size(rel_key)?.is_some())
     }
 
-    fn head_size(&self, rel_key: &str) -> Result<Option<u64>, StorageError> {
+    fn head_size(&self, rel_key: &str) -> Result<Option<Option<u64>>, StorageError> {
         let resp = self.send_with_retry("HEAD", rel_key, None)?;
         let code = resp.status().as_u16();
         if code == 404 {
@@ -469,7 +469,7 @@ impl CloudStore {
             .get("content-length")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok());
-        Ok(len)
+        Ok(Some(len))
     }
 
     fn fetch_into(
@@ -584,7 +584,12 @@ impl ReadableStorageTraits for CloudStore {
         let need_size = requested.iter().any(|r| matches!(r, ByteRange::Suffix(_)));
         let total_size = if need_size {
             match self.head_size(rel)? {
-                Some(s) => Some(s),
+                Some(Some(s)) => Some(s),
+                Some(None) => {
+                    return Err(StorageError::from(format!(
+                        "cloud HEAD {rel} missing Content-Length required for suffix range"
+                    )));
+                }
                 None => return Ok(None),
             }
         } else {
@@ -773,7 +778,7 @@ impl ReadableStorageTraits for CloudStore {
         {
             return Ok(cached.as_ref().map(|v| v.len() as u64));
         }
-        self.head_size(rel)
+        Ok(self.head_size(rel)?.flatten())
     }
 
     fn supports_get_partial(&self) -> bool {

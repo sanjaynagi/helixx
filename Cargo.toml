@@ -33,7 +33,7 @@ indicatif = {version = "0.17", optional = true}
 numpy = {version = "0.30", optional = true}
 pyo3 = {version = "0.30", features = ["extension-module", "abi3-py310"], optional = true}
 serde_json = {version = "1", optional = true}
-ureq = {version = "3.6", optional = true, default-features = false, features = ["native-tls", "gzip"]}
+ureq = {version = "3.6", optional = true, default-features = false, features = ["rustls", "gzip"]}
 rayon = { version = "1.11", optional = true }
 zarrs = {version = "0.23.15", optional = true, default-features = false, features = ["filesystem", "blosc", "crc32c", "gzip", "sharding", "zstd"]}
 
