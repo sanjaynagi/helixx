@@ -372,6 +372,56 @@ Measured via PyO3 bindings against `scikit-allel 1.3.13` (median of 3–5 runs, 
 | `ld_clump` | `4,000` vars, `32,000` edges | — | **0.16 ms** | — |
 | `maximal_independent_set` | `256` samples, dense | — | **0.13 ms** | — |
 
+## `x86_64` Xeon AVX-512/AVX2 snapshot & real 1000G chr22 validation (`382ceae`)
+
+Measured on an ephemeral GCP Spot `n2-standard-8` VM (`Intel(R) Xeon(R) CPU @ 2.80GHz`, 8 vCPUs, 31 GiB RAM, Ubuntu 24.04, `avx avx2 avx512bw avx512dq avx512f avx512vl fma popcnt sse4_2`, `RUSTFLAGS="-C target-cpu=native"`, `rustls` wheel with zero OpenSSL dependency). `cargo test --features cli,cloud` passed in both **debug** (overflow checks enabled) and **release** profiles on real `x86_64` AVX2 hardware, as did `scripts/test_python.py --installed`.
+
+### Synthetic end-to-end vs Apple M4 (same shapes, `scikit-allel 1.3.13`)
+
+| Benchmark | Shape | `allel` (`x86_64`) | `helixx` (`x86_64`) | Speedup (`x86_64`) | `x86_64` vs M4 (`c297e0e`) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `observed_heterozygosity` | `10,000 × 1,246` | 411.77 ms | **1.20 ms** | **342.7×** | `342.7×` vs `362.6×` (AVX2 parity!) |
+| `rogers_huff_r` (5% miss) | `500 × 2,000` | 876.29 ms | **6.06 ms** | **144.6×** | `144.6×` vs `294.3×` |
+| `rogers_huff_r` (complete) | `500 × 2,000` | 708.55 ms | **10.41 ms** | **68.1×** | `68.1×` vs `365.8×` (slower than 5% miss!) |
+| `weir_cockerham_fst` (4 pops) | `20,000 × 400` | 682.03 ms | **15.92 ms** | **42.8×** | `42.8×` vs `192.1×` |
+| `pairwise_distance` (euclidean) | `2,000 × 500` | 579.23 ms | **20.41 ms** | **28.4×** | `28.4×` vs `77.5×` |
+| `xpehh` (`use_threads=True`) | `5,000 × 100` | 318.05 ms | **12.05 ms** | **26.4×** | `26.4×` vs `69.5×` |
+| `xpehh` (`use_threads=True`) | `10,000 × 200` | 629.21 ms | **24.37 ms** | **25.8×** | `25.8×` vs `224.7×` |
+| `windowed_tajima_d` (win=500) | `100,000` sites, `n=100` | 25.14 ms | **1.95 ms** | **12.9×** | `12.9×` vs `11.1×` |
+| `tajima_d` | `1,000,000` sites, `n=100` | 92.64 ms | **18.66 ms** | **5.0×** | `5.0×` vs `4.1×` |
+| `prs_score` (no impute) | `10,000 × 1,000` | 25.60 ms (NumPy BLAS) | 29.82 ms | **0.9×** | `0.9×` vs `1.1×` |
+| `windowed_garud_h` (win=500) | `100,000 × 200` | 61.83 ms | 86.69 ms | **0.7×** | `0.7×` vs `12.3×` (**`x86_64` regression**) |
+
+Standalone `x86_64` timings: `grm(10k×500) = 31.16 ms`, `king_kinship(10k×500) = 8.01 ms`, `gwas_linear(10k×500) = 1.83 ms`, `gwas_logistic(2k×500) = 12.90 ms`, `ld_clump(4k/32k) = 0.84 ms`, `maximal_independent_set(256) = 0.31 ms`.
+
+Key `x86_64` optimisation gaps uncovered: `selection::transpose` / `windowed_garud_h` (`0.7×` at `100k×200`), `ld::normalize_complete_rows` / `sxy_2word` (`rogers_huff_r` complete slower than 5% miss), `genotype::fst_counts` (`42.8×` vs `192.1×`), and `distance::transpose_samples` (`28.4×` vs `77.5×`).
+
+### Real 1000 Genomes Phase 3 chr22 (`v5a`, 2,504 samples, `22:20,000,000–22,000,000`)
+
+- **Exact bit-for-bit dosage parity** against `scikit-allel.read_vcf` across all **41,924 PASS biallelic SNPs × 2,504 samples = 104,977,696 genotype calls** (`0` mismatches).
+- **Exact variant count match** with `pysam`/`htslib`: `helixx` `read_vcf_dosages(..., pass_only=True, skip_non_snps=True)` returned **42,083 SNPs** = `41,924` biallelic + `159` multiallelic SNPs (`0` duplicate positions).
+- **Exact scientific parity** on real 1000G chr22 arrays: `observed_heterozygosity` (`1e-12`), `inbreeding_coefficient` (`1e-12`), 5-pop `weir_cockerham_fst` (`1e-11`), `windowed_tajima_d` (`1e-12`), `windowed_garud_h` (`1e-12`), `rogers_huff_r` (`1e-5`).
+- **Biological sanity checks**: `Ti/Tv = 29,838 / 12,086 = 2.469`, `mean_obs_het = 0.0298`, `tajima_d = -1.927` (`mean_windowed = -1.900`), window 0 (`22:20,000,000–20,249,999`, `8,048` SNPs): `π_a = 0.001016`, `π_b = 0.001059`, `Dxy = 0.001047`, `Fst = 0.00897`.
+
+| Workload (real 1000G chr22, `x86_64`) | Reference | `helixx` | Speedup |
+| --- | ---: | ---: | ---: |
+| `observed_heterozygosity` (`41,924 × 2,504`) | 3,375.4 ms (`allel`) | **6.47 ms** | **521.5×** |
+| `rogers_huff_r` (`500 × 2,504`) | 856.9 ms (`allel`) | **7.91 ms** | **108.4×** |
+| `read_vcf_dosages` vs `allel.read_vcf` (cold / warm)¹ | 68,356.3 / 67,768.4 ms | **1,193.9 / 1,198.2 ms** | **57.3× / 56.6×** |
+| `weir_cockerham_fst` (5 pops, `41,924 × 2,504`) | 7,046.6 ms (`allel`) | **146.01 ms** | **48.3×** |
+| `read_vcf_dosages` vs `pysam` (`htslib` tabix + GT) | 43,022.8 ms (`pysam`) | **1,193.9 ms** | **36.0×** |
+| `windowed_tajima_d` (`win=500`) | 12.6 ms (`allel`) | **0.66 ms** | **19.1×** |
+| `windowed_garud_h` (`2,000 × 200`, `win=200`) | 1.9 ms (`allel`) | **0.38 ms** | **4.9×** |
+| `read_vcf_dosages` vs `pysam` (`htslib` tabix meta-only) | 4,508.7 ms (`pysam`) | **1,193.9 ms** | **3.8×** |
+| `vcf_qc_scan` (full 2 Mb: HWE, MAF, SFS, Tajima D, Ti/Tv) | — | **3,131.6 ms** | — |
+| `vcf_scan_windows` (9 × 250 kb, `π_a`/`π_b`/`Dxy`/`Fst`, 1k samples) | — | **2,183.9 ms** | — |
+
+¹ `scikit-allel` emitted `tabix not found, falling back to scanning to region`; the `pysam` row uses embedded `htslib` tabix directly.
+
+### Nightly `cargo-fuzz` smoke pass (`fuzz/`, `rustc 1.103.0-nightly`)
+
+20s per target on `x86_64`, **910,678 total fuzzed inputs, 0 crashes / 0 panics / 0 ASan issues**: `fuzz_intervals` (**678,125** runs, `32,291 exec/s`), `fuzz_bcf` (**91,288** runs, `4,347 exec/s`), `fuzz_vcf` (**84,083** runs, `4,003 exec/s`), `fuzz_pgen` (**57,182** runs, `2,722 exec/s`).
+
 ## Environment and limits
 
 Apple M4, macOS 26.5.2, Rust 1.100.1 (aarch64, Cargo release defaults), Python 3.12, scikit-allel 1.3.13, bio2zarr 0.2.1. Cross-compilation for `x86_64-apple-darwin` passed (`cargo check --locked --release --target x86_64-apple-darwin --all-targets`). Runtime `x86_64` verification and external benchmarks were executed on Ubuntu 22.04, 72-core Intel Xeon Gold 6254 (AVX-512F). See [reproduction commands](README.md), [Cargo.lock](Cargo.lock) and [Python versions](scripts/requirements.txt). Both comparisons use warm local storage. Worker settings do not guarantee equal CPU utilisation. Cold caches, broad hardware coverage, very wide cohorts, and a public redistributable real-data store remain Phase 4 release checks.
