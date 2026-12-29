@@ -490,6 +490,200 @@ fn neon_gt4(rest: &[u8], out: &mut [i8]) -> (usize, usize) {
 #[cfg(target_arch = "aarch64")]
 static TAB_BIT_WEIGHTS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
 
+/// Bit `i` of the result is set when `b[i]` is a tab. `b` must be at least 64 bytes.
+///
+/// # Safety
+/// Caller must verify `avx2` support and that `b.len() >= 64`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn tab_mask64_avx2(b: &[u8]) -> u64 {
+    use std::arch::x86_64::*;
+    let p = b[..64].as_ptr();
+    // SAFETY: `b[..64]` asserts `b.len() >= 64`; caller verified `avx2`.
+    unsafe {
+        let tab = _mm256_set1_epi8(b'\t' as i8);
+        let lo = _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_loadu_si256(p.cast()), tab)) as u32
+            as u64;
+        let hi = _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_loadu_si256(p.add(32).cast()), tab))
+            as u32 as u64;
+        lo | (hi << 32)
+    }
+}
+
+/// Tab bitmap for bytes `base..base+64` of `s`, clipped to `s.len()`.
+///
+/// # Safety
+/// Caller must verify `avx2` support.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn tab_mask_avx2(s: &[u8], base: usize) -> u64 {
+    let n = s.len();
+    if base >= n {
+        return 0;
+    }
+    if n - base >= 64 {
+        // SAFETY: `n - base >= 64` and caller verified `avx2`.
+        return unsafe { tab_mask64_avx2(&s[base..base + 64]) };
+    }
+    let mut m = 0u64;
+    for (i, &b) in s[base..n].iter().enumerate() {
+        if b == b'\t' {
+            m |= 1u64 << i;
+        }
+    }
+    m
+}
+
+/// AVX2 fast path for runs of 4-byte `a/b\t` or `a|b\t` GT-only sample columns (8 samples / 32 bytes).
+///
+/// # Safety
+/// Caller must verify `avx2` support.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn avx2_gt4(rest: &[u8], out: &mut [i8]) -> (usize, usize) {
+    use std::arch::x86_64::*;
+    let n = out.len();
+    let mut s = 0usize;
+    let mut p = 0usize;
+    let c0 = _mm256_set1_epi8(b'0' as i8);
+    let cdot = _mm256_set1_epi8(b'.' as i8);
+    let cslash = _mm256_set1_epi8(b'/' as i8);
+    let cpipe = _mm256_set1_epi8(b'|' as i8);
+    let ctab = _mm256_set1_epi8(b'\t' as i8);
+    let c9 = _mm256_set1_epi8(9);
+    let c1 = _mm256_set1_epi8(1);
+    while s + 8 <= n && rest.len() - p >= 32 && rest[p + 3] == b'\t' {
+        // SAFETY: `rest.len() - p >= 32`.
+        let v = unsafe { _mm256_loadu_si256(rest.as_ptr().add(p).cast::<__m256i>()) };
+        let tab_m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, ctab)) as u32;
+        if (tab_m & 0x8888_8888) != 0x8888_8888 {
+            break;
+        }
+        let sep_m = _mm256_movemask_epi8(_mm256_or_si256(
+            _mm256_cmpeq_epi8(v, cslash),
+            _mm256_cmpeq_epi8(v, cpipe),
+        )) as u32;
+        if (sep_m & 0x2222_2222) != 0x2222_2222 {
+            break;
+        }
+        let d = _mm256_sub_epi8(v, c0);
+        // Unsigned `d <= 9` iff `max_epu8(d, 9) == 9`.
+        let is_dig = _mm256_cmpeq_epi8(_mm256_max_epu8(d, c9), c9);
+        let is_ok = _mm256_or_si256(is_dig, _mm256_cmpeq_epi8(v, cdot));
+        let ok_m = _mm256_movemask_epi8(is_ok) as u32;
+        if (ok_m & 0x5555_5555) != 0x5555_5555 {
+            break;
+        }
+        // Unsigned `d <= 1` iff `max_epu8(d, 1) == 1`.
+        let bin_m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_max_epu8(d, c1), c1)) as u32;
+        let one_m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(d, c1)) as u32;
+        for k in 0..8 {
+            let sh = k * 4;
+            let a_bin = (bin_m >> sh) & 1;
+            let c_bin = (bin_m >> (sh + 2)) & 1;
+            out[s + k] = if (a_bin & c_bin) != 0 {
+                (((one_m >> sh) & 1) + ((one_m >> (sh + 2)) & 1)) as i8
+            } else {
+                -1
+            };
+        }
+        s += 8;
+        p += 32;
+    }
+    let (s2, p2) = scalar_gt4(&rest[p..], &mut out[s..]);
+    (s + s2, p + p2)
+}
+
+/// `all_identity && gt_idx == 0` dosage parser using AVX2 `tab_mask64_avx2` and `avx2_gt4`.
+///
+/// # Safety
+/// Caller must verify `avx2` support.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn parse_dosages_indexed_avx2(columns: &[u8], out: &mut [i8]) -> Result<()> {
+    let n = columns.len();
+    let n_all = out.len();
+    let mut base = 0usize;
+    // SAFETY: caller verified `avx2`.
+    let mut mask = unsafe { tab_mask_avx2(columns, 0) };
+    let mut pos = 0usize;
+    let mut k = 0usize;
+    while k < n_all {
+        if pos >= n {
+            return Err("VCF record has fewer sample columns than header".into());
+        }
+        if n - pos >= 4 && columns[pos + 3] == b'\t' {
+            // SAFETY: caller verified `avx2`.
+            let (c, used) = unsafe { avx2_gt4(&columns[pos..], &mut out[k..]) };
+            k += c;
+            pos += used;
+            if k == n_all {
+                break;
+            }
+            if pos >= n {
+                return Err("VCF record has fewer sample columns than header".into());
+            }
+            if pos >= base + 64 {
+                base = pos;
+                // SAFETY: caller verified `avx2`.
+                mask = unsafe { tab_mask_avx2(columns, pos) };
+            } else if pos > base {
+                mask &= !0u64 << (pos - base);
+            }
+        }
+        let t = loop {
+            if mask != 0 {
+                let t = base + mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                break t;
+            }
+            let nb = base + 64;
+            if nb >= n {
+                break n;
+            }
+            base = nb;
+            // SAFETY: caller verified `avx2`.
+            mask = unsafe { tab_mask_avx2(columns, nb) };
+        };
+        let len = t - pos;
+        let fast = if len >= 4
+            && (columns[pos + 1] == b'/' || columns[pos + 1] == b'|')
+            && columns[pos + 3] == b':'
+        {
+            let b0 = columns[pos];
+            let b2 = columns[pos + 2];
+            let a = b0.wrapping_sub(b'0');
+            let c = b2.wrapping_sub(b'0');
+            let a_dot = b0 == b'.';
+            let c_dot = b2 == b'.';
+            if !(a <= 9 || a_dot) || !(c <= 9 || c_dot) {
+                -2
+            } else if a_dot || c_dot {
+                -1
+            } else if a <= 1 && c <= 1 {
+                (a + c) as i8
+            } else {
+                -1
+            }
+        } else {
+            -2
+        };
+        let d = if fast != -2 {
+            fast
+        } else {
+            let g = columns[pos..t]
+                .iter()
+                .position(|&b| b == b':')
+                .unwrap_or(len);
+            parse_gt_dosage(&columns[pos..pos + g])?
+        };
+        out[k] = d;
+        k += 1;
+        pos = t + 1;
+    }
+    Ok(())
+}
+
 /// Bit `i` of the result is set when `b[i]` is a tab. `b` must be exactly 64 bytes.
 #[cfg(target_arch = "aarch64")]
 #[inline]
@@ -646,11 +840,10 @@ fn parse_dosages_indexed(columns: &[u8], out: &mut [i8]) -> Result<()> {
         let d = if fast != -2 {
             fast
         } else {
-            let lim = len.min(4);
-            let g = columns[pos..pos + lim]
+            let g = columns[pos..t]
                 .iter()
                 .position(|&b| b == b':')
-                .unwrap_or(lim);
+                .unwrap_or(len);
             parse_gt_dosage(&columns[pos..pos + g])?
         };
         out[k] = d;
@@ -1000,7 +1193,7 @@ impl VcfDataset {
                 dosages.resize(base + n_sel, -1);
                 let mut rest = sample_cols;
                 let mut s_idx = 0usize;
-                // Fast NEON/tab-bitmap path for the dominant `GT`-only diploid VCF layout.
+                // Fast NEON/AVX2 tab-bitmap path for the dominant `GT`-only diploid VCF layout.
                 if all_identity && gt_idx == 0 {
                     #[cfg(target_arch = "aarch64")]
                     {
@@ -1008,7 +1201,24 @@ impl VcfDataset {
                         positions.push(pos);
                         return Ok(());
                     }
-                    #[cfg(not(target_arch = "aarch64"))]
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        if std::arch::is_x86_feature_detected!("avx2") {
+                            // SAFETY: runtime-verified `avx2` support above.
+                            unsafe {
+                                parse_dosages_indexed_avx2(
+                                    sample_cols,
+                                    &mut dosages[base..base + n_sel],
+                                )?;
+                            }
+                            positions.push(pos);
+                            return Ok(());
+                        }
+                        let (k, used) = scalar_gt4(sample_cols, &mut dosages[base..base + n_sel]);
+                        s_idx = k;
+                        rest = &sample_cols[used..];
+                    }
+                    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
                     {
                         let (k, used) = scalar_gt4(sample_cols, &mut dosages[base..base + n_sel]);
                         s_idx = k;

@@ -331,7 +331,92 @@ fn transpose_blocked(src: &[f64], n_rows: usize, n_cols: usize) -> Vec<f64> {
         }
     }
 
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            #[target_feature(enable = "avx2")]
+            unsafe fn transpose_f64_avx2(
+                src: *const f64,
+                out: *mut f64,
+                n_rows: usize,
+                n_cols: usize,
+            ) {
+                use core::arch::x86_64::*;
+                const BLOCK: usize = 64;
+                let full_rows = n_rows & !3usize;
+                let full_cols = n_cols & !3usize;
+                // SAFETY: caller guarantees `avx2` support and `src`/`out` hold `n_rows * n_cols` `f64`.
+                unsafe {
+                    let mut cb = 0usize;
+                    while cb < full_cols {
+                        let c_end = cb.saturating_add(BLOCK).min(full_cols);
+                        let mut rb = 0usize;
+                        while rb < full_rows {
+                            let r_end = rb.saturating_add(BLOCK).min(full_rows);
+                            let mut c = cb;
+                            while c < c_end {
+                                let mut r = rb;
+                                while r < r_end {
+                                    let s0 = src.add(r * n_cols + c);
+                                    let a0 = _mm256_loadu_pd(s0);
+                                    let a1 = _mm256_loadu_pd(s0.add(n_cols));
+                                    let a2 = _mm256_loadu_pd(s0.add(2 * n_cols));
+                                    let a3 = _mm256_loadu_pd(s0.add(3 * n_cols));
+                                    let t0 = _mm256_unpacklo_pd(a0, a1);
+                                    let t1 = _mm256_unpackhi_pd(a0, a1);
+                                    let t2 = _mm256_unpacklo_pd(a2, a3);
+                                    let t3 = _mm256_unpackhi_pd(a2, a3);
+                                    let d0 = out.add(c * n_rows + r);
+                                    _mm256_storeu_pd(d0, _mm256_permute2f128_pd::<0x20>(t0, t2));
+                                    _mm256_storeu_pd(
+                                        d0.add(n_rows),
+                                        _mm256_permute2f128_pd::<0x20>(t1, t3),
+                                    );
+                                    _mm256_storeu_pd(
+                                        d0.add(2 * n_rows),
+                                        _mm256_permute2f128_pd::<0x31>(t0, t2),
+                                    );
+                                    _mm256_storeu_pd(
+                                        d0.add(3 * n_rows),
+                                        _mm256_permute2f128_pd::<0x31>(t1, t3),
+                                    );
+                                    r += 4;
+                                }
+                                c += 4;
+                            }
+                            rb = r_end;
+                        }
+                        cb = c_end;
+                    }
+                    for r in 0..full_rows {
+                        for c in full_cols..n_cols {
+                            *out.add(c * n_rows + r) = *src.add(r * n_cols + c);
+                        }
+                    }
+                    for r in full_rows..n_rows {
+                        for c in 0..n_cols {
+                            *out.add(c * n_rows + r) = *src.add(r * n_cols + c);
+                        }
+                    }
+                }
+            }
+            // SAFETY: runtime-verified `avx2` support; `src.len() == len == n_rows * n_cols`.
+            unsafe {
+                transpose_f64_avx2(src.as_ptr(), out, n_rows, n_cols);
+            }
+        } else {
+            for r in 0..n_rows {
+                for c in 0..n_cols {
+                    // SAFETY: `r < n_rows`, `c < n_cols`, and `src.len() == len`.
+                    unsafe {
+                        *out.add(c * n_rows + r) = *src.as_ptr().add(r * n_cols + c);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         for r in 0..n_rows {
             for c in 0..n_cols {
@@ -544,7 +629,69 @@ pub fn beta_maf_weights(af: &[f64], a: f64, b: f64) -> Vec<f64> {
             }
         };
 
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(target_arch = "x86_64")]
+        let written = if std::arch::is_x86_feature_detected!("avx2") {
+            #[target_feature(enable = "avx2")]
+            unsafe fn run_mode_avx2<const MODE: u8>(
+                af: &[f64],
+                dst: *mut f64,
+                scale: f64,
+            ) -> usize {
+                use core::arch::x86_64::*;
+                let len = af.len();
+                let mut i = 0usize;
+                let one = _mm256_set1_pd(1.0);
+                let half = _mm256_set1_pd(0.5);
+                let zero = _mm256_setzero_pd();
+                let max_f = _mm256_set1_pd(f64::MAX);
+                let abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7fff_ffff_ffff_ffff));
+                let scale_v = _mm256_set1_pd(scale);
+                let src = af.as_ptr();
+                while len - i >= 4 {
+                    // SAFETY: `len - i >= 4`.
+                    unsafe {
+                        let f = _mm256_loadu_pd(src.add(i));
+                        let finite = _mm256_cmp_pd::<_CMP_LE_OQ>(_mm256_and_pd(f, abs_mask), max_f);
+                        // Put `zero` second so x86 `VMAXPD(-0.0, +0.0)` returns `+0.0`.
+                        let maf = _mm256_max_pd(
+                            _mm256_min_pd(half, _mm256_min_pd(f, _mm256_sub_pd(one, f))),
+                            zero,
+                        );
+                        let omm = _mm256_sub_pd(one, maf);
+                        let res = if MODE == 0 {
+                            let x2 = _mm256_mul_pd(omm, omm);
+                            let x4 = _mm256_mul_pd(x2, x2);
+                            let x8 = _mm256_mul_pd(x4, x4);
+                            _mm256_mul_pd(scale_v, _mm256_mul_pd(_mm256_mul_pd(x8, x8), x8))
+                        } else if MODE == 1 {
+                            let x2 = _mm256_mul_pd(omm, omm);
+                            let x4 = _mm256_mul_pd(x2, x2);
+                            let x8 = _mm256_mul_pd(x4, x4);
+                            let p24 = _mm256_mul_pd(_mm256_mul_pd(x8, x8), x8);
+                            _mm256_mul_pd(
+                                _mm256_mul_pd(scale_v, _mm256_div_pd(one, _mm256_sqrt_pd(maf))),
+                                p24,
+                            )
+                        } else {
+                            _mm256_mul_pd(scale_v, _mm256_mul_pd(_mm256_mul_pd(maf, omm), omm))
+                        };
+                        _mm256_storeu_pd(dst.add(i), _mm256_and_pd(res, finite));
+                    }
+                    i += 4;
+                }
+                i
+            }
+            // SAFETY: runtime-verified `avx2` support above.
+            match mode {
+                0 => unsafe { run_mode_avx2::<0>(af, out_ptr, scale) },
+                1 => unsafe { run_mode_avx2::<1>(af, out_ptr, scale) },
+                _ => unsafe { run_mode_avx2::<2>(af, out_ptr, scale) },
+            }
+        } else {
+            0usize
+        };
+
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         let written = 0usize;
 
         for (i, &f) in af.iter().enumerate().skip(written) {

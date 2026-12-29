@@ -633,7 +633,75 @@ pub fn fu_li_d(dac: &[u64], n: usize) -> Result<f64> {
             (seg, singletons)
         }
     };
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    let (seg, singletons) = if is_x86_feature_detected!("avx2") {
+        #[target_feature(enable = "avx2")]
+        unsafe fn count_avx2(dac: &[u64], nu: u64) -> Result<(u64, u64)> {
+            use core::arch::x86_64::*;
+            let len = dac.len();
+            let chunks = len / 4;
+            let ptr = dac.as_ptr();
+            let sign_flip = _mm256_set1_epi64x(i64::MIN);
+            let one = _mm256_set1_epi64x(1);
+            let n_bias = _mm256_xor_si256(_mm256_set1_epi64x(nu as i64), sign_flip);
+            let nm1_bias = _mm256_xor_si256(_mm256_set1_epi64x((nu - 1) as i64), sign_flip);
+            let mut seg_v = _mm256_setzero_si256();
+            let mut sng_v = _mm256_setzero_si256();
+            let mut invalid = _mm256_setzero_si256();
+            for i in 0..chunks {
+                // SAFETY: `i < len / 4` guarantees 4 `u64` readable per iteration.
+                let v = unsafe { _mm256_loadu_si256(ptr.add(i * 4).cast::<__m256i>()) };
+                let v_bias = _mm256_xor_si256(v, sign_flip);
+                let vm1_bias = _mm256_xor_si256(_mm256_sub_epi64(v, one), sign_flip);
+                // Unsigned `v - 1 < nu - 1` iff `1 <= v <= nu - 1`.
+                let is_seg = _mm256_cmpgt_epi64(nm1_bias, vm1_bias);
+                let is_sng = _mm256_cmpeq_epi64(v, one);
+                let is_bad = _mm256_cmpgt_epi64(v_bias, n_bias);
+                // Masks are `-1` when true, so subtract to increment.
+                seg_v = _mm256_sub_epi64(seg_v, is_seg);
+                sng_v = _mm256_sub_epi64(sng_v, is_sng);
+                invalid = _mm256_or_si256(invalid, is_bad);
+            }
+            if _mm256_movemask_epi8(invalid) != 0 {
+                return Err("derived allele count exceeds n".into());
+            }
+            let mut seg_l = [0u64; 4];
+            let mut sng_l = [0u64; 4];
+            // SAFETY: local 4-element `u64` arrays hold 32 bytes.
+            unsafe {
+                _mm256_storeu_si256(seg_l.as_mut_ptr().cast::<__m256i>(), seg_v);
+                _mm256_storeu_si256(sng_l.as_mut_ptr().cast::<__m256i>(), sng_v);
+            }
+            let mut seg = seg_l.into_iter().sum::<u64>();
+            let mut singletons = sng_l.into_iter().sum::<u64>();
+            for &c in &dac[chunks * 4..] {
+                if c > nu {
+                    return Err("derived allele count exceeds n".into());
+                }
+                if c > 0 && c < nu {
+                    seg += 1;
+                    singletons += u64::from(c == 1);
+                }
+            }
+            Ok((seg, singletons))
+        }
+        // SAFETY: runtime-verified `avx2` support above.
+        unsafe { count_avx2(dac, nu)? }
+    } else {
+        let mut seg = 0u64;
+        let mut singletons = 0u64;
+        for &c in dac {
+            if c > nu {
+                return Err("derived allele count exceeds n".into());
+            }
+            if c > 0 && c < nu {
+                seg += 1;
+                singletons += u64::from(c == 1);
+            }
+        }
+        (seg, singletons)
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let (seg, singletons) = {
         let mut seg = 0u64;
         let mut singletons = 0u64;

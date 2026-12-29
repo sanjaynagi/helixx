@@ -218,7 +218,42 @@ fn find_percent(bytes: &[u8], mut i: usize) -> Option<usize> {
         .map(|off| i + off)
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn find_percent(bytes: &[u8], i: usize) -> Option<usize> {
+    if std::arch::is_x86_feature_detected!("avx2") {
+        #[target_feature(enable = "avx2")]
+        unsafe fn find_avx2(bytes: &[u8], mut i: usize) -> Option<usize> {
+            use core::arch::x86_64::*;
+            let needle = _mm256_set1_epi8(b'%' as i8);
+            while bytes.len() - i >= 32 {
+                // SAFETY: `bytes.len() - i >= 32`.
+                let m = unsafe {
+                    _mm256_movemask_epi8(_mm256_cmpeq_epi8(
+                        _mm256_loadu_si256(bytes.as_ptr().add(i).cast::<__m256i>()),
+                        needle,
+                    )) as u32
+                };
+                if m != 0 {
+                    return Some(i + m.trailing_zeros() as usize);
+                }
+                i += 32;
+            }
+            bytes[i..]
+                .iter()
+                .position(|&b| b == b'%')
+                .map(|off| i + off)
+        }
+        // SAFETY: runtime-verified `avx2` support above.
+        return unsafe { find_avx2(bytes, i) };
+    }
+    bytes[i..]
+        .iter()
+        .position(|&b| b == b'%')
+        .map(|off| i + off)
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 #[inline]
 fn find_percent(bytes: &[u8], start: usize) -> Option<usize> {
     bytes[start..]

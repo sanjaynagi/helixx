@@ -144,7 +144,39 @@ fn transpose_samples(x: &[i8], n_variants: usize, n_samples: usize) -> Vec<i8> {
         }
     }
 
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime-verified `avx2` support; `x.len() == n_variants * n_samples == len`.
+            unsafe {
+                transpose_samples_avx2(x.as_ptr(), dst, n_variants, n_samples);
+            }
+        } else {
+            const VARIANT_BLOCK: usize = 64;
+            const SAMPLE_BLOCK: usize = 32;
+            let mut s0 = 0usize;
+            while s0 < n_samples {
+                let s1 = s0.saturating_add(SAMPLE_BLOCK).min(n_samples);
+                let mut v0 = 0usize;
+                while v0 < n_variants {
+                    let v1 = v0.saturating_add(VARIANT_BLOCK).min(n_variants);
+                    for s in s0..s1 {
+                        let out_row = s * n_variants;
+                        for v in v0..v1 {
+                            // SAFETY: `s < n_samples` and `v < n_variants`.
+                            unsafe {
+                                dst.add(out_row + v).write(x[v * n_samples + s]);
+                            }
+                        }
+                    }
+                    v0 = v1;
+                }
+                s0 = s1;
+            }
+        }
+    }
+
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         const VARIANT_BLOCK: usize = 64;
         const SAMPLE_BLOCK: usize = 32;
@@ -181,6 +213,155 @@ fn transpose_samples(x: &[i8], n_variants: usize, n_samples: usize) -> Vec<i8> {
     }
 }
 
+/// 4-stage butterfly 16x16 byte transpose in 16 `__m128i` registers.
+///
+/// # Safety
+/// Caller must verify `avx2` support.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn transpose_16x16_x86(
+    mut r: [std::arch::x86_64::__m128i; 16],
+) -> [std::arch::x86_64::__m128i; 16] {
+    use std::arch::x86_64::*;
+    let mut t = [_mm_setzero_si128(); 16];
+    for p in 0..8 {
+        t[p] = _mm_unpacklo_epi8(r[p], r[p + 8]);
+        t[p + 8] = _mm_unpackhi_epi8(r[p], r[p + 8]);
+    }
+    for half in 0..2 {
+        let base = half * 8;
+        for p in 0..4 {
+            r[base + p] = _mm_unpacklo_epi8(t[base + p], t[base + p + 4]);
+            r[base + p + 4] = _mm_unpackhi_epi8(t[base + p], t[base + p + 4]);
+        }
+    }
+    for grp in 0..4 {
+        let base = grp * 4;
+        for p in 0..2 {
+            t[base + p] = _mm_unpacklo_epi8(r[base + p], r[base + p + 2]);
+            t[base + p + 2] = _mm_unpackhi_epi8(r[base + p], r[base + p + 2]);
+        }
+    }
+    for grp in 0..8 {
+        let base = grp * 2;
+        r[base] = _mm_unpacklo_epi8(t[base], t[base + 1]);
+        r[base + 1] = _mm_unpackhi_epi8(t[base], t[base + 1]);
+    }
+    r
+}
+
+/// Cache-blocked AVX2 transpose from `(n_variants, n_samples)` to `(n_samples, n_variants)`.
+///
+/// # Safety
+/// Caller must verify `avx2` support and that `src` / `dst` hold `n_variants * n_samples` bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn transpose_samples_avx2(
+    src: *const i8,
+    dst: *mut i8,
+    n_variants: usize,
+    n_samples: usize,
+) {
+    use std::arch::x86_64::*;
+    const BLOCK: usize = 128; // Tuned via ideavolve on Xeon (distance_transpose_samples, 9.976x holdout).
+    let full_v = n_variants & !15;
+    let full_s = n_samples & !15;
+
+    // SAFETY: caller guarantees `src` and `dst` hold `n_variants * n_samples` bytes and `avx2` support.
+    unsafe {
+        let mut sb = 0usize;
+        while sb < full_s {
+            let s_end = sb.saturating_add(BLOCK).min(full_s);
+            let mut vb = 0usize;
+            while vb < full_v {
+                let v_end = vb.saturating_add(BLOCK).min(full_v);
+                let mut v0 = vb;
+                while v0 < v_end {
+                    let mut s0 = sb;
+                    while s0 < s_end {
+                        let mut rows = [_mm_setzero_si128(); 16];
+                        for (i, ri) in rows.iter_mut().enumerate() {
+                            *ri = _mm_loadu_si128(
+                                src.add((v0 + i) * n_samples + s0).cast::<__m128i>(),
+                            );
+                        }
+                        let cols = transpose_16x16_x86(rows);
+                        let out0 = dst.add(s0 * n_variants + v0);
+                        for (c, &vc) in cols.iter().enumerate() {
+                            _mm_storeu_si128(out0.add(c * n_variants).cast::<__m128i>(), vc);
+                        }
+                        s0 += 16;
+                    }
+                    v0 += 16;
+                }
+                vb = v_end;
+            }
+            sb = s_end;
+        }
+        for s in 0..full_s {
+            let out_row = s * n_variants;
+            for v in full_v..n_variants {
+                dst.add(out_row + v)
+                    .write(src.add(v * n_samples + s).read());
+            }
+        }
+        for s in full_s..n_samples {
+            let out_row = s * n_variants;
+            for v in 0..n_variants {
+                dst.add(out_row + v)
+                    .write(src.add(v * n_samples + s).read());
+            }
+        }
+    }
+}
+
+/// AVX2 squared Euclidean distance between two equal-length `i8` slices using
+/// `_mm256_madd_epi16`. Max `i16` diff is `255`, so `(a - b)^2 <= 65_025` and each
+/// `madd` lane adds two squares (`<= 130_050`), fitting strictly in `i32` for
+/// `16_384` iterations (`16_384 * 130_050 = 2_130_739_200 <= i32::MAX`).
+///
+/// # Safety
+/// Caller must verify `avx2` support; `a.len() == b.len()`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn sq_euclidean_avx2(a: &[i8], b: &[i8]) -> u64 {
+    use std::arch::x86_64::*;
+    const BATCH: usize = 16_384;
+    let n = a.len();
+    assert_eq!(n, b.len(), "distance slice length mismatch");
+    let mut total = 0u64;
+    let mut i = 0usize;
+    let full = n & !15;
+    while i < full {
+        let batch_end = i.saturating_add(BATCH * 16).min(full);
+        let mut acc = _mm256_setzero_si256();
+        while i < batch_end {
+            // SAFETY: `i + 16 <= full <= n == b.len()`.
+            unsafe {
+                let va = _mm256_cvtepi8_epi16(_mm_loadu_si128(a.as_ptr().add(i).cast::<__m128i>()));
+                let vb = _mm256_cvtepi8_epi16(_mm_loadu_si128(b.as_ptr().add(i).cast::<__m128i>()));
+                let d = _mm256_sub_epi16(va, vb);
+                acc = _mm256_add_epi32(acc, _mm256_madd_epi16(d, d));
+            }
+            i += 16;
+        }
+        let mut lanes = [0i32; 8];
+        // SAFETY: local 8-element `i32` array holds 32 bytes.
+        unsafe {
+            _mm256_storeu_si256(lanes.as_mut_ptr().cast::<__m256i>(), acc);
+        }
+        for &v in &lanes {
+            total += v as u32 as u64;
+        }
+    }
+    while i < n {
+        let d = i64::from(a[i]) - i64::from(b[i]);
+        total += (d * d) as u64;
+        i += 1;
+    }
+    total
+}
+
 #[inline]
 fn dist_pair(a: &[i8], b: &[i8], metric: Metric) -> f64 {
     match metric {
@@ -205,6 +386,11 @@ fn dist_pair(a: &[i8], b: &[i8], metric: Metric) -> f64 {
             total as f64
         }
         Metric::SqEuclidean => {
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx2") {
+                // SAFETY: runtime-verified `avx2` support above; `a.len() == b.len()`.
+                return unsafe { sq_euclidean_avx2(a, b) } as f64;
+            }
             // (-128 - 127)^2 = 65025 <= u32::MAX / 65536; batch 65535 elements per lane safely.
             let (ac, at) = a.as_chunks::<8>();
             let (bc, bt) = b.as_chunks::<8>();
@@ -309,7 +495,98 @@ fn dist_pair(a: &[i8], b: &[i8], metric: Metric) -> f64 {
                 }
                 (diff, called)
             };
-            #[cfg(not(target_arch = "aarch64"))]
+            #[cfg(target_arch = "x86_64")]
+            let (diff, called) = if is_x86_feature_detected!("avx2") {
+                #[target_feature(enable = "avx2")]
+                unsafe fn dist_genetic_avx2(a: &[i8], b: &[i8]) -> (u64, u64) {
+                    use std::arch::x86_64::*;
+                    let n = a.len();
+                    assert_eq!(n, b.len(), "distance slice length mismatch");
+                    let zero = _mm256_setzero_si256();
+                    let one = _mm256_set1_epi8(1);
+                    let mut diff = 0u64;
+                    let mut called = 0u64;
+                    let mut i = 0usize;
+                    let full = n & !31;
+                    while i < full {
+                        let mut acc_d = zero;
+                        let mut acc_c = zero;
+                        let batch_end = i.saturating_add(255 * 32).min(full);
+                        while i < batch_end {
+                            // SAFETY: `i + 32 <= full <= n == b.len()`.
+                            unsafe {
+                                let x = _mm256_loadu_si256(a.as_ptr().add(i).cast::<__m256i>());
+                                let y = _mm256_loadu_si256(b.as_ptr().add(i).cast::<__m256i>());
+                                // `valid` is `0xFF` iff both `x >= 0` and `y >= 0`.
+                                let valid =
+                                    _mm256_cmpgt_epi8(_mm256_or_si256(x, y), _mm256_set1_epi8(-1));
+                                let abs_diff =
+                                    _mm256_sub_epi8(_mm256_max_epu8(x, y), _mm256_min_epu8(x, y));
+                                // Accumulate `abs_diff & valid` via `sad_epu8` (never overflows `u64`),
+                                // and accumulate `valid & 1` via `u8` (<= 255 iterations => <= 255).
+                                acc_d = _mm256_add_epi64(
+                                    acc_d,
+                                    _mm256_sad_epu8(_mm256_and_si256(abs_diff, valid), zero),
+                                );
+                                acc_c = _mm256_add_epi8(acc_c, _mm256_and_si256(valid, one));
+                            }
+                            i += 32;
+                        }
+                        let mut dl = [0u64; 4];
+                        let mut cl = [0u64; 4];
+                        // SAFETY: local 4-element `u64` arrays hold 32 bytes.
+                        unsafe {
+                            _mm256_storeu_si256(dl.as_mut_ptr().cast::<__m256i>(), acc_d);
+                            _mm256_storeu_si256(
+                                cl.as_mut_ptr().cast::<__m256i>(),
+                                _mm256_sad_epu8(acc_c, zero),
+                            );
+                        }
+                        diff += dl.into_iter().sum::<u64>();
+                        called += cl.into_iter().sum::<u64>();
+                    }
+                    while i < n {
+                        let x = a[i];
+                        let y = b[i];
+                        if x >= 0 && y >= 0 {
+                            called += 1;
+                            diff += (i16::from(x) - i16::from(y)).unsigned_abs() as u64;
+                        }
+                        i += 1;
+                    }
+                    (diff, called)
+                }
+                // SAFETY: runtime-verified `avx2` support above.
+                unsafe { dist_genetic_avx2(a, b) }
+            } else {
+                let (ac, at) = a.as_chunks::<16>();
+                let (bc, bt) = b.as_chunks::<16>();
+                let mut diff = 0u64;
+                let mut called = 0u64;
+                for (ab, bb) in ac.chunks(255).zip(bc.chunks(255)) {
+                    let mut dlanes = [0u16; 16];
+                    let mut clanes = [0u8; 16];
+                    for (x, y) in ab.iter().zip(bb) {
+                        for k in 0..16 {
+                            let ok = x[k] >= 0 && y[k] >= 0;
+                            clanes[k] += u8::from(ok);
+                            if ok {
+                                dlanes[k] += (i16::from(x[k]) - i16::from(y[k])).unsigned_abs();
+                            }
+                        }
+                    }
+                    diff += dlanes.into_iter().map(u64::from).sum::<u64>();
+                    called += clanes.into_iter().map(u64::from).sum::<u64>();
+                }
+                for (&x, &y) in at.iter().zip(bt) {
+                    if x >= 0 && y >= 0 {
+                        called += 1;
+                        diff += (i16::from(x) - i16::from(y)).unsigned_abs() as u64;
+                    }
+                }
+                (diff, called)
+            };
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
             let (diff, called) = {
                 let (ac, at) = a.as_chunks::<16>();
                 let (bc, bt) = b.as_chunks::<16>();

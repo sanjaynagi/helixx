@@ -422,6 +422,38 @@ Key `x86_64` optimisation gaps uncovered: `selection::transpose` / `windowed_gar
 
 20s per target on `x86_64`, **910,678 total fuzzed inputs, 0 crashes / 0 panics / 0 ASan issues**: `fuzz_intervals` (**678,125** runs, `32,291 exec/s`), `fuzz_bcf` (**91,288** runs, `4,347 exec/s`), `fuzz_vcf` (**84,083** runs, `4,003 exec/s`), `fuzz_pgen` (**57,182** runs, `2,722 exec/s`).
 
+## `x86_64` AVX2 gap-fill (14 modules) + `ideavolve` (`luna` + `astra`) AVX-512/AVX2 pass
+
+Filled runtime-detected `x86_64` AVX2 fast paths across all 14 gap modules (`admixture`, `ancibd`, `bitboard`, `distance`, `genotype`, `gwas`, `intervals`, `ld`, `pca`, `plink`, `rare`, `selection`, `sfs`, `vcf`), then ran **`ideavolve` (`luna` + `astra`)** directly against the Xeon VM (`n2-standard-8`, `Intel(R) Xeon(R) CPU @ 2.80GHz`, `avx2`/`avx512f`/`avx512bw`/`avx512vl`/`avx512vpopcntdq`, `rustc 1.101.0`) and integrated the holdout-verified winners (`sxy_2word_avx512`, `pack_strip_avx512`, `8×16` `transpose_checked_strip_avx2`, `distance::transpose_samples_avx2` `BLOCK=128`). Two independent adversarial code reviews caught and fixed 9 issues (including `selection.rs` `spare_capacity_mut()[..len]`, `bitboard.rs` `avx512vl` guard, `rare.rs` `VMAXPD(-0.0, +0.0)`, `genotype.rs` trailing `-2` padding, and `vcf.rs` multi-digit GT truncation).
+
+### `ideavolve` (`luna` + `astra`) `x86_64` Xeon holdout results
+
+| Target | Programs | Holdout Speedup | Key Mechanism |
+| --- | ---: | ---: | --- |
+| `distance_transpose_samples` | 57 | **9.976×** | `16×16` SSE2 butterfly, `BLOCK=128` |
+| `selection_transpose_checked` | 89 | **7.423×** (`10.431×` search) | `8×16` micro-tile, `COL_BLOCK=64`, `ROW_BLOCK=64/128` |
+| `fst_counts` | 58 | **4.154×** | 65k-entry `PAIR_COUNTS` LUT with sorted offsets |
+| `pack_bitboards` | 64 | **3.952×** | AVX-512F/BW/VL transpose-free `_mm512_mask_or_epi64` |
+| `vcf_dosages` | 65 | **1.990×** | 32-byte AVX2 tab scan |
+| `ld_sxy_complete` | 68 | **1.428×** | AVX-512F/`VPOPCNTDQ` `_mm512_popcnt_epi64` |
+| `ld_pair_stats` | 53 | **1.217×** | `2*overlap - c11 + 2*c22` disjoint-mask identity |
+
+### Before vs after on `x86_64` Xeon (`n2-standard-8`, `target-cpu=native`)
+
+| Benchmark | Shape | Before (`382ceae`) | **After** | Gain vs Before | vs `scikit-allel` | M4 (`c297e0e`) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `observed_heterozygosity` | `10,000 × 1,246` | 1.20 ms | **0.80 ms** | **1.50×** | **475.5×** | `362.6×` |
+| `rogers_huff_r` (complete) | `500 × 2,000` | 10.41 ms | **1.86 ms** | **5.60×** | **294.6×** | `365.8×` |
+| `rogers_huff_r` (5% miss) | `500 × 2,000` | 6.06 ms | **3.66 ms** | **1.66×** | **192.7×** | `294.3×` |
+| `weir_cockerham_fst` (4 pops) | `20,000 × 400` | 15.92 ms | **4.28 ms** | **3.72×** | **146.1×** | `192.1×` |
+| `pairwise_distance` (euclidean) | `2,000 × 500` | 20.41 ms | **4.43 ms** | **4.61×** | **44.8×** | `77.5×` |
+| `windowed_garud_h` (win=500) | `100,000 × 200` | 86.69 ms (`0.7×`) | **2.68 ms** | **32.35×** | **14.7×** | `12.3×` |
+| `windowed_tajima_d` (win=500) | `100,000`, `n=100` | 1.95 ms | **1.40 ms** | **1.39×** | **11.8×** | `11.1×` |
+| `king_kinship` (AVX-512BW/VL) | `10,000 × 500` | 8.01 ms | **4.39 ms** | **1.82×** | — | `1.72 ms` |
+| `grm` | `10,000 × 500` | 31.16 ms | **26.13 ms** | **1.19×** | — | `11.61 ms` |
+
+*Verified on `x86_64` Xeon: debug (overflow checks enabled) and release `cargo test --features cli,cloud`, `rustls` wheel build, `scripts/test_python.py --installed`, exact parity checks across all benchmarks above (`windowed_tajima_d` / `tajima_d` within `1e-11`), negative-call rejection on parallel `windowed_garud_h`, and `king_kinship` twin check (`0.5`).*
+
 ## Environment and limits
 
 Apple M4, macOS 26.5.2, Rust 1.100.1 (aarch64, Cargo release defaults), Python 3.12, scikit-allel 1.3.13, bio2zarr 0.2.1. Cross-compilation for `x86_64-apple-darwin` passed (`cargo check --locked --release --target x86_64-apple-darwin --all-targets`). Runtime `x86_64` verification and external benchmarks were executed on Ubuntu 22.04, 72-core Intel Xeon Gold 6254 (AVX-512F). See [reproduction commands](README.md), [Cargo.lock](Cargo.lock) and [Python versions](scripts/requirements.txt). Both comparisons use warm local storage. Worker settings do not guarantee equal CPU utilisation. Cold caches, broad hardware coverage, very wide cohorts, and a public redistributable real-data store remain Phase 4 release checks.

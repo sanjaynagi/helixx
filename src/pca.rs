@@ -502,7 +502,148 @@ fn symmv_lower_4(a: &[f64], m: usize, v: &[f64], w: &mut [f64], l: usize) {
         }
     }
 
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            #[target_feature(enable = "avx2")]
+            unsafe fn symmv_avx2(a: &[f64], m: usize, v: &[f64], w: &mut [f64], l: usize) {
+                use core::arch::x86_64::*;
+                let ap = a.as_ptr();
+                let vp = v.as_ptr();
+                let wp = w.as_mut_ptr();
+                let mut r = 0usize;
+                // SAFETY: caller asserted `l <= m && a.len() >= l * m && v.len() >= l && w.len() >= l`.
+                unsafe {
+                    while r + 3 < l {
+                        let p0 = ap.add(r * m);
+                        let p1 = ap.add((r + 1) * m);
+                        let p2 = ap.add((r + 2) * m);
+                        let p3 = ap.add((r + 3) * m);
+                        let (v0, v1, v2, v3) =
+                            (*vp.add(r), *vp.add(r + 1), *vp.add(r + 2), *vp.add(r + 3));
+                        let vv0 = _mm256_set1_pd(v0);
+                        let vv1 = _mm256_set1_pd(v1);
+                        let vv2 = _mm256_set1_pd(v2);
+                        let vv3 = _mm256_set1_pd(v3);
+                        let mut s0 = _mm256_setzero_pd();
+                        let mut s1 = _mm256_setzero_pd();
+                        let mut s2 = _mm256_setzero_pd();
+                        let mut s3 = _mm256_setzero_pd();
+                        let mut c = 0usize;
+                        while c + 4 <= r {
+                            let vc = _mm256_loadu_pd(vp.add(c));
+                            let a0 = _mm256_loadu_pd(p0.add(c));
+                            let a1 = _mm256_loadu_pd(p1.add(c));
+                            let a2 = _mm256_loadu_pd(p2.add(c));
+                            let a3 = _mm256_loadu_pd(p3.add(c));
+                            s0 = _mm256_add_pd(s0, _mm256_mul_pd(a0, vc));
+                            s1 = _mm256_add_pd(s1, _mm256_mul_pd(a1, vc));
+                            s2 = _mm256_add_pd(s2, _mm256_mul_pd(a2, vc));
+                            s3 = _mm256_add_pd(s3, _mm256_mul_pd(a3, vc));
+                            let wc = _mm256_loadu_pd(wp.add(c));
+                            let upd = _mm256_add_pd(
+                                _mm256_add_pd(_mm256_mul_pd(a0, vv0), _mm256_mul_pd(a1, vv1)),
+                                _mm256_add_pd(_mm256_mul_pd(a2, vv2), _mm256_mul_pd(a3, vv3)),
+                            );
+                            _mm256_storeu_pd(wp.add(c), _mm256_add_pd(wc, upd));
+                            c += 4;
+                        }
+                        let mut b0 = [0.0f64; 4];
+                        let mut b1 = [0.0f64; 4];
+                        let mut b2 = [0.0f64; 4];
+                        let mut b3 = [0.0f64; 4];
+                        _mm256_storeu_pd(b0.as_mut_ptr(), s0);
+                        _mm256_storeu_pd(b1.as_mut_ptr(), s1);
+                        _mm256_storeu_pd(b2.as_mut_ptr(), s2);
+                        _mm256_storeu_pd(b3.as_mut_ptr(), s3);
+                        let mut ss0 = b0.into_iter().sum::<f64>();
+                        let mut ss1 = b1.into_iter().sum::<f64>();
+                        let mut ss2 = b2.into_iter().sum::<f64>();
+                        let mut ss3 = b3.into_iter().sum::<f64>();
+                        while c < r {
+                            let vc = *vp.add(c);
+                            let a0 = *p0.add(c);
+                            let a1 = *p1.add(c);
+                            let a2 = *p2.add(c);
+                            let a3 = *p3.add(c);
+                            ss0 += a0 * vc;
+                            ss1 += a1 * vc;
+                            ss2 += a2 * vc;
+                            ss3 += a3 * vc;
+                            *wp.add(c) += (a0 * v0 + a1 * v1) + (a2 * v2 + a3 * v3);
+                            c += 1;
+                        }
+                        let a00 = *p0.add(r);
+                        let (a10, a11) = (*p1.add(r), *p1.add(r + 1));
+                        let (a20, a21, a22) = (*p2.add(r), *p2.add(r + 1), *p2.add(r + 2));
+                        let (a30, a31, a32, a33) =
+                            (*p3.add(r), *p3.add(r + 1), *p3.add(r + 2), *p3.add(r + 3));
+                        *wp.add(r) += ss0 + a00 * v0 + a10 * v1 + a20 * v2 + a30 * v3;
+                        *wp.add(r + 1) += ss1 + a10 * v0 + a11 * v1 + a21 * v2 + a31 * v3;
+                        *wp.add(r + 2) += ss2 + a20 * v0 + a21 * v1 + a22 * v2 + a32 * v3;
+                        *wp.add(r + 3) += ss3 + a30 * v0 + a31 * v1 + a32 * v2 + a33 * v3;
+                        r += 4;
+                    }
+                    while r < l {
+                        let pr = ap.add(r * m);
+                        let vr = *vp.add(r);
+                        let mut sr = 0.0f64;
+                        for c in 0..r {
+                            let ac = *pr.add(c);
+                            sr += ac * *vp.add(c);
+                            *wp.add(c) += ac * vr;
+                        }
+                        *wp.add(r) += sr + *pr.add(r) * vr;
+                        r += 1;
+                    }
+                }
+            }
+            // SAFETY: runtime-verified `avx2` support above.
+            unsafe { symmv_avx2(a, m, v, w, l) };
+            return;
+        }
+        let mut r = 0usize;
+        while r + 3 < l {
+            let row0 = &a[r * m..r * m + r + 1];
+            let row1 = &a[(r + 1) * m..(r + 1) * m + r + 2];
+            let row2 = &a[(r + 2) * m..(r + 2) * m + r + 3];
+            let row3 = &a[(r + 3) * m..(r + 3) * m + r + 4];
+            let (v0, v1, v2, v3) = (v[r], v[r + 1], v[r + 2], v[r + 3]);
+            let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
+            for c in 0..r {
+                let (a0, a1, a2, a3) = (row0[c], row1[c], row2[c], row3[c]);
+                let vc = v[c];
+                s0 += a0 * vc;
+                s1 += a1 * vc;
+                s2 += a2 * vc;
+                s3 += a3 * vc;
+                w[c] += (a0 * v0 + a1 * v1) + (a2 * v2 + a3 * v3);
+            }
+            let a00 = row0[r];
+            let (a10, a11) = (row1[r], row1[r + 1]);
+            let (a20, a21, a22) = (row2[r], row2[r + 1], row2[r + 2]);
+            let (a30, a31, a32, a33) = (row3[r], row3[r + 1], row3[r + 2], row3[r + 3]);
+            w[r] += s0 + a00 * v0 + a10 * v1 + a20 * v2 + a30 * v3;
+            w[r + 1] += s1 + a10 * v0 + a11 * v1 + a21 * v2 + a31 * v3;
+            w[r + 2] += s2 + a20 * v0 + a21 * v1 + a22 * v2 + a32 * v3;
+            w[r + 3] += s3 + a30 * v0 + a31 * v1 + a32 * v2 + a33 * v3;
+            r += 4;
+        }
+        while r < l {
+            let row = &a[r * m..r * m + r + 1];
+            let vr = v[r];
+            let mut sr = 0.0f64;
+            for c in 0..r {
+                let ac = row[c];
+                sr += ac * v[c];
+                w[c] += ac * vr;
+            }
+            w[r] += sr + row[r] * vr;
+            r += 1;
+        }
+    }
+
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         let mut r = 0usize;
         while r + 3 < l {

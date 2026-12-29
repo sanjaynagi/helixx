@@ -33,8 +33,9 @@ fn validate_matrix(data: &[i8], n_variants: usize, n_cols: usize) -> Result<()> 
 /// Cache-blocked transpose from `(n_variants, n_cols)` to `(n_cols, n_variants)`.
 ///
 /// Uses a NEON `16x16` / `8x8` panel transpose kernel on `aarch64` (discovered with
-/// `ideavolve`, task `selection_transpose`, 13.79x holdout) and preserves `rayon`
-/// strip parallelism when `parallel` is enabled for large matrices.
+/// `ideavolve`, task `selection_transpose`, 13.79x holdout), a cache-blocked `16x16`
+/// SSE/AVX2 panel transpose on `x86_64`, and preserves `rayon` strip parallelism when
+/// `parallel` is enabled for large matrices.
 fn transpose(data: &[i8], n_variants: usize, n_cols: usize) -> Vec<u8> {
     if n_variants == 0 || n_cols == 0 {
         return Vec::new();
@@ -48,12 +49,28 @@ fn transpose(data: &[i8], n_variants: usize, n_cols: usize) -> Vec<u8> {
     if len >= 65_536 && n_cols >= 32 {
         use rayon::prelude::*;
         const T: usize = 32;
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = is_x86_feature_detected!("avx2");
         let mut out = vec![0u8; len];
         out.par_chunks_mut(T * n_variants)
             .enumerate()
             .for_each(|(si, strip)| {
                 let c0 = si * T;
                 let strip_cols = strip.len() / n_variants;
+                #[cfg(target_arch = "x86_64")]
+                if use_avx2 {
+                    // SAFETY: runtime-verified `avx2` support; bounds checked by strip slicing.
+                    unsafe {
+                        transpose_strip_avx2(
+                            data.as_ptr().add(c0),
+                            strip.as_mut_ptr(),
+                            n_variants,
+                            n_cols,
+                            strip_cols,
+                        );
+                    }
+                    return;
+                }
                 let mut r0 = 0usize;
                 while r0 < n_variants {
                     let r1 = (r0 + T).min(n_variants);
@@ -258,7 +275,26 @@ fn transpose(data: &[i8], n_variants: usize, n_cols: usize) -> Vec<u8> {
         }
     }
 
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime-verified `avx2` support; `data` and `out` hold `n_variants * n_cols` bytes.
+            unsafe {
+                transpose_strip_avx2(data.as_ptr(), out, n_variants, n_cols, n_cols);
+            }
+        } else {
+            for r in 0..n_variants {
+                for c in 0..n_cols {
+                    // SAFETY: `r < n_variants` and `c < n_cols`.
+                    unsafe {
+                        *out.add(c * n_variants + r) = *data.as_ptr().add(r * n_cols + c) as u8;
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         for r in 0..n_variants {
             for c in 0..n_cols {
@@ -279,6 +315,230 @@ fn transpose(data: &[i8], n_variants: usize, n_cols: usize) -> Vec<u8> {
             uninit.capacity(),
         )
     }
+}
+
+/// 4-stage butterfly 16x16 byte transpose in 16 `__m128i` registers.
+///
+/// # Safety
+/// Caller must verify `avx2` support.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn transpose_16x16_x86(
+    mut r: [core::arch::x86_64::__m128i; 16],
+) -> [core::arch::x86_64::__m128i; 16] {
+    use core::arch::x86_64::*;
+    let mut t = [_mm_setzero_si128(); 16];
+    for p in 0..8 {
+        t[p] = _mm_unpacklo_epi8(r[p], r[p + 8]);
+        t[p + 8] = _mm_unpackhi_epi8(r[p], r[p + 8]);
+    }
+    for half in 0..2 {
+        let base = half * 8;
+        for p in 0..4 {
+            r[base + p] = _mm_unpacklo_epi8(t[base + p], t[base + p + 4]);
+            r[base + p + 4] = _mm_unpackhi_epi8(t[base + p], t[base + p + 4]);
+        }
+    }
+    for grp in 0..4 {
+        let base = grp * 4;
+        for p in 0..2 {
+            t[base + p] = _mm_unpacklo_epi8(r[base + p], r[base + p + 2]);
+            t[base + p + 2] = _mm_unpackhi_epi8(r[base + p], r[base + p + 2]);
+        }
+    }
+    for grp in 0..8 {
+        let base = grp * 2;
+        r[base] = _mm_unpacklo_epi8(t[base], t[base + 1]);
+        r[base + 1] = _mm_unpackhi_epi8(t[base], t[base + 1]);
+    }
+    r
+}
+
+/// Cache-blocked AVX2 strip transpose of `n_variants x strip_cols` from row-stride `src_stride`
+/// into column-major `dst` of column-stride `n_variants`.
+///
+/// # Safety
+/// Caller must verify `avx2` support and that all tiles in `0..n_variants` x `0..strip_cols`
+/// are valid for reads in `src` (stride `src_stride`) and writes in `dst` (stride `n_variants`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn transpose_strip_avx2(
+    src: *const i8,
+    dst: *mut u8,
+    n_variants: usize,
+    src_stride: usize,
+    strip_cols: usize,
+) {
+    use core::arch::x86_64::*;
+    const PANEL_ROWS: usize = 256;
+    const PANEL_COLS: usize = 256;
+    let full_rows = n_variants & !15;
+    let full_cols = strip_cols & !15;
+
+    // SAFETY: caller guarantees `avx2` support and tile bounds for `src` and `dst`.
+    unsafe {
+        let mut cp = 0usize;
+        while cp < full_cols {
+            let c_end = (cp + PANEL_COLS).min(full_cols);
+            let mut rp = 0usize;
+            while rp < full_rows {
+                let r_end = (rp + PANEL_ROWS).min(full_rows);
+                let mut r0 = rp;
+                while r0 < r_end {
+                    let mut c0 = cp;
+                    while c0 < c_end {
+                        let mut rows = [_mm_setzero_si128(); 16];
+                        for (i, ri) in rows.iter_mut().enumerate() {
+                            *ri = _mm_loadu_si128(
+                                src.add((r0 + i) * src_stride + c0).cast::<__m128i>(),
+                            );
+                        }
+                        let cols = transpose_16x16_x86(rows);
+                        let out0 = dst.add(c0 * n_variants + r0);
+                        for (c, &vc) in cols.iter().enumerate() {
+                            _mm_storeu_si128(out0.add(c * n_variants).cast::<__m128i>(), vc);
+                        }
+                        c0 += 16;
+                    }
+                    r0 += 16;
+                }
+                rp = r_end;
+            }
+            cp = c_end;
+        }
+        for r in full_rows..n_variants {
+            for c in 0..full_cols {
+                *dst.add(c * n_variants + r) = *src.add(r * src_stride + c) as u8;
+            }
+        }
+        for c in full_cols..strip_cols {
+            for r in 0..n_variants {
+                *dst.add(c * n_variants + r) = *src.add(r * src_stride + c) as u8;
+            }
+        }
+    }
+}
+
+/// Cache-blocked AVX2 strip transpose returning `false` immediately if any byte is negative.
+/// Uses the `8x16` micro-tile + L1-friendly blocking (`COL_BLOCK = 64`, `ROW_BLOCK = 64/128`)
+/// discovered with `ideavolve` (`luna` + `astra` on Xeon, task `selection_transpose_checked`,
+/// 10.431x search / 7.423x holdout).
+///
+/// # Safety
+/// Caller must verify `avx2` support and that all elements in `0..n_variants` x `0..strip_cols`
+/// are valid for reads in `src` (stride `src_stride`) and writes in `dst` (stride `n_variants`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn transpose_checked_strip_avx2(
+    src: *const i8,
+    dst: *mut u8,
+    n_variants: usize,
+    src_stride: usize,
+    strip_cols: usize,
+) -> bool {
+    use core::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn store_8x8(rows: [__m128i; 8], dst: *mut u8, n_variants: usize, c0: usize, r0: usize) {
+        let p01 = _mm_unpacklo_epi8(rows[0], rows[1]);
+        let p23 = _mm_unpacklo_epi8(rows[2], rows[3]);
+        let p45 = _mm_unpacklo_epi8(rows[4], rows[5]);
+        let p67 = _mm_unpacklo_epi8(rows[6], rows[7]);
+        let q0 = _mm_unpacklo_epi16(p01, p23);
+        let q1 = _mm_unpackhi_epi16(p01, p23);
+        let q2 = _mm_unpacklo_epi16(p45, p67);
+        let q3 = _mm_unpackhi_epi16(p45, p67);
+        let cols = [
+            _mm_unpacklo_epi32(q0, q2),
+            _mm_unpackhi_epi32(q0, q2),
+            _mm_unpacklo_epi32(q1, q3),
+            _mm_unpackhi_epi32(q1, q3),
+        ];
+        // SAFETY: caller ensures the 8x8 destination tile is in bounds.
+        unsafe {
+            for (pair, &packed) in cols.iter().enumerate() {
+                let col_a = c0 + pair * 2;
+                let dst_a = dst.add(col_a * n_variants + r0);
+                let dst_b = dst_a.add(n_variants);
+                _mm_storel_epi64(dst_a.cast::<__m128i>(), packed);
+                _mm_storel_epi64(dst_b.cast::<__m128i>(), _mm_unpackhi_epi64(packed, packed));
+            }
+        }
+    }
+
+    const COL_BLOCK: usize = 64;
+    const REGULAR_ROW_BLOCK: usize = 64;
+    const ODD_ROW_BLOCK: usize = 128;
+    const MICRO_ROWS: usize = 8;
+    const MICRO_COLS: usize = 16;
+    let row_block = if !n_variants.is_multiple_of(MICRO_ROWS) {
+        ODD_ROW_BLOCK
+    } else {
+        REGULAR_ROW_BLOCK
+    };
+
+    // SAFETY: caller guarantees `avx2` support and tile bounds for `src` and `dst`.
+    unsafe {
+        let mut c_block = 0usize;
+        while c_block < strip_cols {
+            let c_block_end = c_block + COL_BLOCK.min(strip_cols - c_block);
+            let full_c_end = c_block + ((c_block_end - c_block) / MICRO_COLS) * MICRO_COLS;
+            let mut r_block = 0usize;
+            while r_block < n_variants {
+                let r_block_end = r_block + row_block.min(n_variants - r_block);
+                let full_r_end = r_block + ((r_block_end - r_block) / MICRO_ROWS) * MICRO_ROWS;
+                let mut c0 = c_block;
+                while c0 < full_c_end {
+                    let mut r0 = r_block;
+                    while r0 < full_r_end {
+                        let mut wide_rows = [_mm_setzero_si128(); 8];
+                        let mut signs = _mm_setzero_si128();
+                        for (rr, wr) in wide_rows.iter_mut().enumerate() {
+                            let row = _mm_loadu_si128(
+                                src.add((r0 + rr) * src_stride + c0).cast::<__m128i>(),
+                            );
+                            *wr = row;
+                            signs = _mm_or_si128(signs, row);
+                        }
+                        if _mm_movemask_epi8(signs) != 0 {
+                            return false;
+                        }
+                        let mut lo_rows = [_mm_setzero_si128(); 8];
+                        let mut hi_rows = lo_rows;
+                        for rr in 0..8 {
+                            lo_rows[rr] = _mm_unpacklo_epi64(wide_rows[rr], wide_rows[rr]);
+                            hi_rows[rr] = _mm_unpackhi_epi64(wide_rows[rr], wide_rows[rr]);
+                        }
+                        store_8x8(lo_rows, dst, n_variants, c0, r0);
+                        store_8x8(hi_rows, dst, n_variants, c0 + 8, r0);
+                        r0 += MICRO_ROWS;
+                    }
+                    for row in full_r_end..r_block_end {
+                        for col in c0..c0 + MICRO_COLS {
+                            let v = *src.add(row * src_stride + col);
+                            if v < 0 {
+                                return false;
+                            }
+                            *dst.add(col * n_variants + row) = v as u8;
+                        }
+                    }
+                    c0 += MICRO_COLS;
+                }
+                for col in full_c_end..c_block_end {
+                    for row in r_block..r_block_end {
+                        let v = *src.add(row * src_stride + col);
+                        if v < 0 {
+                            return false;
+                        }
+                        *dst.add(col * n_variants + row) = v as u8;
+                    }
+                }
+                r_block = r_block_end;
+            }
+            c_block = c_block_end;
+        }
+    }
+    true
 }
 
 /// Cache-blocked transpose returning `None` if any element is negative (`< 0`).
@@ -403,7 +663,82 @@ fn transpose_checked(data: &[i8], n_variants: usize, n_cols: usize) -> Option<Ve
         })
     }
 
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            #[cfg(feature = "parallel")]
+            if len >= 65_536 && n_cols >= 32 {
+                use rayon::prelude::*;
+                use std::sync::atomic::{AtomicBool, Ordering};
+                const T: usize = 32;
+                let has_neg = AtomicBool::new(false);
+                uninit.spare_capacity_mut()[..len]
+                    .par_chunks_mut(T * n_variants)
+                    .enumerate()
+                    .for_each(|(si, strip)| {
+                        if has_neg.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let c0 = si * T;
+                        let strip_cols = strip.len() / n_variants;
+                        // SAFETY: runtime-verified `avx2` support; bounds checked by strip slicing.
+                        let ok = unsafe {
+                            transpose_checked_strip_avx2(
+                                data.as_ptr().add(c0),
+                                strip.as_mut_ptr().cast::<u8>(),
+                                n_variants,
+                                n_cols,
+                                strip_cols,
+                            )
+                        };
+                        if !ok {
+                            has_neg.store(true, Ordering::Relaxed);
+                        }
+                    });
+                if has_neg.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let mut uninit = std::mem::ManuallyDrop::new(uninit);
+                // SAFETY: all `len` bytes are initialized and layout matches `MaybeUninit<u8>`.
+                return Some(unsafe {
+                    Vec::from_raw_parts(uninit.as_mut_ptr().cast::<u8>(), len, uninit.capacity())
+                });
+            }
+            // SAFETY: runtime-verified `avx2` support; `data` and `dst` hold `len` bytes.
+            let ok = unsafe {
+                transpose_checked_strip_avx2(data.as_ptr(), dst, n_variants, n_cols, n_cols)
+            };
+            if !ok {
+                return None;
+            }
+            let mut uninit = std::mem::ManuallyDrop::new(uninit);
+            // SAFETY: all `len` bytes are initialized and layout matches `MaybeUninit<u8>`.
+            return Some(unsafe {
+                Vec::from_raw_parts(uninit.as_mut_ptr().cast::<u8>(), len, uninit.capacity())
+            });
+        }
+        for c in 0..n_cols {
+            for r in 0..n_variants {
+                let value = data[r * n_cols + c];
+                if value < 0 {
+                    return None;
+                }
+                // SAFETY: `c < n_cols` and `r < n_variants`.
+                unsafe { dst.add(c * n_variants + r).write(value as u8) };
+            }
+        }
+        let uninit = std::mem::ManuallyDrop::new(uninit);
+        // SAFETY: all `len` bytes are initialized and layout matches `MaybeUninit<u8>`.
+        Some(unsafe {
+            Vec::from_raw_parts(
+                uninit.as_ptr().cast::<u8>() as *mut u8,
+                len,
+                uninit.capacity(),
+            )
+        })
+    }
+
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         for c in 0..n_cols {
             for r in 0..n_variants {
@@ -1558,6 +1893,143 @@ pub fn standardize(scores: &[f64]) -> Vec<f64> {
                 i += 1;
             }
             output
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            #[target_feature(enable = "avx2")]
+            unsafe fn standardize_avx2(scores: &[f64]) -> Vec<f64> {
+                use core::arch::x86_64::*;
+                let len = scores.len();
+                let ptr = scores.as_ptr();
+                let zero = _mm256_setzero_pd();
+                let max_v = _mm256_set1_pd(f64::MAX);
+                let abs_mask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7fff_ffff_ffff_ffff));
+                let mut scale = 0.0f64;
+                let mut i = 0usize;
+                // SAFETY: all loads stay inside `0..len`.
+                unsafe {
+                    while len - i >= 4 {
+                        let x = _mm256_loadu_pd(ptr.add(i));
+                        let ax = _mm256_and_pd(x, abs_mask);
+                        let m = _mm256_cmp_pd::<_CMP_LE_OQ>(ax, max_v);
+                        let fx = _mm256_and_pd(ax, m);
+                        let mut lanes = [0.0f64; 4];
+                        _mm256_storeu_pd(lanes.as_mut_ptr(), fx);
+                        for &lv in &lanes {
+                            scale = scale.max(lv);
+                        }
+                        i += 4;
+                    }
+                    while i < len {
+                        let x = *ptr.add(i);
+                        if x.is_finite() {
+                            scale = scale.max(x.abs());
+                        }
+                        i += 1;
+                    }
+                    if scale == 0.0 {
+                        return vec![f64::NAN; len];
+                    }
+                    let scale_v = _mm256_set1_pd(scale);
+                    let mut anchor = 0.0f64;
+                    for k in 0..len {
+                        let x = *ptr.add(k);
+                        if x.is_finite() {
+                            anchor = x / scale;
+                            break;
+                        }
+                    }
+                    let anchor_v = _mm256_set1_pd(anchor);
+                    let mut sum_v = zero;
+                    let mut cnt_v = _mm256_setzero_si256();
+                    let mut tail_sum = 0.0f64;
+                    let mut tail_cnt = 0usize;
+                    i = 0;
+                    while len - i >= 4 {
+                        let x = _mm256_loadu_pd(ptr.add(i));
+                        let ax = _mm256_and_pd(x, abs_mask);
+                        let m = _mm256_cmp_pd::<_CMP_LE_OQ>(ax, max_v);
+                        let norm = _mm256_sub_pd(_mm256_div_pd(x, scale_v), anchor_v);
+                        sum_v = _mm256_add_pd(sum_v, _mm256_and_pd(norm, m));
+                        cnt_v = _mm256_sub_epi64(cnt_v, _mm256_castpd_si256(m));
+                        i += 4;
+                    }
+                    while i < len {
+                        let x = *ptr.add(i);
+                        if x.is_finite() {
+                            tail_sum += x / scale - anchor;
+                            tail_cnt += 1;
+                        }
+                        i += 1;
+                    }
+                    let mut sl = [0.0f64; 4];
+                    let mut cl = [0u64; 4];
+                    _mm256_storeu_pd(sl.as_mut_ptr(), sum_v);
+                    _mm256_storeu_si256(cl.as_mut_ptr().cast::<__m256i>(), cnt_v);
+                    let count = tail_cnt + cl.into_iter().sum::<u64>() as usize;
+                    if count == 0 {
+                        return vec![f64::NAN; len];
+                    }
+                    let mean = anchor + (sl.into_iter().sum::<f64>() + tail_sum) / count as f64;
+                    let mean_v = _mm256_set1_pd(mean);
+                    let mut sq_v = zero;
+                    let mut tail_sq = 0.0f64;
+                    i = 0;
+                    while len - i >= 4 {
+                        let x = _mm256_loadu_pd(ptr.add(i));
+                        let ax = _mm256_and_pd(x, abs_mask);
+                        let m = _mm256_cmp_pd::<_CMP_LE_OQ>(ax, max_v);
+                        let d = _mm256_and_pd(_mm256_sub_pd(_mm256_div_pd(x, scale_v), mean_v), m);
+                        sq_v = _mm256_add_pd(sq_v, _mm256_mul_pd(d, d));
+                        i += 4;
+                    }
+                    while i < len {
+                        let x = *ptr.add(i);
+                        if x.is_finite() {
+                            let d = x / scale - mean;
+                            tail_sq += d * d;
+                        }
+                        i += 1;
+                    }
+                    let mut sql = [0.0f64; 4];
+                    _mm256_storeu_pd(sql.as_mut_ptr(), sq_v);
+                    let std = ((sql.into_iter().sum::<f64>() + tail_sq) / count as f64).sqrt();
+                    if std <= 0.0 || !std.is_finite() {
+                        return vec![f64::NAN; len];
+                    }
+                    let inv_std = _mm256_set1_pd(1.0 / std);
+                    let nan_v = _mm256_set1_pd(f64::NAN);
+                    let mut output = vec![0.0f64; len];
+                    let out = output.as_mut_ptr();
+                    i = 0;
+                    while len - i >= 4 {
+                        let x = _mm256_loadu_pd(ptr.add(i));
+                        let ax = _mm256_and_pd(x, abs_mask);
+                        let m = _mm256_cmp_pd::<_CMP_LE_OQ>(ax, max_v);
+                        let y = _mm256_mul_pd(
+                            _mm256_sub_pd(_mm256_div_pd(x, scale_v), mean_v),
+                            inv_std,
+                        );
+                        _mm256_storeu_pd(out.add(i), _mm256_blendv_pd(nan_v, y, m));
+                        i += 4;
+                    }
+                    while i < len {
+                        let x = *ptr.add(i);
+                        *out.add(i) = if x.is_finite() {
+                            (x / scale - mean) / std
+                        } else {
+                            f64::NAN
+                        };
+                        i += 1;
+                    }
+                    output
+                }
+            }
+            // SAFETY: runtime-verified `avx2` support above.
+            return unsafe { standardize_avx2(scores) };
         }
     }
 

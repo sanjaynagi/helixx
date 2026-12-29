@@ -121,7 +121,105 @@ pub fn patterson_f2(aca: &[Counts], acb: &[Counts]) -> Result<Vec<f64>> {
             i += 1;
         }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        #[target_feature(enable = "avx2")]
+        unsafe fn f2_avx2(aca: &[Counts], acb: &[Counts], out: &mut Vec<f64>) -> Result<()> {
+            use core::arch::x86_64::*;
+            let n = aca.len();
+            let one = _mm256_set1_pd(1.0);
+            let mut i = 0usize;
+            while i + 4 <= n {
+                let (mut a0, mut a1, mut an_a) = ([0.0f64; 4], [0.0f64; 4], [0.0f64; 4]);
+                let (mut b0, mut b1, mut an_b) = ([0.0f64; 4], [0.0f64; 4], [0.0f64; 4]);
+                let mut slow = false;
+                for k in 0..4 {
+                    let ca = &aca[i + k];
+                    let cb = &acb[i + k];
+                    check_biallelic(ca)?;
+                    check_biallelic(cb)?;
+                    if ca.alleles[0] > u64::MAX - ca.alleles[1]
+                        || cb.alleles[0] > u64::MAX - cb.alleles[1]
+                    {
+                        slow = true;
+                    } else {
+                        let ana = ca.alleles[0] + ca.alleles[1];
+                        let anb = cb.alleles[0] + cb.alleles[1];
+                        if ana < 2 || anb < 2 {
+                            slow = true;
+                        } else {
+                            a0[k] = ca.alleles[1] as f64;
+                            a1[k] = ana as f64;
+                            an_a[k] = (ana - 1) as f64;
+                            b0[k] = cb.alleles[1] as f64;
+                            b1[k] = anb as f64;
+                            an_b[k] = (anb - 1) as f64;
+                        }
+                    }
+                }
+                if slow {
+                    for k in 0..4 {
+                        let (a, sa) = alt_freq(&aca[i + k]);
+                        let (b, sb) = alt_freq(&acb[i + k]);
+                        let diff = a - b;
+                        out.push(
+                            diff * diff - (h_hat(&aca[i + k]) / sa) - (h_hat(&acb[i + k]) / sb),
+                        );
+                    }
+                } else {
+                    // SAFETY: local 4-element `f64` arrays hold 32 bytes; `ana, anb >= 2`.
+                    unsafe {
+                        let a = _mm256_div_pd(
+                            _mm256_loadu_pd(a0.as_ptr()),
+                            _mm256_loadu_pd(a1.as_ptr()),
+                        );
+                        let b = _mm256_div_pd(
+                            _mm256_loadu_pd(b0.as_ptr()),
+                            _mm256_loadu_pd(b1.as_ptr()),
+                        );
+                        let ha = _mm256_div_pd(
+                            _mm256_mul_pd(a, _mm256_sub_pd(one, a)),
+                            _mm256_loadu_pd(an_a.as_ptr()),
+                        );
+                        let hb = _mm256_div_pd(
+                            _mm256_mul_pd(b, _mm256_sub_pd(one, b)),
+                            _mm256_loadu_pd(an_b.as_ptr()),
+                        );
+                        let diff = _mm256_sub_pd(a, b);
+                        let res = _mm256_sub_pd(_mm256_mul_pd(diff, diff), _mm256_add_pd(ha, hb));
+                        let mut rl = [0.0f64; 4];
+                        _mm256_storeu_pd(rl.as_mut_ptr(), res);
+                        out.extend_from_slice(&rl);
+                    }
+                }
+                i += 4;
+            }
+            while i < n {
+                check_biallelic(&aca[i])?;
+                check_biallelic(&acb[i])?;
+                let (a, sa) = alt_freq(&aca[i]);
+                let (b, sb) = alt_freq(&acb[i]);
+                let diff = a - b;
+                out.push(diff * diff - (h_hat(&aca[i]) / sa) - (h_hat(&acb[i]) / sb));
+                i += 1;
+            }
+            Ok(())
+        }
+        // SAFETY: runtime-verified `avx2` support above.
+        unsafe { f2_avx2(aca, acb, &mut out)? };
+    } else {
+        for (ca, cb) in aca.iter().zip(acb) {
+            check_biallelic(ca)?;
+            check_biallelic(cb)?;
+            let (a, sa) = alt_freq(ca);
+            let (b, sb) = alt_freq(cb);
+            let ha = h_hat(ca);
+            let hb = h_hat(cb);
+            let diff = a - b;
+            out.push(diff * diff - (ha / sa) - (hb / sb));
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     for (ca, cb) in aca.iter().zip(acb) {
         check_biallelic(ca)?;
         check_biallelic(cb)?;
@@ -269,7 +367,97 @@ pub fn patterson_d(
             i += 1;
         }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        #[target_feature(enable = "avx2")]
+        unsafe fn patterson_d_avx2(
+            aca: &[Counts],
+            acb: &[Counts],
+            acc: &[Counts],
+            acd: &[Counts],
+            num: &mut Vec<f64>,
+            den: &mut Vec<f64>,
+        ) -> Result<()> {
+            use core::arch::x86_64::*;
+            let n = aca.len();
+            let two = _mm256_set1_pd(2.0);
+            let mut i = 0usize;
+            while i + 4 <= n {
+                let (mut a0, mut a1, mut b0, mut b1) =
+                    ([0.0f64; 4], [0.0f64; 4], [0.0f64; 4], [0.0f64; 4]);
+                let (mut c0, mut c1, mut d0, mut d1) =
+                    ([0.0f64; 4], [0.0f64; 4], [0.0f64; 4], [0.0f64; 4]);
+                for k in 0..4 {
+                    check_biallelic(&aca[i + k])?;
+                    check_biallelic(&acb[i + k])?;
+                    check_biallelic(&acc[i + k])?;
+                    check_biallelic(&acd[i + k])?;
+                    a0[k] = aca[i + k].alleles[0] as f64;
+                    a1[k] = aca[i + k].alleles[1] as f64;
+                    b0[k] = acb[i + k].alleles[0] as f64;
+                    b1[k] = acb[i + k].alleles[1] as f64;
+                    c0[k] = acc[i + k].alleles[0] as f64;
+                    c1[k] = acc[i + k].alleles[1] as f64;
+                    d0[k] = acd[i + k].alleles[0] as f64;
+                    d1[k] = acd[i + k].alleles[1] as f64;
+                }
+                // SAFETY: local 4-element `f64` arrays hold 32 bytes.
+                unsafe {
+                    let av1 = _mm256_loadu_pd(a1.as_ptr());
+                    let a = _mm256_div_pd(av1, _mm256_add_pd(_mm256_loadu_pd(a0.as_ptr()), av1));
+                    let bv1 = _mm256_loadu_pd(b1.as_ptr());
+                    let b = _mm256_div_pd(bv1, _mm256_add_pd(_mm256_loadu_pd(b0.as_ptr()), bv1));
+                    let cv1 = _mm256_loadu_pd(c1.as_ptr());
+                    let c = _mm256_div_pd(cv1, _mm256_add_pd(_mm256_loadu_pd(c0.as_ptr()), cv1));
+                    let dv1 = _mm256_loadu_pd(d1.as_ptr());
+                    let d = _mm256_div_pd(dv1, _mm256_add_pd(_mm256_loadu_pd(d0.as_ptr()), dv1));
+                    let nv = _mm256_mul_pd(_mm256_sub_pd(a, b), _mm256_sub_pd(c, d));
+                    let ab =
+                        _mm256_sub_pd(_mm256_add_pd(a, b), _mm256_mul_pd(two, _mm256_mul_pd(a, b)));
+                    let cd =
+                        _mm256_sub_pd(_mm256_add_pd(c, d), _mm256_mul_pd(two, _mm256_mul_pd(c, d)));
+                    let dv = _mm256_mul_pd(ab, cd);
+                    let mut nl = [0.0f64; 4];
+                    let mut dl = [0.0f64; 4];
+                    _mm256_storeu_pd(nl.as_mut_ptr(), nv);
+                    _mm256_storeu_pd(dl.as_mut_ptr(), dv);
+                    num.extend_from_slice(&nl);
+                    den.extend_from_slice(&dl);
+                }
+                i += 4;
+            }
+            while i < n {
+                check_biallelic(&aca[i])?;
+                check_biallelic(&acb[i])?;
+                check_biallelic(&acc[i])?;
+                check_biallelic(&acd[i])?;
+                let (a, _) = alt_freq(&aca[i]);
+                let (b, _) = alt_freq(&acb[i]);
+                let (c, _) = alt_freq(&acc[i]);
+                let (d, _) = alt_freq(&acd[i]);
+                num.push((a - b) * (c - d));
+                den.push((a + b - 2.0 * a * b) * (c + d - 2.0 * c * d));
+                i += 1;
+            }
+            Ok(())
+        }
+        // SAFETY: runtime-verified `avx2` support above.
+        unsafe { patterson_d_avx2(aca, acb, acc, acd, &mut num, &mut den)? };
+    } else {
+        for (((ca, cb), cc), cd) in aca.iter().zip(acb).zip(acc).zip(acd) {
+            check_biallelic(ca)?;
+            check_biallelic(cb)?;
+            check_biallelic(cc)?;
+            check_biallelic(cd)?;
+            let (a, _) = alt_freq(ca);
+            let (b, _) = alt_freq(cb);
+            let (c, _) = alt_freq(cc);
+            let (d, _) = alt_freq(cd);
+            num.push((a - b) * (c - d));
+            den.push((a + b - 2.0 * a * b) * (c + d - 2.0 * c * d));
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     for (((ca, cb), cc), cd) in aca.iter().zip(acb).zip(acc).zip(acd) {
         check_biallelic(ca)?;
         check_biallelic(cb)?;

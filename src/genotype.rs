@@ -335,6 +335,88 @@ fn accum_diploid_het_row_neon(row: &[i8], called: &mut [u64], het: &mut [u64]) -
     !bad
 }
 
+/// Accumulate per-sample diploid `(called, het)` counts across one variant row with
+/// exact validation using AVX2 `_mm256_shuffle_epi8` deinterleave on `x86_64`.
+///
+/// # Safety
+/// Caller must verify `avx2` support.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn accum_diploid_het_row_avx2(row: &[i8], called: &mut [u64], het: &mut [u64]) -> bool {
+    use core::arch::x86_64::*;
+    let (blocks, tail) = row.as_chunks::<32>();
+    assert!(
+        called.len() >= row.len() / 2 && het.len() >= row.len() / 2,
+        "per-sample accumulator slice too short"
+    );
+    let shuf_even = _mm256_setr_epi8(
+        0, 2, 4, 6, 8, 10, 12, 14, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        0, 2, 4, 6, 8, 10, 12, 14,
+    );
+    let shuf_odd = _mm256_setr_epi8(
+        1, 3, 5, 7, 9, 11, 13, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        1, 3, 5, 7, 9, 11, 13, 15,
+    );
+    let minus_two = _mm_set1_epi8(-2);
+    let mut bad = false;
+
+    for (bi, block) in blocks.iter().enumerate() {
+        // SAFETY: `block` has 32 bytes; `assert!` ensures 16 `u64` per block in `called`/`het`.
+        let (called_m, het_m, invalid_m) = unsafe {
+            let v = _mm256_loadu_si256(block.as_ptr().cast::<__m256i>());
+            let ev = _mm256_shuffle_epi8(v, shuf_even);
+            let od = _mm256_shuffle_epi8(v, shuf_odd);
+            let a = _mm_or_si128(
+                _mm256_castsi256_si128(ev),
+                _mm256_extracti128_si256::<1>(ev),
+            );
+            let b = _mm_or_si128(
+                _mm256_castsi256_si128(od),
+                _mm256_extracti128_si256::<1>(od),
+            );
+            let a_ge0 = _mm_cmpgt_epi8(a, _mm_set1_epi8(-1));
+            let b_ge0 = _mm_cmpgt_epi8(b, _mm_set1_epi8(-1));
+            let b_m2 = _mm_cmpeq_epi8(b, minus_two);
+            // Match scalar `classify_call`: `[x, y]` (`x, y >= 0`) or trailing-padded `[x, -2]` (`x >= 0`).
+            let called_v = _mm_and_si128(a_ge0, _mm_or_si128(b_ge0, b_m2));
+            let called_m = (_mm_movemask_epi8(called_v) as u32) & 0xFFFF;
+            let het_v = _mm_and_si128(
+                _mm_and_si128(a_ge0, b_ge0),
+                _mm_xor_si128(_mm_cmpeq_epi8(a, b), _mm_set1_epi8(-1)),
+            );
+            let het_m = (_mm_movemask_epi8(het_v) as u32) & 0xFFFF;
+            let lt_m2 = _mm_or_si128(_mm_cmpgt_epi8(minus_two, a), _mm_cmpgt_epi8(minus_two, b));
+            let partial_m2 = _mm_andnot_si128(_mm_cmpeq_epi8(a, b), _mm_cmpeq_epi8(a, minus_two));
+            let invalid_m = _mm_movemask_epi8(_mm_or_si128(lt_m2, partial_m2));
+            (called_m, het_m, invalid_m)
+        };
+        bad |= invalid_m != 0;
+        let base = bi * 16;
+        let mut cm = called_m;
+        while cm != 0 {
+            let k = cm.trailing_zeros() as usize;
+            called[base + k] = called[base + k].wrapping_add(1);
+            cm &= cm - 1;
+        }
+        let mut hm = het_m;
+        while hm != 0 {
+            let k = hm.trailing_zeros() as usize;
+            het[base + k] = het[base + k].wrapping_add(1);
+            hm &= hm - 1;
+        }
+    }
+
+    let tail_base = blocks.len() * 16;
+    for (lane, &[a, b]) in tail.as_chunks::<2>().0.iter().enumerate() {
+        bad |= a < -2 || b < -2 || (a == -2 && b != -2);
+        let is_called = a >= 0 && (b >= 0 || b == -2);
+        let sample = tail_base + lane;
+        called[sample] = called[sample].wrapping_add(u64::from(is_called));
+        het[sample] = het[sample].wrapping_add(u64::from(a >= 0 && b >= 0 && a != b));
+    }
+    !bad
+}
+
 /// Per-sample observed heterozygosity across all variants.
 pub fn observed_heterozygosity_per_sample(
     calls: &[i8],
@@ -359,7 +441,25 @@ pub fn observed_heterozygosity_per_sample(
                     }
                 }
             }
-            #[cfg(not(target_arch = "aarch64"))]
+            #[cfg(target_arch = "x86_64")]
+            {
+                if is_x86_feature_detected!("avx2") {
+                    // SAFETY: runtime-verified `avx2` support above.
+                    if !unsafe { accum_diploid_het_row_avx2(row, &mut called, &mut het) } {
+                        for &[a, b] in row.as_chunks::<2>().0 {
+                            classify_call(&[a, b])?;
+                        }
+                    }
+                } else {
+                    for (s, call) in row.chunks_exact(ploidy).enumerate() {
+                        if let Some(is_het) = classify_call(call)? {
+                            called[s] += 1;
+                            het[s] += u64::from(is_het);
+                        }
+                    }
+                }
+            }
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
             {
                 for (s, call) in row.chunks_exact(ploidy).enumerate() {
                     if let Some(is_het) = classify_call(call)? {
@@ -610,11 +710,135 @@ mod fst_counts {
         groups * 16
     }
 
+    /// Transposes a 16 x 16 byte matrix held in 16 SSE `__m128i` registers using the
+    /// 4-stage butterfly (`unpacklo_epi8` / `unpackhi_epi8`): output `j`, lane `i` equals
+    /// input `i`, lane `j`.
+    ///
+    /// # Safety
+    /// Caller must verify `avx2` support.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn transpose16_x86(
+        mut r: [core::arch::x86_64::__m128i; 16],
+    ) -> [core::arch::x86_64::__m128i; 16] {
+        use core::arch::x86_64::*;
+        let mut t = [_mm_setzero_si128(); 16];
+        // Stage 1: pair (p, p + 8)
+        for p in 0..8 {
+            t[p] = _mm_unpacklo_epi8(r[p], r[p + 8]);
+            t[p + 8] = _mm_unpackhi_epi8(r[p], r[p + 8]);
+        }
+        // Stage 2: pair (p, p + 4) within each 8-register half
+        for half in 0..2 {
+            let base = half * 8;
+            for p in 0..4 {
+                r[base + p] = _mm_unpacklo_epi8(t[base + p], t[base + p + 4]);
+                r[base + p + 4] = _mm_unpackhi_epi8(t[base + p], t[base + p + 4]);
+            }
+        }
+        // Stage 3: pair (p, p + 2) within each 4-register group
+        for grp in 0..4 {
+            let base = grp * 4;
+            for p in 0..2 {
+                t[base + p] = _mm_unpacklo_epi8(r[base + p], r[base + p + 2]);
+                t[base + p + 2] = _mm_unpackhi_epi8(r[base + p], r[base + p + 2]);
+            }
+        }
+        // Stage 4: pair (2*p, 2*p + 1)
+        for grp in 0..8 {
+            let base = grp * 2;
+            r[base] = _mm_unpacklo_epi8(t[base], t[base + 1]);
+            r[base + 1] = _mm_unpackhi_epi8(t[base], t[base + 1]);
+        }
+        r
+    }
+
+    /// AVX2 fill of `codes` for the first `span / 16 * 16` samples of the span starting at `lo`.
+    ///
+    /// # Safety
+    /// Caller must verify `avx2` support.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn fill_groups_avx2(
+        rows: &[&[i8]; 16],
+        lo: usize,
+        span: usize,
+        codes: &mut [u8],
+    ) -> usize {
+        use core::arch::x86_64::*;
+        let groups = span / 16;
+        if groups == 0 {
+            return 0;
+        }
+        assert!(codes.len() >= 16 * (lo + span));
+        for row in rows.iter() {
+            assert!(row.len() >= 2 * span);
+        }
+        let mut srcs = [core::ptr::null::<u8>(); 16];
+        for l in 0..16 {
+            srcs[l] = rows[l].as_ptr() as *const u8;
+        }
+        let dst = codes.as_mut_ptr();
+        let two = _mm_set1_epi8(2);
+        let one_mask = _mm_set1_epi8(1);
+        let shuf_even = _mm256_setr_epi8(
+            0, 2, 4, 6, 8, 10, 12, 14, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+            -1, 0, 2, 4, 6, 8, 10, 12, 14,
+        );
+        let shuf_odd = _mm256_setr_epi8(
+            1, 3, 5, 7, 9, 11, 13, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+            -1, 1, 3, 5, 7, 9, 11, 13, 15,
+        );
+        // SAFETY: for group `g < groups`, the 32 bytes read from each row end at
+        // `32 * (g + 1) <= 32 * groups <= 2 * span`, and the 16 stores write `16` bytes
+        // at `16 * (lo + 16 * g + j)` ending at or before `16 * (lo + span) <= codes.len()`.
+        unsafe {
+            for g in 0..groups {
+                let mut cd = [_mm_setzero_si128(); 16];
+                for l in 0..16 {
+                    let v = _mm256_loadu_si256(srcs[l].add(32 * g) as *const __m256i);
+                    let ev = _mm256_shuffle_epi8(v, shuf_even);
+                    let od = _mm256_shuffle_epi8(v, shuf_odd);
+                    let a = _mm_or_si128(
+                        _mm256_castsi256_si128(ev),
+                        _mm256_extracti128_si256::<1>(ev),
+                    );
+                    let b = _mm_or_si128(
+                        _mm256_castsi256_si128(od),
+                        _mm256_extracti128_si256::<1>(od),
+                    );
+                    let c0 = _mm_add_epi8(
+                        _mm_min_epu8(a, two),
+                        _mm_and_si128(_mm_srli_epi16::<7>(a), one_mask),
+                    );
+                    let c1 = _mm_add_epi8(
+                        _mm_min_epu8(b, two),
+                        _mm_and_si128(_mm_srli_epi16::<7>(b), one_mask),
+                    );
+                    cd[l] = _mm_or_si128(_mm_slli_epi16::<2>(c0), c1);
+                }
+                let t = transpose16_x86(cd);
+                let s0 = lo + 16 * g;
+                for (j, &tj) in t.iter().enumerate() {
+                    _mm_storeu_si128(dst.add(16 * (s0 + j)) as *mut __m128i, tj);
+                }
+            }
+        }
+        groups * 16
+    }
+
     /// Fills `codes` for samples `lo..lo + span` and all 16 rows. Layout: `codes[16 * s + l]`.
     pub(super) fn fill_codes(rows: &[&[i8]; 16], lo: usize, span: usize, codes: &mut [u8]) {
         #[cfg(target_arch = "aarch64")]
         let done = fill_groups(rows, lo, span, codes);
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(target_arch = "x86_64")]
+        let done = if is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime-verified `avx2` support above.
+            unsafe { fill_groups_avx2(rows, lo, span, codes) }
+        } else {
+            0usize
+        };
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         let done = 0usize;
         for i in done..span {
             let s = lo + i;
@@ -665,8 +889,80 @@ mod fst_counts {
         tot
     }
 
+    /// AVX2 `vpshufb` lookup accumulator over 16 variant lanes processing 2 samples per step.
+    /// Each `u8` lane accumulates at most `127 * 2 = 254 <= u8::MAX` before widening to `u16`.
+    ///
+    /// # Safety
+    /// Caller must verify `avx2` support and that every index in `m` satisfies `16 * (s + 1) <= codes.len()`.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn dense_block_pop_avx2(codes: &[u8], m: &[u32]) -> [[u16; 16]; 4] {
+        use core::arch::x86_64::*;
+        let mut tot = [[0u16; 16]; 4];
+        // SAFETY: caller verifies `avx2` support and `16 * (s + 1) <= codes.len()` for all `s` in `m`.
+        unsafe {
+            let t0 = _mm256_broadcastsi128_si256(_mm_loadu_si128(T_A0.as_ptr().cast::<__m128i>()));
+            let t1 = _mm256_broadcastsi128_si256(_mm_loadu_si128(T_A1.as_ptr().cast::<__m128i>()));
+            let t2 = _mm256_broadcastsi128_si256(_mm_loadu_si128(T_H0.as_ptr().cast::<__m128i>()));
+            let t3 = _mm256_broadcastsi128_si256(_mm_loadu_si128(T_H1.as_ptr().cast::<__m128i>()));
+            let zero = _mm256_setzero_si256();
+            let base = codes.as_ptr();
+            let mut lo = [_mm256_setzero_si256(); 4];
+            let mut hi = [_mm256_setzero_si256(); 4];
+            // 127 pairs = 254 samples per chunk => max per-128-bit-lane u8 sum is 127 * 2 = 254 <= 255.
+            for chunk in m.chunks(254) {
+                let mut acc = [_mm256_setzero_si256(); 4];
+                let (pairs, rem) = chunk.as_chunks::<2>();
+                for &[s0, s1] in pairs {
+                    let c0 = _mm_loadu_si128(base.add(16 * s0 as usize).cast::<__m128i>());
+                    let c1 = _mm_loadu_si128(base.add(16 * s1 as usize).cast::<__m128i>());
+                    let c = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(c0), c1);
+                    acc[0] = _mm256_add_epi8(acc[0], _mm256_shuffle_epi8(t0, c));
+                    acc[1] = _mm256_add_epi8(acc[1], _mm256_shuffle_epi8(t1, c));
+                    acc[2] = _mm256_add_epi8(acc[2], _mm256_shuffle_epi8(t2, c));
+                    acc[3] = _mm256_add_epi8(acc[3], _mm256_shuffle_epi8(t3, c));
+                }
+                if let Some(&s0) = rem.first() {
+                    let c0 = _mm_loadu_si128(base.add(16 * s0 as usize).cast::<__m128i>());
+                    let c = _mm256_zextsi128_si256(c0);
+                    let mask = _mm256_set_m128i(_mm_setzero_si128(), _mm_set1_epi8(-1));
+                    acc[0] =
+                        _mm256_add_epi8(acc[0], _mm256_and_si256(_mm256_shuffle_epi8(t0, c), mask));
+                    acc[1] =
+                        _mm256_add_epi8(acc[1], _mm256_and_si256(_mm256_shuffle_epi8(t1, c), mask));
+                    acc[2] =
+                        _mm256_add_epi8(acc[2], _mm256_and_si256(_mm256_shuffle_epi8(t2, c), mask));
+                    acc[3] =
+                        _mm256_add_epi8(acc[3], _mm256_and_si256(_mm256_shuffle_epi8(t3, c), mask));
+                }
+                for f in 0..4 {
+                    lo[f] = _mm256_add_epi16(lo[f], _mm256_unpacklo_epi8(acc[f], zero));
+                    hi[f] = _mm256_add_epi16(hi[f], _mm256_unpackhi_epi8(acc[f], zero));
+                }
+            }
+            for f in 0..4 {
+                let lo_sum = _mm_add_epi16(
+                    _mm256_castsi256_si128(lo[f]),
+                    _mm256_extracti128_si256::<1>(lo[f]),
+                );
+                let hi_sum = _mm_add_epi16(
+                    _mm256_castsi256_si128(hi[f]),
+                    _mm256_extracti128_si256::<1>(hi[f]),
+                );
+                _mm_storeu_si128(tot[f].as_mut_ptr().cast::<__m128i>(), lo_sum);
+                _mm_storeu_si128(tot[f].as_mut_ptr().add(8).cast::<__m128i>(), hi_sum);
+            }
+        }
+        tot
+    }
+
     #[cfg(not(target_arch = "aarch64"))]
     pub(super) fn dense_block_pop(codes: &[u8], m: &[u32]) -> [[u16; 16]; 4] {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime-verified `avx2` support; callers validate member bounds.
+            return unsafe { dense_block_pop_avx2(codes, m) };
+        }
         let mut tot = [[0u16; 16]; 4];
         for &s in m {
             let b = 16 * s as usize;

@@ -121,10 +121,97 @@ fn normalize_row_neon(row: &[i8], dst: &mut [f64], mean: f64, inv_norm: f64) {
     }
 }
 
+/// AVX2 summarize `(sum, sum_squares)` for a complete row of non-negative `i8` dosages.
+///
+/// # Safety
+/// Caller must verify `avx2` support.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn summarize_complete_row_avx2(row: &[i8]) -> Option<(i64, i64)> {
+    use core::arch::x86_64::*;
+    const BATCH: usize = 16_384;
+    let n = row.len();
+    let ptr = row.as_ptr();
+    let zero128 = _mm_setzero_si128();
+    let mut sum = 0i64;
+    let mut sum_sq = 0i64;
+    let mut j = 0usize;
+    let full = n & !15;
+    while j < full {
+        let batch_end = j.saturating_add(BATCH * 16).min(full);
+        let mut acc_sq = _mm256_setzero_si256();
+        let mut acc_s = _mm_setzero_si128();
+        while j < batch_end {
+            // SAFETY: `j + 16 <= full <= n`.
+            unsafe {
+                let v8 = _mm_loadu_si128(ptr.add(j).cast::<__m128i>());
+                if _mm_movemask_epi8(v8) != 0 {
+                    return None;
+                }
+                let v16 = _mm256_cvtepi8_epi16(v8);
+                acc_sq = _mm256_add_epi32(acc_sq, _mm256_madd_epi16(v16, v16));
+                acc_s = _mm_add_epi64(acc_s, _mm_sad_epu8(v8, zero128));
+            }
+            j += 16;
+        }
+        let mut sq_lanes = [0i32; 8];
+        let mut s_lanes = [0i64; 2];
+        // SAFETY: local arrays hold 32 and 16 bytes respectively.
+        unsafe {
+            _mm256_storeu_si256(sq_lanes.as_mut_ptr().cast::<__m256i>(), acc_sq);
+            _mm_storeu_si128(s_lanes.as_mut_ptr().cast::<__m128i>(), acc_s);
+        }
+        for &v in &sq_lanes {
+            sum_sq += i64::from(v as u32);
+        }
+        sum += s_lanes[0] + s_lanes[1];
+    }
+    while j < n {
+        let x = row[j];
+        if x < 0 {
+            return None;
+        }
+        let v = i64::from(x);
+        sum += v;
+        sum_sq += v * v;
+        j += 1;
+    }
+    Some((sum, sum_sq))
+}
+
+/// AVX2 pre-center and L2-normalize `row` into `dst`.
+///
+/// # Safety
+/// Caller must verify `avx2` support; `row.len() == dst.len()`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn normalize_row_avx2(row: &[i8], dst: &mut [f64], mean: f64, inv_norm: f64) {
+    use core::arch::x86_64::*;
+    let v_mean = _mm256_set1_pd(mean);
+    let v_inv = _mm256_set1_pd(inv_norm);
+    let n = row.len();
+    let mut j = 0usize;
+    while n - j >= 4 {
+        // SAFETY: `j + 4 <= n == dst.len()`.
+        unsafe {
+            let v32 = _mm_cvtepi8_epi32(_mm_loadu_si32(row.as_ptr().add(j).cast()));
+            let vf = _mm256_cvtepi32_pd(v32);
+            let out = _mm256_mul_pd(_mm256_sub_pd(vf, v_mean), v_inv);
+            _mm256_storeu_pd(dst.as_mut_ptr().add(j), out);
+        }
+        j += 4;
+    }
+    while j < n {
+        dst[j] = (row[j] as f64 - mean) * inv_norm;
+        j += 1;
+    }
+}
+
 /// Pre-center and L2-normalize complete rows so pairwise correlations reduce to dot products.
 ///
 /// Uses a single-pass NEON summarize + normalize kernel on `aarch64` (discovered with
-/// `ideavolve`, task `ld_normalize_complete_rows`, 7.25x holdout).
+/// `ideavolve`, task `ld_normalize_complete_rows`, 7.25x holdout) and an AVX2 equivalent
+/// on `x86_64`.
 fn normalize_complete_rows(
     dosages: &[i8],
     n_variants: usize,
@@ -168,6 +255,54 @@ fn normalize_complete_rows(
             }
         }
         (complete, normalized, valid_norm)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_x86_feature_detected!("avx2") {
+            let output_len = n_variants
+                .checked_mul(n_samples)
+                .expect("dosage shape overflow");
+            assert!(dosages.len() >= output_len, "dosages slice too short");
+            let mut complete = vec![false; n_variants];
+            let mut normalized = vec![0.0f64; output_len];
+            let mut valid_norm = vec![false; n_variants];
+            if n_samples == 0 {
+                complete.fill(true);
+                return (complete, normalized, valid_norm);
+            }
+            let n = n_samples as f64;
+            for i in 0..n_variants {
+                let start = i * n_samples;
+                let row = &dosages[start..start + n_samples];
+                // SAFETY: runtime-verified `avx2` support above.
+                let Some((sum, sum_squares)) = (unsafe { summarize_complete_row_avx2(row) }) else {
+                    continue;
+                };
+                complete[i] = true;
+                if n_samples < 2 {
+                    continue;
+                }
+                let mean = (sum as f64) / n;
+                let num =
+                    (n_samples as i128) * (sum_squares as i128) - (sum as i128) * (sum as i128);
+                if num > 0 {
+                    let ss = (num as f64) / n;
+                    let inv_norm = 1.0 / ss.sqrt();
+                    // SAFETY: runtime-verified `avx2` support above.
+                    unsafe {
+                        normalize_row_avx2(
+                            row,
+                            &mut normalized[start..start + n_samples],
+                            mean,
+                            inv_norm,
+                        );
+                    }
+                    valid_norm[i] = true;
+                }
+            }
+            return (complete, normalized, valid_norm);
+        }
     }
 
     #[cfg(not(target_arch = "aarch64"))]
@@ -399,6 +534,138 @@ struct DosageBitboards {
     complete: Vec<bool>,
     /// Precomputed `(sx, sxx, inv_sd)` for complete variants.
     sums: Vec<(i64, i64, f64)>,
+}
+
+/// AVX2 nibble-LUT `vpshufb` + `_mm256_sad_epu8` kernel for Rogers–Huff pair stats
+/// with missingness. Processes 4 `[u64; 2]` pairs (= 4 `valid` words = 256 samples) per step,
+/// keeping every `u8` lane `<= 31 * 8 = 248 <= 255` before widening to `u64`.
+///
+/// # Safety
+/// Caller must verify `is_x86_feature_detected!("avx2")` and `popcnt`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "popcnt")]
+unsafe fn pair_stats_missing_avx2(
+    a_h12: &[[u64; 2]],
+    a_val: &[u64],
+    b_h12: &[[u64; 2]],
+    b_val: &[u64],
+) -> (i64, i64, i64, i64, i64, i64) {
+    use core::arch::x86_64::*;
+    let len = a_h12.len();
+    assert!(
+        a_val.len() >= len && b_h12.len() >= len && b_val.len() >= len,
+        "bitboard slice length mismatch"
+    );
+    let lut = _mm256_setr_epi8(
+        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3,
+        3, 4,
+    );
+    let mask_lo = _mm256_set1_epi8(0x0f);
+    let zero = _mm256_setzero_si256();
+    // SAFETY: pure register initialization and bounds-checked `i + 2 <= len`.
+    unsafe {
+        let mut t_n = zero;
+        let mut t_a = zero;
+        let mut t_b = zero;
+        let mut t_same = zero;
+        let mut t_cross = zero;
+
+        macro_rules! pop_add {
+            ($acc:ident, $x:expr) => {{
+                let v = $x;
+                let lo = _mm256_shuffle_epi8(lut, _mm256_and_si256(v, mask_lo));
+                let hi =
+                    _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16::<4>(v), mask_lo));
+                $acc = _mm256_add_epi8($acc, _mm256_add_epi8(lo, hi));
+            }};
+        }
+
+        let mut i = 0usize;
+        while len - i >= 2 {
+            let steps = ((len - i) / 2).min(31);
+            let mut acc_n = zero;
+            let mut acc_a = zero;
+            let mut acc_b = zero;
+            let mut acc_same = zero;
+            let mut acc_cross = zero;
+            for _ in 0..steps {
+                let av = _mm_loadu_si128(a_val.as_ptr().add(i).cast::<__m128i>());
+                let bv = _mm_loadu_si128(b_val.as_ptr().add(i).cast::<__m128i>());
+                let both128 = _mm_and_si128(av, bv);
+                // Duplicate `[both0, both1]` into `[both0, both0, both1, both1]` so it aligns
+                // with `[[a_h1, a_h2], [a_h1_next, a_h2_next]]`.
+                let both_dup =
+                    _mm256_permute4x64_epi64::<0b01_01_00_00>(_mm256_zextsi128_si256(both128));
+                let ah = _mm256_and_si256(
+                    _mm256_loadu_si256(a_h12.as_ptr().add(i).cast::<__m256i>()),
+                    both_dup,
+                );
+                let bh = _mm256_and_si256(
+                    _mm256_loadu_si256(b_h12.as_ptr().add(i).cast::<__m256i>()),
+                    both_dup,
+                );
+                let bh_sw = _mm256_permute4x64_epi64::<0b10_11_00_01>(bh);
+                let same = _mm256_and_si256(ah, bh);
+                let cross = _mm256_and_si256(ah, bh_sw);
+                pop_add!(acc_n, _mm256_zextsi128_si256(both128));
+                pop_add!(acc_a, ah);
+                pop_add!(acc_b, bh);
+                pop_add!(acc_same, same);
+                pop_add!(acc_cross, cross);
+                i += 2;
+            }
+            t_n = _mm256_add_epi64(t_n, _mm256_sad_epu8(acc_n, zero));
+            t_a = _mm256_add_epi64(t_a, _mm256_sad_epu8(acc_a, zero));
+            t_b = _mm256_add_epi64(t_b, _mm256_sad_epu8(acc_b, zero));
+            t_same = _mm256_add_epi64(t_same, _mm256_sad_epu8(acc_same, zero));
+            t_cross = _mm256_add_epi64(t_cross, _mm256_sad_epu8(acc_cross, zero));
+        }
+        let mut vn = [0u64; 4];
+        let mut va = [0u64; 4];
+        let mut vb = [0u64; 4];
+        let mut vs = [0u64; 4];
+        let mut vc = [0u64; 4];
+        _mm256_storeu_si256(vn.as_mut_ptr().cast::<__m256i>(), t_n);
+        _mm256_storeu_si256(va.as_mut_ptr().cast::<__m256i>(), t_a);
+        _mm256_storeu_si256(vb.as_mut_ptr().cast::<__m256i>(), t_b);
+        _mm256_storeu_si256(vs.as_mut_ptr().cast::<__m256i>(), t_same);
+        _mm256_storeu_si256(vc.as_mut_ptr().cast::<__m256i>(), t_cross);
+
+        let mut n = (vn[0] + vn[1]) as i64;
+        let mut c_a1 = (va[0] + va[2]) as i64;
+        let mut c_a2 = (va[1] + va[3]) as i64;
+        let mut c_b1 = (vb[0] + vb[2]) as i64;
+        let mut c_b2 = (vb[1] + vb[3]) as i64;
+        let mut c11 = (vs[0] + vs[2]) as i64;
+        let mut c22 = (vs[1] + vs[3]) as i64;
+        let mut cmid = (vc[0] + vc[1] + vc[2] + vc[3]) as i64;
+        while i < len {
+            let both = a_val[i] & b_val[i];
+            let [h1i, h2i] = a_h12[i];
+            let [h1j, h2j] = b_h12[i];
+            let a1 = h1i & both;
+            let a2 = h2i & both;
+            let b1 = h1j & both;
+            let b2 = h2j & both;
+            n += both.count_ones() as i64;
+            c_a1 += a1.count_ones() as i64;
+            c_a2 += a2.count_ones() as i64;
+            c_b1 += b1.count_ones() as i64;
+            c_b2 += b2.count_ones() as i64;
+            c11 += (a1 & b1).count_ones() as i64;
+            cmid += (a1 & b2).count_ones() as i64 + (a2 & b1).count_ones() as i64;
+            c22 += (a2 & b2).count_ones() as i64;
+            i += 1;
+        }
+        (
+            n,
+            c_a1 + 2 * c_a2,
+            c_b1 + 2 * c_b2,
+            c_a1 + 4 * c_a2,
+            c_b1 + 4 * c_b2,
+            c11 + 2 * cmid + 4 * c22,
+        )
+    }
 }
 
 /// # Safety
@@ -756,6 +1023,86 @@ fn pack_dosage_row_neon(
     Some((all_valid, c1, c2))
 }
 
+/// AVX2 bit-packing of one row allowing missing values (`< 0`).
+/// Returns `None` if any value is `> 2`.
+///
+/// # Safety
+/// Caller must verify `avx2` support; `dst_h.len() == dst_v.len() == row.len().div_ceil(64)`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_dosage_row_avx2(
+    row: &[i8],
+    dst_h: &mut [[u64; 2]],
+    dst_v: &mut [u64],
+) -> Option<(bool, i64, i64)> {
+    use core::arch::x86_64::*;
+    let one = _mm256_set1_epi8(1);
+    let two = _mm256_set1_epi8(2);
+    let mut all_valid = true;
+    let mut c1 = 0i64;
+    let mut c2 = 0i64;
+    let mut start = 0usize;
+    let mut wi = 0usize;
+    while start < row.len() {
+        let len = (row.len() - start).min(64);
+        let (val, het, hom2) = if len == 64 {
+            // SAFETY: `len == 64` guarantees `row[start..start + 64]` is in bounds.
+            unsafe {
+                let ptr = row.as_ptr().add(start);
+                let v0 = _mm256_loadu_si256(ptr.cast::<__m256i>());
+                let v1 = _mm256_loadu_si256(ptr.add(32).cast::<__m256i>());
+                let bad = _mm256_or_si256(_mm256_cmpgt_epi8(v0, two), _mm256_cmpgt_epi8(v1, two));
+                if _mm256_movemask_epi8(bad) != 0 {
+                    return None;
+                }
+                let val_lo = !(_mm256_movemask_epi8(v0) as u32) as u64;
+                let val_hi = !(_mm256_movemask_epi8(v1) as u32) as u64;
+                let h1_lo = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, one)) as u32 as u64;
+                let h1_hi = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, one)) as u32 as u64;
+                let h2_lo = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, two)) as u32 as u64;
+                let h2_hi = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, two)) as u32 as u64;
+                (
+                    val_lo | (val_hi << 32),
+                    h1_lo | (h1_hi << 32),
+                    h2_lo | (h2_hi << 32),
+                )
+            }
+        } else {
+            let mut val = 0u64;
+            let mut het = 0u64;
+            let mut hom2 = 0u64;
+            for (bit_i, &g) in row[start..start + len].iter().enumerate() {
+                if g > 2 {
+                    return None;
+                }
+                if g >= 0 {
+                    let bit = 1u64 << bit_i;
+                    val |= bit;
+                    if g == 1 {
+                        het |= bit;
+                    } else if g == 2 {
+                        hom2 |= bit;
+                    }
+                }
+            }
+            (val, het, hom2)
+        };
+        let used_mask = if len == 64 {
+            u64::MAX
+        } else {
+            (1u64 << len) - 1
+        };
+        all_valid &= val == used_mask;
+        dst_h[wi] = [het, hom2];
+        dst_v[wi] = val;
+        c1 += het.count_ones() as i64;
+        c2 += hom2.count_ones() as i64;
+        start += len;
+        wi += 1;
+    }
+    Some((all_valid, c1, c2))
+}
+
 impl DosageBitboards {
     fn try_pack(dosages: &[i8], n_variants: usize, n_samples: usize) -> Option<Self> {
         let words = n_samples.div_ceil(64);
@@ -764,6 +1111,8 @@ impl DosageBitboards {
         let mut complete = vec![true; n_variants];
         let mut sums = vec![(0i64, 0i64, 0.0f64); n_variants];
         let ns_i64 = n_samples as i64;
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = is_x86_feature_detected!("avx2");
         let pack_row = |v: usize,
                         dst_h: &mut [[u64; 2]],
                         dst_v: &mut [u64],
@@ -775,7 +1124,46 @@ impl DosageBitboards {
             let Some((all_valid, c1, c2)) = pack_dosage_row_neon(row, dst_h, dst_v) else {
                 return false;
             };
-            #[cfg(not(target_arch = "aarch64"))]
+            #[cfg(target_arch = "x86_64")]
+            let Some((all_valid, c1, c2)) = (if use_avx2 {
+                // SAFETY: runtime-verified `avx2` support above.
+                unsafe { pack_dosage_row_avx2(row, dst_h, dst_v) }
+            } else {
+                let mut all_valid = true;
+                let mut c1 = 0i64;
+                let mut c2 = 0i64;
+                let mut ok = true;
+                for (wi, chunk) in row.chunks(64).enumerate() {
+                    let mut val = 0u64;
+                    let mut het = 0u64;
+                    let mut hom2 = 0u64;
+                    for (bit_i, &g) in chunk.iter().enumerate() {
+                        if g > 2 {
+                            ok = false;
+                            break;
+                        }
+                        let bit = 1u64 << bit_i;
+                        if g >= 0 {
+                            val |= bit;
+                            het |= bit * u64::from(g == 1);
+                            hom2 |= bit * u64::from(g == 2);
+                        } else {
+                            all_valid = false;
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                    dst_h[wi] = [het, hom2];
+                    dst_v[wi] = val;
+                    c1 += het.count_ones() as i64;
+                    c2 += hom2.count_ones() as i64;
+                }
+                if ok { Some((all_valid, c1, c2)) } else { None }
+            }) else {
+                return false;
+            };
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
             let (all_valid, c1, c2) = {
                 let mut all_valid = true;
                 let mut c1 = 0i64;
@@ -932,7 +1320,10 @@ impl DosageBitboards {
         let rb_h = self.row_h12(j);
         let rb_v = self.row_valid(j);
         #[cfg(target_arch = "x86_64")]
-        let (n, sx, sy, sxx, syy, sxy) = if use_popcnt {
+        let (n, sx, sy, sxx, syy, sxy) = if use_popcnt && is_x86_feature_detected!("avx2") {
+            // SAFETY: caller verified `popcnt` and runtime check verified `avx2` above.
+            unsafe { pair_stats_missing_avx2(ra_h, ra_v, rb_h, rb_v) }
+        } else if use_popcnt {
             // SAFETY: caller verified `is_x86_feature_detected!("popcnt")`.
             unsafe { pair_stats_missing_popcnt(ra_h, ra_v, rb_h, rb_v) }
         } else {
@@ -1128,6 +1519,33 @@ fn pack_complete_row_2word(row: &[i8], dst: &mut [[u64; 2]]) -> bool {
     true
 }
 
+/// AVX2 validation + bit-packing of 64 complete diploid dosages (`0, 1, 2`) into `[h1, h2]`.
+///
+/// # Safety
+/// Caller must verify `avx2` support and that `ptr` is valid for reads of 64 bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_64_complete_avx2(ptr: *const i8) -> Option<[u64; 2]> {
+    use core::arch::x86_64::*;
+    let one = _mm256_set1_epi8(1);
+    let two = _mm256_set1_epi8(2);
+    // SAFETY: caller guarantees `ptr` is valid for reads of 64 bytes.
+    unsafe {
+        let v0 = _mm256_loadu_si256(ptr.cast::<__m256i>());
+        let v1 = _mm256_loadu_si256(ptr.add(32).cast::<__m256i>());
+        let ok0 = _mm256_cmpeq_epi8(_mm256_max_epu8(v0, two), two);
+        let ok1 = _mm256_cmpeq_epi8(_mm256_max_epu8(v1, two), two);
+        if _mm256_movemask_epi8(_mm256_and_si256(ok0, ok1)) != -1 {
+            return None;
+        }
+        let h1_lo = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, one)) as u32 as u64;
+        let h1_hi = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, one)) as u32 as u64;
+        let h2_lo = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, two)) as u32 as u64;
+        let h2_hi = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, two)) as u32 as u64;
+        Some([h1_lo | (h1_hi << 32), h2_lo | (h2_hi << 32)])
+    }
+}
+
 #[inline]
 fn pack_complete_2word(
     dosages: &[i8],
@@ -1136,10 +1554,65 @@ fn pack_complete_2word(
 ) -> Option<Vec<[u64; 2]>> {
     let words = n_samples.div_ceil(64);
     let mut data = vec![[0u64; 2]; n_variants * words];
-    for v in 0..n_variants {
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = is_x86_feature_detected!("avx2");
+    let pack_one = |v: usize, dst: &mut [[u64; 2]]| -> bool {
         let row = &dosages[v * n_samples..(v + 1) * n_samples];
-        let dst = &mut data[v * words..(v + 1) * words];
-        if !pack_complete_row_2word(row, dst) {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            let mut base = 0usize;
+            let mut wi = 0usize;
+            while row.len() - base >= 64 {
+                // SAFETY: runtime-verified `avx2` support; `row[base..base + 64]` is in bounds.
+                let Some(packed) = (unsafe { pack_64_complete_avx2(row.as_ptr().add(base)) })
+                else {
+                    return false;
+                };
+                dst[wi] = packed;
+                base += 64;
+                wi += 1;
+            }
+            if base < row.len() {
+                let mut h1 = 0u64;
+                let mut h2 = 0u64;
+                for (bit_i, &g) in row[base..].iter().enumerate() {
+                    if !(0..=2).contains(&g) {
+                        return false;
+                    }
+                    let bit = 1u64 << bit_i;
+                    if g == 1 {
+                        h1 |= bit;
+                    } else if g == 2 {
+                        h2 |= bit;
+                    }
+                }
+                dst[wi] = [h1, h2];
+            }
+            return true;
+        }
+        pack_complete_row_2word(row, dst)
+    };
+    #[cfg(feature = "parallel")]
+    if n_variants >= 256 {
+        use rayon::prelude::*;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let ok_flag = AtomicBool::new(true);
+        data.par_chunks_mut(words).enumerate().for_each(|(v, dst)| {
+            if !ok_flag.load(Ordering::Relaxed) {
+                return;
+            }
+            if !pack_one(v, dst) {
+                ok_flag.store(false, Ordering::Relaxed);
+            }
+        });
+        return if ok_flag.load(Ordering::Relaxed) {
+            Some(data)
+        } else {
+            None
+        };
+    }
+    for v in 0..n_variants {
+        if !pack_one(v, &mut data[v * words..(v + 1) * words]) {
             return None;
         }
     }
@@ -1235,6 +1708,142 @@ fn sxy_2word_scalar(a: &[[u64; 2]], b: &[[u64; 2]]) -> i64 {
     (c11 + 2 * c12 + 4 * c22) as i64
 }
 
+/// AVX-512F + AVX-512 VPOPCNTDQ kernel for complete-case Rogers–Huff `sxy`
+/// (discovered with `ideavolve` `luna` + `astra` on Xeon, task `ld_sxy_complete`, 1.428x holdout).
+///
+/// # Safety
+/// Caller must verify `is_x86_feature_detected!("avx512f")` and `avx512vpopcntdq`.
+/// Bitboards must be disjoint (`h1 & h2 == 0` for every `[h1, h2]` pair) so
+/// `(a1 & b2) | (a2 & b1)` matches `(a1 & b2).count_ones() + (a2 & b1).count_ones()`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vpopcntdq")]
+unsafe fn sxy_2word_avx512(a: &[[u64; 2]], b: &[[u64; 2]]) -> i64 {
+    use core::arch::x86_64::*;
+    const BLOCK: usize = 32;
+    let len = a.len();
+    assert!(b.len() >= len, "bitboard slice length mismatch");
+    let ap = a.as_ptr().cast::<i64>();
+    let bp = b.as_ptr().cast::<i64>();
+    let even = _mm512_setr_epi64(-1, 0, -1, 0, -1, 0, -1, 0);
+    let odd = _mm512_setr_epi64(0, -1, 0, -1, 0, -1, 0, -1);
+    let swap = _mm512_setr_epi64(1, 0, 3, 2, 5, 4, 7, 6);
+    let mut sums = [_mm512_setzero_si512(); 4];
+    let mut i = 0usize;
+    // SAFETY: `i + BLOCK <= len <= b.len()`; each ZMM load reads 4 `[u64; 2]` pairs (64 bytes).
+    unsafe {
+        while len - i >= BLOCK {
+            let mut j = 0usize;
+            while j < BLOCK {
+                let av = _mm512_loadu_si512(ap.add(2 * (i + j)).cast());
+                let bv = _mm512_loadu_si512(bp.add(2 * (i + j)).cast());
+                let asw = _mm512_permutexvar_epi64(swap, av);
+                let bsw = _mm512_permutexvar_epi64(swap, bv);
+                let same = _mm512_and_si512(av, bv);
+                let cross = _mm512_or_si512(_mm512_and_si512(av, bsw), _mm512_and_si512(asw, bv));
+                let c11 = _mm512_popcnt_epi64(_mm512_and_si512(same, even));
+                let c12 = _mm512_popcnt_epi64(_mm512_and_si512(cross, even));
+                let c22 = _mm512_popcnt_epi64(_mm512_and_si512(same, odd));
+                let weighted = _mm512_add_epi64(
+                    c11,
+                    _mm512_add_epi64(_mm512_slli_epi64::<1>(c12), _mm512_slli_epi64::<2>(c22)),
+                );
+                let slot = (j / 4) & 3;
+                sums[slot] = _mm512_add_epi64(sums[slot], weighted);
+                j += 4;
+            }
+            i += BLOCK;
+        }
+        let total_vec = _mm512_add_epi64(
+            _mm512_add_epi64(sums[0], sums[1]),
+            _mm512_add_epi64(sums[2], sums[3]),
+        );
+        let mut total = _mm512_reduce_add_epi64(total_vec) as u64;
+        while i < len {
+            let [a1, a2] = a[i];
+            let [b1, b2] = b[i];
+            total = total.wrapping_add(
+                (a1 & b1).count_ones() as u64
+                    + 2 * ((a1 & b2) | (a2 & b1)).count_ones() as u64
+                    + 4 * (a2 & b2).count_ones() as u64,
+            );
+            i += 1;
+        }
+        total as i64
+    }
+}
+
+/// # Safety
+/// Caller must verify `is_x86_feature_detected!("avx2")` and `popcnt`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "popcnt")]
+unsafe fn sxy_2word_avx2(a: &[[u64; 2]], b: &[[u64; 2]]) -> i64 {
+    use core::arch::x86_64::*;
+    let len = a.len();
+    assert!(b.len() >= len, "bitboard slice length mismatch");
+    let lut = _mm256_setr_epi8(
+        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3,
+        3, 4,
+    );
+    let mask_lo = _mm256_set1_epi8(0x0f);
+    let zero = _mm256_setzero_si256();
+    let mut same_tot = _mm256_setzero_si256();
+    let mut cross_tot = _mm256_setzero_si256();
+    let mut i = 0usize;
+    // Process 2 `[u64; 2]` pairs (= 32 bytes) per step. Each nibble lookup adds <= 4 (8 per byte),
+    // so 31 steps keep every `u8` lane <= 248 <= 255 before `_mm256_sad_epu8`.
+    while len - i >= 2 {
+        let mut same_acc = _mm256_setzero_si256();
+        let mut cross_acc = _mm256_setzero_si256();
+        let steps = ((len - i) / 2).min(31);
+        for _ in 0..steps {
+            // SAFETY: `i + 2 <= len <= b.len()`.
+            let av = unsafe { _mm256_loadu_si256(a.as_ptr().add(i).cast::<__m256i>()) };
+            let bv = unsafe { _mm256_loadu_si256(b.as_ptr().add(i).cast::<__m256i>()) };
+            let swapped = _mm256_permute4x64_epi64::<0b10_11_00_01>(bv);
+            let s_and = _mm256_and_si256(av, bv);
+            let c_and = _mm256_and_si256(av, swapped);
+            let s_pop = _mm256_add_epi8(
+                _mm256_shuffle_epi8(lut, _mm256_and_si256(s_and, mask_lo)),
+                _mm256_shuffle_epi8(
+                    lut,
+                    _mm256_and_si256(_mm256_srli_epi16::<4>(s_and), mask_lo),
+                ),
+            );
+            let c_pop = _mm256_add_epi8(
+                _mm256_shuffle_epi8(lut, _mm256_and_si256(c_and, mask_lo)),
+                _mm256_shuffle_epi8(
+                    lut,
+                    _mm256_and_si256(_mm256_srli_epi16::<4>(c_and), mask_lo),
+                ),
+            );
+            same_acc = _mm256_add_epi8(same_acc, s_pop);
+            cross_acc = _mm256_add_epi8(cross_acc, c_pop);
+            i += 2;
+        }
+        same_tot = _mm256_add_epi64(same_tot, _mm256_sad_epu8(same_acc, zero));
+        cross_tot = _mm256_add_epi64(cross_tot, _mm256_sad_epu8(cross_acc, zero));
+    }
+    let mut s_lanes = [0u64; 4];
+    let mut c_lanes = [0u64; 4];
+    // SAFETY: local 4-element `u64` arrays hold 32 bytes.
+    unsafe {
+        _mm256_storeu_si256(s_lanes.as_mut_ptr().cast::<__m256i>(), same_tot);
+        _mm256_storeu_si256(c_lanes.as_mut_ptr().cast::<__m256i>(), cross_tot);
+    }
+    let mut c11 = s_lanes[0] + s_lanes[2];
+    let mut c22 = s_lanes[1] + s_lanes[3];
+    let mut cross = c_lanes[0] + c_lanes[1] + c_lanes[2] + c_lanes[3];
+    while i < len {
+        let [h1i, h2i] = a[i];
+        let [h1j, h2j] = b[i];
+        c11 += (h1i & h1j).count_ones() as u64;
+        cross += (h1i & h2j).count_ones() as u64 + (h2i & h1j).count_ones() as u64;
+        c22 += (h2i & h2j).count_ones() as u64;
+        i += 1;
+    }
+    (c11 + 2 * cross + 4 * c22) as i64
+}
+
 /// # Safety
 /// Caller must verify `is_x86_feature_detected!("popcnt")`.
 #[cfg(target_arch = "x86_64")]
@@ -1286,6 +1895,11 @@ pub fn rogers_huff_r(dosages: &[i8], n_variants: usize, n_samples: usize) -> Res
             })
             .collect();
         #[cfg(target_arch = "x86_64")]
+        let use_avx512 =
+            is_x86_feature_detected!("avx512f") && is_x86_feature_detected!("avx512vpopcntdq");
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("popcnt");
+        #[cfg(target_arch = "x86_64")]
         let use_popcnt = is_x86_feature_detected!("popcnt");
         let row_fn = |i: usize| -> Vec<f64> {
             let ra = &data2[i * words..(i + 1) * words];
@@ -1304,7 +1918,13 @@ pub fn rogers_huff_r(dosages: &[i8], n_variants: usize, n_samples: usize) -> Res
                 }
                 let rb = &data2[j * words..(j + 1) * words];
                 #[cfg(target_arch = "x86_64")]
-                let sxy = if use_popcnt {
+                let sxy = if use_avx512 && words >= 32 {
+                    // SAFETY: guarded by runtime `avx512f` + `avx512vpopcntdq` detection above.
+                    unsafe { sxy_2word_avx512(ra, rb) }
+                } else if use_avx2 && words >= 8 {
+                    // SAFETY: guarded by runtime `avx2` + `popcnt` detection above.
+                    unsafe { sxy_2word_avx2(ra, rb) }
+                } else if use_popcnt {
                     // SAFETY: guarded by runtime `popcnt` detection above.
                     unsafe { sxy_2word_popcnt(ra, rb) }
                 } else {

@@ -248,6 +248,58 @@ fn decode_bed_row(raw: &[u8], order: PlinkOrder, out: &mut [i8]) {
     assert!(raw.len() >= n.div_ceil(4), "PLINK bed row too short");
     let mut byte_index = 0usize;
 
+    #[cfg(target_arch = "x86_64")]
+    if full_bytes >= 16 && std::arch::is_x86_feature_detected!("avx2") {
+        #[target_feature(enable = "avx2")]
+        unsafe fn decode_avx2(
+            raw: &[u8],
+            count_a1: bool,
+            full_bytes: usize,
+            out: &mut [i8],
+        ) -> usize {
+            use core::arch::x86_64::*;
+            let lut = if count_a1 {
+                _mm_setr_epi8(2, -1, 1, 0, 2, -1, 1, 0, 2, -1, 1, 0, 2, -1, 1, 0)
+            } else {
+                _mm_setr_epi8(0, -1, 1, 2, 0, -1, 1, 2, 0, -1, 1, 2, 0, -1, 1, 2)
+            };
+            let mask = _mm_set1_epi8(3);
+            let mut byte_index = 0usize;
+            while full_bytes - byte_index >= 16 {
+                // SAFETY: `full_bytes - byte_index >= 16` guarantees 16 input bytes and 64 output bytes.
+                unsafe {
+                    let b = _mm_loadu_si128(raw.as_ptr().add(byte_index).cast::<__m128i>());
+                    let c0 = _mm_shuffle_epi8(lut, _mm_and_si128(b, mask));
+                    let c1 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16::<2>(b), mask));
+                    let c2 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16::<4>(b), mask));
+                    let c3 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16::<6>(b), mask));
+                    let a01_lo = _mm_unpacklo_epi8(c0, c1);
+                    let a01_hi = _mm_unpackhi_epi8(c0, c1);
+                    let a23_lo = _mm_unpacklo_epi8(c2, c3);
+                    let a23_hi = _mm_unpackhi_epi8(c2, c3);
+                    let dst = out.as_mut_ptr().add(byte_index * 4);
+                    _mm_storeu_si128(dst.cast::<__m128i>(), _mm_unpacklo_epi16(a01_lo, a23_lo));
+                    _mm_storeu_si128(
+                        dst.add(16).cast::<__m128i>(),
+                        _mm_unpackhi_epi16(a01_lo, a23_lo),
+                    );
+                    _mm_storeu_si128(
+                        dst.add(32).cast::<__m128i>(),
+                        _mm_unpacklo_epi16(a01_hi, a23_hi),
+                    );
+                    _mm_storeu_si128(
+                        dst.add(48).cast::<__m128i>(),
+                        _mm_unpackhi_epi16(a01_hi, a23_hi),
+                    );
+                }
+                byte_index += 16;
+            }
+            byte_index
+        }
+        // SAFETY: runtime-verified `avx2` support above.
+        byte_index = unsafe { decode_avx2(raw, count_a1, full_bytes, out) };
+    }
+
     #[cfg(target_arch = "aarch64")]
     if full_bytes >= 16 {
         use core::arch::aarch64::*;

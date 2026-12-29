@@ -1563,8 +1563,71 @@ fn mean_valid_hap_values(row: &[f64]) -> f64 {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn mean_valid_hap_values_avx2(row: &[f64]) -> f64 {
+    use core::arch::x86_64::*;
+    let zero = _mm256_setzero_pd();
+    let one = _mm256_set1_pd(1.0);
+    let max_f = _mm256_set1_pd(f64::MAX);
+    let mut sum0 = zero;
+    let mut sum1 = zero;
+    let mut cnt0 = _mm256_setzero_si256();
+    let mut cnt1 = _mm256_setzero_si256();
+    let mut i = 0usize;
+    while row.len() - i >= 8 {
+        // SAFETY: `row.len() - i >= 8`.
+        unsafe {
+            let x0 = _mm256_loadu_pd(row.as_ptr().add(i));
+            let x1 = _mm256_loadu_pd(row.as_ptr().add(i + 4));
+            let m0 = _mm256_and_pd(
+                _mm256_and_pd(
+                    _mm256_cmp_pd::<_CMP_GE_OQ>(x0, zero),
+                    _mm256_cmp_pd::<_CMP_LE_OQ>(x0, one),
+                ),
+                _mm256_cmp_pd::<_CMP_LE_OQ>(x0, max_f),
+            );
+            let m1 = _mm256_and_pd(
+                _mm256_and_pd(
+                    _mm256_cmp_pd::<_CMP_GE_OQ>(x1, zero),
+                    _mm256_cmp_pd::<_CMP_LE_OQ>(x1, one),
+                ),
+                _mm256_cmp_pd::<_CMP_LE_OQ>(x1, max_f),
+            );
+            sum0 = _mm256_add_pd(sum0, _mm256_and_pd(x0, m0));
+            sum1 = _mm256_add_pd(sum1, _mm256_and_pd(x1, m1));
+            // True lanes are all-1s (`-1` as `i64`), so subtracting increments count.
+            cnt0 = _mm256_sub_epi64(cnt0, _mm256_castpd_si256(m0));
+            cnt1 = _mm256_sub_epi64(cnt1, _mm256_castpd_si256(m1));
+        }
+        i += 8;
+    }
+    let mut sl = [0.0f64; 4];
+    let mut cl = [0u64; 4];
+    // SAFETY: local 4-element arrays hold 32 bytes.
+    unsafe {
+        _mm256_storeu_pd(sl.as_mut_ptr(), _mm256_add_pd(sum0, sum1));
+        _mm256_storeu_si256(
+            cl.as_mut_ptr().cast::<__m256i>(),
+            _mm256_add_epi64(cnt0, cnt1),
+        );
+    }
+    let mut s = sl.into_iter().sum::<f64>();
+    let mut c = cl.into_iter().sum::<u64>() as usize;
+    while i < row.len() {
+        let u = row[i];
+        if u.is_finite() && (0.0..=1.0).contains(&u) {
+            s += u;
+            c += 1;
+        }
+        i += 1;
+    }
+    if c == 0 { 0.5 } else { s / c as f64 }
+}
+
 /// Resolve per-variant allele frequencies from `hap_probs` (using NEON bit-range filtering
-/// on `aarch64`, discovered with `ideavolve`, task `ancibd_resolve_af_hap`, 2.59x holdout).
+/// on `aarch64`, discovered with `ideavolve`, task `ancibd_resolve_af_hap`, 2.59x holdout,
+/// and AVX2 on `x86_64`).
 fn resolve_af_from_hap(
     hap_probs: &[f64],
     n_variants: usize,
@@ -1580,12 +1643,29 @@ fn resolve_af_from_hap(
     }
     let stride = 2 * n_samples;
     let upper = 1.0 - min_af;
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
     let mut out = Vec::with_capacity(n_variants);
     for l in 0..n_variants {
         let row = &hap_probs[l * stride..(l + 1) * stride];
         #[cfg(target_arch = "aarch64")]
         let p = mean_valid_hap_values(row);
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(target_arch = "x86_64")]
+        let p = if use_avx2 {
+            // SAFETY: runtime-verified `avx2` support above.
+            unsafe { mean_valid_hap_values_avx2(row) }
+        } else {
+            let mut s = 0.0f64;
+            let mut c = 0usize;
+            for &u in row {
+                if u.is_finite() && (0.0..=1.0).contains(&u) {
+                    s += u;
+                    c += 1;
+                }
+            }
+            if c > 0 { s / c as f64 } else { 0.5 }
+        };
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         let p = {
             let mut s = 0.0f64;
             let mut c = 0usize;

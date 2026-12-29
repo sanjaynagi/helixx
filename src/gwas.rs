@@ -769,7 +769,53 @@ fn dot_i8_f64(g: &[i8], v: &[f64]) -> f64 {
             sum
         }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            #[target_feature(enable = "avx2")]
+            unsafe fn dot_avx2(g: &[i8], v: &[f64]) -> f64 {
+                use core::arch::x86_64::*;
+                let n = g.len();
+                let gp = g.as_ptr();
+                let vp = v.as_ptr();
+                let mut i = 0usize;
+                // SAFETY: `g.len() == v.len() == n`; each iteration reads 8 `i8` and 8 `f64`
+                // strictly inside `0..n`. Converting `i8 -> i32 -> f64` is exact for all `i8`.
+                unsafe {
+                    let mut a0 = _mm256_setzero_pd();
+                    let mut a1 = _mm256_setzero_pd();
+                    while n - i >= 8 {
+                        let g0 = _mm_cvtepi8_epi32(_mm_loadu_si32(gp.add(i).cast()));
+                        let g1 = _mm_cvtepi8_epi32(_mm_loadu_si32(gp.add(i + 4).cast()));
+                        let gf0 = _mm256_cvtepi32_pd(g0);
+                        let gf1 = _mm256_cvtepi32_pd(g1);
+                        let v0 = _mm256_loadu_pd(vp.add(i));
+                        let v1 = _mm256_loadu_pd(vp.add(i + 4));
+                        a0 = _mm256_add_pd(a0, _mm256_mul_pd(gf0, v0));
+                        a1 = _mm256_add_pd(a1, _mm256_mul_pd(gf1, v1));
+                        i += 8;
+                    }
+                    let acc = _mm256_add_pd(a0, a1);
+                    let mut lanes = [0.0f64; 4];
+                    _mm256_storeu_pd(lanes.as_mut_ptr(), acc);
+                    let mut sum = lanes[0] + lanes[1] + lanes[2] + lanes[3];
+                    while i < n {
+                        sum += f64::from(*gp.add(i)) * *vp.add(i);
+                        i += 1;
+                    }
+                    sum
+                }
+            }
+            // SAFETY: runtime-verified `avx2` support above.
+            return unsafe { dot_avx2(g, v) };
+        }
+        let mut s = 0.0f64;
+        for (&gi, &vi) in g.iter().zip(v) {
+            s += f64::from(gi) * vi;
+        }
+        s
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         let (gc, gt) = g.as_chunks::<8>();
         let (vc, vt) = v.as_chunks::<8>();
