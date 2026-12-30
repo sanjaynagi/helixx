@@ -1942,24 +1942,7 @@ fn parse_stat_mode(mode: &str) -> PyResult<StatMode> {
 #[pyfunction]
 #[pyo3(name = "tskit_info")]
 fn py_tskit_info<'py>(py: Python<'py>, path: &str) -> PyResult<Bound<'py, PyDict>> {
-    let ts = py.detach(|| TreeSequence::open(path)).map_err(py_err)?;
-    let d = PyDict::new(py);
-    d.set_item("sequence_length", ts.sequence_length)?;
-    d.set_item("num_nodes", ts.num_nodes())?;
-    d.set_item("num_edges", ts.num_edges())?;
-    d.set_item("num_sites", ts.num_sites())?;
-    d.set_item("num_mutations", ts.num_mutations())?;
-    d.set_item("num_samples", ts.num_samples())?;
-    d.set_item("num_individuals", ts.num_individuals)?;
-    d.set_item("num_populations", ts.num_populations)?;
-    d.set_item("num_migrations", ts.num_migrations)?;
-    d.set_item("time_units", ts.time_units)?;
-    d.set_item("uuid", ts.uuid)?;
-    d.set_item(
-        "samples",
-        ts.samples.into_iter().map(|x| x as u64).collect::<Vec<_>>(),
-    )?;
-    Ok(d)
+    PyTreeSequence::new(py, path)?.info(py)
 }
 
 /// Compute nucleotide diversity (pi) for each sample set across windows on a tskit `.trees` file (`mode="site"` or `"branch"`).
@@ -1976,18 +1959,7 @@ fn py_tskit_diversity<'py>(
     windows: Option<Vec<f64>>,
     span_normalise: bool,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-    let st = parse_stat_mode(mode)?;
-    let k = sample_sets.len();
-    let (data, n_win) = py
-        .detach(|| {
-            let ts = TreeSequence::open(path)?;
-            let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
-            let v = ts.diversity(&refs, st, windows.as_deref(), span_normalise)?;
-            let n_win = v.len() / k.max(1);
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
-        })
-        .map_err(py_err)?;
-    to_py_arr2(py, data, n_win, k)
+    PyTreeSequence::new(py, path)?.diversity(py, sample_sets, mode, windows, span_normalise)
 }
 
 /// Compute pairwise sequence divergence (dxy) for indexed pairs of sample sets on a tskit `.trees` file.
@@ -2005,18 +1977,14 @@ fn py_tskit_divergence<'py>(
     windows: Option<Vec<f64>>,
     span_normalise: bool,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-    let st = parse_stat_mode(mode)?;
-    let m = indexes.len();
-    let (data, n_win) = py
-        .detach(|| {
-            let ts = TreeSequence::open(path)?;
-            let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
-            let v = ts.divergence(&refs, &indexes, st, windows.as_deref(), span_normalise)?;
-            let n_win = v.len() / m.max(1);
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
-        })
-        .map_err(py_err)?;
-    to_py_arr2(py, data, n_win, m)
+    PyTreeSequence::new(py, path)?.divergence(
+        py,
+        sample_sets,
+        indexes,
+        mode,
+        windows,
+        span_normalise,
+    )
 }
 
 /// Compute FST for indexed pairs of sample sets on a tskit `.trees` file (`mode="site"` or `"branch"`).
@@ -2033,18 +2001,7 @@ fn py_tskit_fst<'py>(
     mode: &str,
     windows: Option<Vec<f64>>,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-    let st = parse_stat_mode(mode)?;
-    let m = indexes.len();
-    let (data, n_win) = py
-        .detach(|| {
-            let ts = TreeSequence::open(path)?;
-            let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
-            let v = ts.fst(&refs, &indexes, st, windows.as_deref())?;
-            let n_win = v.len() / m.max(1);
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
-        })
-        .map_err(py_err)?;
-    to_py_arr2(py, data, n_win, m)
+    PyTreeSequence::new(py, path)?.fst(py, sample_sets, indexes, mode, windows)
 }
 
 /// Compute segregating sites (or total branch length) for each sample set across windows on a tskit `.trees` file.
@@ -2061,18 +2018,7 @@ fn py_tskit_segregating_sites<'py>(
     windows: Option<Vec<f64>>,
     span_normalise: bool,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-    let st = parse_stat_mode(mode)?;
-    let k = sample_sets.len();
-    let (data, n_win) = py
-        .detach(|| {
-            let ts = TreeSequence::open(path)?;
-            let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
-            let v = ts.segregating_sites(&refs, st, windows.as_deref(), span_normalise)?;
-            let n_win = v.len() / k.max(1);
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
-        })
-        .map_err(py_err)?;
-    to_py_arr2(py, data, n_win, k)
+    PyTreeSequence::new(py, path)?.segregating_sites(py, sample_sets, mode, windows, span_normalise)
 }
 
 /// Compute Tajima's D for each sample set across windows on a tskit `.trees` file (`mode="site"` or `"branch"`).
@@ -2088,18 +2034,7 @@ fn py_tskit_tajimas_d<'py>(
     mode: &str,
     windows: Option<Vec<f64>>,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-    let st = parse_stat_mode(mode)?;
-    let k = sample_sets.len();
-    let (data, n_win) = py
-        .detach(|| {
-            let ts = TreeSequence::open(path)?;
-            let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
-            let v = ts.tajimas_d(&refs, st, windows.as_deref())?;
-            let n_win = v.len() / k.max(1);
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
-        })
-        .map_err(py_err)?;
-    to_py_arr2(py, data, n_win, k)
+    PyTreeSequence::new(py, path)?.tajimas_d(py, sample_sets, mode, windows)
 }
 
 /// Compute Patterson's f2 statistic for indexed pairs of sample sets on a tskit `.trees` file.
@@ -2117,18 +2052,7 @@ fn py_tskit_f2<'py>(
     windows: Option<Vec<f64>>,
     span_normalise: bool,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-    let st = parse_stat_mode(mode)?;
-    let m = indexes.len();
-    let (data, n_win) = py
-        .detach(|| {
-            let ts = TreeSequence::open(path)?;
-            let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
-            let v = ts.f2(&refs, &indexes, st, windows.as_deref(), span_normalise)?;
-            let n_win = v.len() / m.max(1);
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
-        })
-        .map_err(py_err)?;
-    to_py_arr2(py, data, n_win, m)
+    PyTreeSequence::new(py, path)?.f2(py, sample_sets, indexes, mode, windows, span_normalise)
 }
 
 /// Compute Patterson's f3 statistic for indexed triples of sample sets on a tskit `.trees` file.
@@ -2146,18 +2070,7 @@ fn py_tskit_f3<'py>(
     windows: Option<Vec<f64>>,
     span_normalise: bool,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-    let st = parse_stat_mode(mode)?;
-    let m = indexes.len();
-    let (data, n_win) = py
-        .detach(|| {
-            let ts = TreeSequence::open(path)?;
-            let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
-            let v = ts.f3(&refs, &indexes, st, windows.as_deref(), span_normalise)?;
-            let n_win = v.len() / m.max(1);
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
-        })
-        .map_err(py_err)?;
-    to_py_arr2(py, data, n_win, m)
+    PyTreeSequence::new(py, path)?.f3(py, sample_sets, indexes, mode, windows, span_normalise)
 }
 
 /// Compute Patterson's f4 statistic for indexed quadruples of sample sets on a tskit `.trees` file.
@@ -2175,18 +2088,7 @@ fn py_tskit_f4<'py>(
     windows: Option<Vec<f64>>,
     span_normalise: bool,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-    let st = parse_stat_mode(mode)?;
-    let m = indexes.len();
-    let (data, n_win) = py
-        .detach(|| {
-            let ts = TreeSequence::open(path)?;
-            let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
-            let v = ts.f4(&refs, &indexes, st, windows.as_deref(), span_normalise)?;
-            let n_win = v.len() / m.max(1);
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
-        })
-        .map_err(py_err)?;
-    to_py_arr2(py, data, n_win, m)
+    PyTreeSequence::new(py, path)?.f4(py, sample_sets, indexes, mode, windows, span_normalise)
 }
 
 /// Compute the allele frequency spectrum for a sample set on a tskit `.trees` file (`mode="site"` or `"branch"`).
@@ -2203,14 +2105,7 @@ fn py_tskit_afs<'py>(
     polarised: bool,
     span_normalise: bool,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-    let st = parse_stat_mode(mode)?;
-    let v = py
-        .detach(|| {
-            let ts = TreeSequence::open(path)?;
-            ts.allele_frequency_spectrum(&sample_set, st, polarised, span_normalise)
-        })
-        .map_err(py_err)?;
-    Ok(v.into_pyarray(py))
+    PyTreeSequence::new(py, path)?.afs(py, sample_set, mode, polarised, span_normalise)
 }
 
 /// Extract variant positions and haploid (or paired diploid) genotype dosages from a tskit `.trees` file.
@@ -2225,16 +2120,7 @@ fn py_tskit_load_dosages<'py>(
     path: &str,
     diploid: bool,
 ) -> PyResult<(Bound<'py, PyArray1<u64>>, Bound<'py, PyArray2<i8>>)> {
-    let blk = py
-        .detach(|| {
-            let ts = TreeSequence::open(path)?;
-            ts.load_dosages(diploid)
-        })
-        .map_err(py_err)?;
-    Ok((
-        blk.positions.into_pyarray(py),
-        to_py_arr2(py, blk.dosages, blk.n_variants, blk.n_samples)?,
-    ))
+    PyTreeSequence::new(py, path)?.load_dosages(py, diploid)
 }
 
 #[pyclass(name = "PyTreeSequence")]
@@ -3311,6 +3197,20 @@ fn py_adna_read<'py>(
 ///
 /// Citation: Patterson et al. (2012), "Ancient admixture in human history", DOI: `10.1534/genetics.112.145037`.
 /// Reference semantics: `ADMIXTOOLS` `qpDstat` / `scikit-allel` `allel.blockwise_patterson_d`.
+fn qp_to_dict<'py>(
+    py: Python<'py>,
+    st: adna::BlockJackknifeStat,
+) -> PyResult<Bound<'py, PyDict>> {
+    let out = PyDict::new(py);
+    out.set_item("estimate", st.estimate)?;
+    out.set_item("se", st.se)?;
+    out.set_item("z_score", st.z_score)?;
+    out.set_item("p_value", st.p_value())?;
+    out.set_item("n_sites", st.n_sites)?;
+    out.set_item("n_blocks", st.n_blocks)?;
+    Ok(out)
+}
+
 #[pyfunction]
 #[pyo3(name = "qp_dstat", signature = (positions, aca, acb, acc, acd, block_size_bp=5_000_000))]
 #[allow(clippy::too_many_arguments)]
@@ -3331,14 +3231,7 @@ fn py_qp_dstat<'py>(
     let st = py
         .detach(move || adna::qp_dstat(&pos, &a, &b, &c, &d, block_size_bp))
         .map_err(py_err)?;
-    let out = PyDict::new(py);
-    out.set_item("estimate", st.estimate)?;
-    out.set_item("se", st.se)?;
-    out.set_item("z_score", st.z_score)?;
-    out.set_item("p_value", st.p_value())?;
-    out.set_item("n_sites", st.n_sites)?;
-    out.set_item("n_blocks", st.n_blocks)?;
-    Ok(out)
+    qp_to_dict(py, st)
 }
 
 /// Compute genomic-block-jackknifed Patterson f3(C; A, B) statistic returning `estimate`, `se`, `z_score`, `p_value`, `n_sites`, and `n_blocks`.
@@ -3362,14 +3255,7 @@ fn py_qp_f3<'py>(
     let st = py
         .detach(move || adna::qp_f3(&pos, &c, &a, &b, block_size_bp))
         .map_err(py_err)?;
-    let out = PyDict::new(py);
-    out.set_item("estimate", st.estimate)?;
-    out.set_item("se", st.se)?;
-    out.set_item("z_score", st.z_score)?;
-    out.set_item("p_value", st.p_value())?;
-    out.set_item("n_sites", st.n_sites)?;
-    out.set_item("n_blocks", st.n_blocks)?;
-    Ok(out)
+    qp_to_dict(py, st)
 }
 
 /// Compute Beta(a, b) MAF-based variant weights evaluated at minor allele frequencies folded from `af`.

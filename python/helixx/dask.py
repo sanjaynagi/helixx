@@ -26,59 +26,53 @@ except ImportError as exc:  # pragma: no cover
     ) from exc
 
 
-def _unwrap_dask(x: Any) -> da.Array | None:
-    """Return the underlying Dask array for ``da.Array`` or ``scikit-allel`` Dask wrappers."""
+def _array_data(x: Any) -> tuple[Any, bool]:
+    """Return ``(underlying_array, is_dask)`` for NumPy, Dask, ``xarray``, and ``scikit-allel``."""
     if isinstance(x, da.Array):
-        return x
-    if type(x).__module__.startswith("allel."):
+        return x, True
+    mod = type(x).__module__
+    if mod.startswith("xarray."):
+        data = x.data
+        return data, isinstance(data, da.Array)
+    if mod.startswith("allel."):
         vals = getattr(x, "values", None)
         if isinstance(vals, da.Array):
-            return vals
-    return None
+            return vals, True
+    return x, False
 
 
-def _is_dask(x: Any) -> bool:
-    return _unwrap_dask(x) is not None
-
-
-def _as_variant_chunked(x: Any) -> da.Array:
+def _as_variant_chunked(x: da.Array) -> da.Array:
     """Rechunk along non-variant axes so each block holds all samples/alleles."""
-    arr = _unwrap_dask(x)
-    assert arr is not None
-    if arr.ndim == 1:
-        return arr
-    chunks = (arr.chunks[0], *tuple(-1 for _ in range(arr.ndim - 1)))
-    if any(len(c) > 1 for c in arr.chunks[1:]):
-        return arr.rechunk(chunks)
-    return arr
+    if x.ndim == 1:
+        return x
+    chunks = (x.chunks[0], *tuple(-1 for _ in range(x.ndim - 1)))
+    if any(len(c) > 1 for c in x.chunks[1:]):
+        return x.rechunk(chunks)
+    return x
+
+
+def _map_genotype_stat(fn: Any, g: Any) -> Any:
+    data, is_dask = _array_data(g)
+    if not is_dask:
+        return fn(data)
+    gc = _as_variant_chunked(data)
+    return da.map_blocks(
+        lambda blk: fn(np.ascontiguousarray(blk, dtype=np.int8)),
+        gc,
+        drop_axis=(1, 2),
+        dtype=np.float64,
+        chunks=(gc.chunks[0],),
+    )
 
 
 def observed_heterozygosity(g: Any) -> Any:
-    """Per-variant observed heterozygosity on a NumPy or Dask genotype array."""
-    if not _is_dask(g):
-        return _hx.observed_heterozygosity(g)
-    gc = _as_variant_chunked(g)
-    return da.map_blocks(
-        lambda blk: _hx.observed_heterozygosity(np.ascontiguousarray(blk, dtype=np.int8)),
-        gc,
-        drop_axis=(1, 2),
-        dtype=np.float64,
-        chunks=(gc.chunks[0],),
-    )
+    """Per-variant observed heterozygosity on a NumPy, Dask, xarray, or scikit-allel array."""
+    return _map_genotype_stat(_hx.observed_heterozygosity, g)
 
 
 def inbreeding_coefficient(g: Any) -> Any:
-    """Per-variant inbreeding coefficient (F) on a NumPy or Dask genotype array."""
-    if not _is_dask(g):
-        return _hx.inbreeding_coefficient(g)
-    gc = _as_variant_chunked(g)
-    return da.map_blocks(
-        lambda blk: _hx.inbreeding_coefficient(np.ascontiguousarray(blk, dtype=np.int8)),
-        gc,
-        drop_axis=(1, 2),
-        dtype=np.float64,
-        chunks=(gc.chunks[0],),
-    )
+    """Per-variant inbreeding coefficient (F) on a NumPy, Dask, xarray, or scikit-allel array."""
+    return _map_genotype_stat(_hx.inbreeding_coefficient, g)
 
 
 def weir_cockerham_fst(
@@ -87,10 +81,11 @@ def weir_cockerham_fst(
     max_allele: int,
 ) -> tuple[Any, Any, Any]:
     """Per-variant Weir-Cockerham (a, b, c) components on NumPy or Dask genotypes."""
-    if not _is_dask(g):
-        return _hx.weir_cockerham_fst(g, subpops, max_allele)
+    data, is_dask = _array_data(g)
+    if not is_dask:
+        return _hx.weir_cockerham_fst(data, subpops, max_allele)
     subpops_tuple = tuple(tuple(int(i) for i in sp) for sp in subpops)
-    gc = _as_variant_chunked(g)
+    gc = _as_variant_chunked(data)
     stacked = da.map_blocks(
         lambda blk: np.stack(
             _hx.weir_cockerham_fst(
@@ -109,9 +104,10 @@ def weir_cockerham_fst(
 
 def sfs_folded(ac: Any, n: int | None = None) -> Any:
     """Folded site frequency spectrum on NumPy or Dask allele counts (variants, 2)."""
-    if not _is_dask(ac):
-        return _hx.sfs_folded(ac, n=n)
-    ac_c = _as_variant_chunked(ac)
+    data, is_dask = _array_data(ac)
+    if not is_dask:
+        return _hx.sfs_folded(data, n=n)
+    ac_c = _as_variant_chunked(data)
     if n is None:
         raise ValueError("n (total chromosome count) must be specified for lazy Dask sfs_folded")
     n_bins = n // 2 + 1
@@ -132,9 +128,10 @@ def gwas_linear(
     covars: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Chunk-parallel linear GWAS on NumPy or Dask dosages (variants, samples)."""
-    if not _is_dask(dosages):
-        return _hx.gwas_linear(dosages, y, covars=covars)
-    dc = _as_variant_chunked(dosages)
+    data, is_dask = _array_data(dosages)
+    if not is_dask:
+        return _hx.gwas_linear(data, y, covars=covars)
+    dc = _as_variant_chunked(data)
     if dc.ndim != 2:
         raise ValueError("dosages must have shape (n_variants, n_samples)")
     y_arr = np.ascontiguousarray(y, dtype=np.float64)
@@ -182,9 +179,10 @@ def gwas_logistic(
     always_firth: bool = False,
 ) -> dict[str, Any]:
     """Chunk-parallel logistic/Firth GWAS on NumPy or Dask dosages (variants, samples)."""
-    if not _is_dask(dosages):
-        return _hx.gwas_logistic(dosages, y, covars=covars, always_firth=always_firth)
-    dc = _as_variant_chunked(dosages)
+    data, is_dask = _array_data(dosages)
+    if not is_dask:
+        return _hx.gwas_logistic(data, y, covars=covars, always_firth=always_firth)
+    dc = _as_variant_chunked(data)
     if dc.ndim != 2:
         raise ValueError("dosages must have shape (n_variants, n_samples)")
     y_arr = np.ascontiguousarray(y, dtype=np.float64)
