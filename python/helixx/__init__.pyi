@@ -343,6 +343,53 @@ def ancibd_posteriors_hap(
     error_rate: float = 0.001,
     min_af: float = 0.01,
 ) -> NDArray[np.float64]: ...
+def ancibd_gp_ibd2(
+    gp: NDArray[np.float64],
+    positions: NDArray[np.uint64],
+    map_cm: NDArray[np.float64],
+    af: NDArray[np.float64] | None = None,
+    r01: float = 1.0,
+    r10: float = 10.0,
+    r12: float = 5.0,
+    r21: float = 10.0,
+    r02: float = 0.0,
+    r20: float = 0.0,
+    error_rate: float = 0.001,
+    min_af: float = 0.01,
+    post_thresh: float = 0.95,
+    max_gap_cm: float = 0.75,
+    min_cm: float = 8.0,
+    min_snps: int = 220,
+) -> list[dict[str, Any]]:
+    """Call unphased diploid IBD1 (`IBD >= 1`) and IBD2 segments from GP triples `(n_variants, n_samples, 3)`.
+
+    Uses a 3-state continuous-time HMM (`IBD0`, `IBD1`, `IBD2`) over full normalized `[g0, g1, g2]`
+    genotype posteriors with exact HWE likelihood ratios (`L_tilde[g] = (1 - e) * (w[g] / P[g]) + e`).
+    Segment contract:
+    - ``kind == "IBD2"``: called where ``P(IBD2) >= post_thresh``.
+    - ``kind == "IBD1"``: called where ``P(IBD1) + P(IBD2) >= post_thresh`` (total ``IBD >= 1``,
+      matching ``ancibd_gp`` so full-sibling tracks do not fragment at ``IBD1 <-> IBD2`` switches).
+    For mutually exclusive ``[P(IBD0), P(IBD1), P(IBD2)]`` tracks, use ``ancibd_gp_posteriors``.
+    """
+    ...
+def ancibd_gp_posteriors(
+    gp: NDArray[np.float64],
+    positions: NDArray[np.uint64],
+    map_cm: NDArray[np.float64],
+    i: int,
+    j: int,
+    af: NDArray[np.float64] | None = None,
+    r01: float = 1.0,
+    r10: float = 10.0,
+    r12: float = 5.0,
+    r21: float = 10.0,
+    r02: float = 0.0,
+    r20: float = 0.0,
+    error_rate: float = 0.001,
+    min_af: float = 0.01,
+) -> NDArray[np.float64]:
+    """Compute per-variant 3-state ``[P(IBD0), P(IBD1), P(IBD2)]`` posteriors of shape ``(n_variants, 3)``."""
+    ...
 
 # GWAS, Rare-Variant Tests & PRS
 def gwas_linear(

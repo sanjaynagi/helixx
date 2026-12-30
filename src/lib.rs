@@ -2,6 +2,7 @@
 pub mod admixture;
 pub mod adna;
 pub mod ancibd;
+pub mod ancibd_diploid;
 pub mod bcf;
 mod bitboard;
 pub mod distance;

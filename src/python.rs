@@ -1,6 +1,6 @@
 //! Coarse-grained Python bindings via PyO3 + zero-copy NumPy arrays.
 use crate::{
-    Callable, Counts, Region, Window, admixture, adna, ancibd,
+    Callable, Counts, Region, Window, admixture, adna, ancibd, ancibd_diploid,
     bcf::{BcfDataset, BcfOptions},
     distance::{self, GrmMethod, Metric},
     genotype, gwas,
@@ -3075,6 +3075,153 @@ fn py_ancibd_posteriors_hap<'py>(
     Ok(post.into_pyarray(py))
 }
 
+/// Detect unphased diploid IBD1 (`IBD >= 1`) and IBD2 segments from genotype posterior triples `gp` of shape `(n_variants, n_samples, 3)`.
+///
+/// Retains the full `[P(0/0), P(0/1), P(1/1)]` triple (no dosage collapse), using exact HWE-weighted
+/// likelihood ratios with symmetric HWE-mixing error smoothing and a 3-state continuous-time HMM
+/// (`IBD0`, `IBD1`, `IBD2`). `"IBD2"` segments are called where `P(IBD2) >= post_thresh`, and
+/// `"IBD1"` segments are called where `P(IBD1) + P(IBD2) >= post_thresh` (total `IBD >= 1`,
+/// matching `ancibd_gp` so true full-sibling tracks are not fragmented at `IBD1 <-> IBD2` switches).
+/// Use `ancibd_gp_posteriors` for mutually exclusive `[P(IBD0), P(IBD1), P(IBD2)]` tracks.
+///
+/// Inspiration: Ringbauer et al. (2024), "Accurate detection of identity-by-descent segments in human ancient DNA", DOI: `10.1038/s41588-023-01582-w` (extended to 3-state unphased diploid `IBD0`/`IBD1`/`IBD2`).
+#[pyfunction]
+#[pyo3(name = "ancibd_gp_ibd2", signature = (gp, positions, map_cm, af=None, r01=1.0, r10=10.0, r12=5.0, r21=10.0, r02=0.0, r20=0.0, error_rate=0.001, min_af=0.01, post_thresh=0.95, max_gap_cm=0.75, min_cm=8.0, min_snps=220))]
+#[allow(clippy::too_many_arguments)]
+fn py_ancibd_gp_ibd2<'py>(
+    py: Python<'py>,
+    gp: PyReadonlyArray3<'py, f64>,
+    positions: PyReadonlyArray1<'py, u64>,
+    map_cm: PyReadonlyArray1<'py, f64>,
+    af: Option<PyReadonlyArray1<'py, f64>>,
+    r01: f64,
+    r10: f64,
+    r12: f64,
+    r21: f64,
+    r02: f64,
+    r20: f64,
+    error_rate: f64,
+    min_af: f64,
+    post_thresh: f64,
+    max_gap_cm: f64,
+    min_cm: f64,
+    min_snps: usize,
+) -> PyResult<Bound<'py, PyList>> {
+    let s = gp.shape();
+    if s[2] != 3 {
+        return Err(py_err(
+            "gp must have shape (n_variants, n_samples, 3)".into(),
+        ));
+    }
+    let n_samples = s[1];
+    let gp_vec = gp.as_slice()?.to_vec();
+    let pos = positions.as_slice()?.to_vec();
+    let cm = map_cm.as_slice()?.to_vec();
+    let af_vec = af.map(|a| a.as_slice().map(<[f64]>::to_vec)).transpose()?;
+    let opts = ancibd_diploid::AncIbdDiploidOptions {
+        r01,
+        r10,
+        r12,
+        r21,
+        r02,
+        r20,
+        error_rate,
+        min_af,
+        post_thresh,
+        max_gap_cm,
+        min_cm,
+        min_snps,
+    };
+    let segs = run_with_progress(py, || {
+        ancibd_diploid::ancibd_gp_ibd2(&gp_vec, &pos, &cm, af_vec.as_deref(), n_samples, opts)
+    })?;
+    let out = PyList::empty(py);
+    for seg in segs {
+        let d = PyDict::new(py);
+        d.set_item("kind", seg.kind.as_str())?;
+        d.set_item("sample_a", seg.sample_a)?;
+        d.set_item("sample_b", seg.sample_b)?;
+        d.set_item("start_idx", seg.start_idx)?;
+        d.set_item("end_idx", seg.end_idx)?;
+        d.set_item("start_pos", seg.start_pos)?;
+        d.set_item("end_pos", seg.end_pos)?;
+        d.set_item("start_cm", seg.start_cm)?;
+        d.set_item("end_cm", seg.end_cm)?;
+        d.set_item("length_cm", seg.length_cm)?;
+        d.set_item("n_snps", seg.n_snps)?;
+        d.set_item("max_post", seg.max_post)?;
+        d.set_item("mean_post", seg.mean_post)?;
+        out.append(d)?;
+    }
+    Ok(out)
+}
+
+/// Compute per-variant 3-state `[P(IBD0), P(IBD1), P(IBD2)]` posteriors of shape `(n_variants, 3)`
+/// for sample pair `(i, j)` from unphased diploid genotype posterior triples `gp` of shape `(n_variants, n_samples, 3)`.
+///
+/// Inspiration: Ringbauer et al. (2024), "Accurate detection of identity-by-descent segments in human ancient DNA", DOI: `10.1038/s41588-023-01582-w` (extended to 3-state unphased diploid `IBD0`/`IBD1`/`IBD2`).
+#[pyfunction]
+#[pyo3(name = "ancibd_gp_posteriors", signature = (gp, positions, map_cm, i, j, af=None, r01=1.0, r10=10.0, r12=5.0, r21=10.0, r02=0.0, r20=0.0, error_rate=0.001, min_af=0.01))]
+#[allow(clippy::too_many_arguments)]
+fn py_ancibd_gp_posteriors<'py>(
+    py: Python<'py>,
+    gp: PyReadonlyArray3<'py, f64>,
+    positions: PyReadonlyArray1<'py, u64>,
+    map_cm: PyReadonlyArray1<'py, f64>,
+    i: usize,
+    j: usize,
+    af: Option<PyReadonlyArray1<'py, f64>>,
+    r01: f64,
+    r10: f64,
+    r12: f64,
+    r21: f64,
+    r02: f64,
+    r20: f64,
+    error_rate: f64,
+    min_af: f64,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let s = gp.shape();
+    if s[2] != 3 {
+        return Err(py_err(
+            "gp must have shape (n_variants, n_samples, 3)".into(),
+        ));
+    }
+    let n_samples = s[1];
+    let gp_vec = gp.as_slice()?.to_vec();
+    let pos = positions.as_slice()?.to_vec();
+    let cm = map_cm.as_slice()?.to_vec();
+    let af_vec = af.map(|a| a.as_slice().map(<[f64]>::to_vec)).transpose()?;
+    let opts = ancibd_diploid::AncIbdDiploidOptions {
+        r01,
+        r10,
+        r12,
+        r21,
+        r02,
+        r20,
+        error_rate,
+        min_af,
+        ..ancibd_diploid::AncIbdDiploidOptions::default()
+    };
+    let post = py
+        .detach(move || {
+            ancibd_diploid::ancibd_gp_posteriors(
+                &gp_vec,
+                &pos,
+                &cm,
+                af_vec.as_deref(),
+                n_samples,
+                i,
+                j,
+                opts,
+            )
+        })
+        .map_err(py_err)?;
+    let nv = post.len();
+    let flat: Vec<f64> = post.into_iter().flatten().collect();
+    let arr = PyArray1::from_vec(py, flat);
+    arr.reshape([nv, 3])
+}
+
 /// Compute condensed pairwise mismatch rates (PMR) and overlapping called-site counts from pseudohaploid calls `(n_variants, n_samples)`.
 #[pyfunction]
 #[pyo3(name = "pseudohaploid_pmr")]
@@ -3595,6 +3742,8 @@ fn helixx(m: &Bound<'_, PyModule>) -> PyResult<()> {
         py_ancibd_hap,
         py_ancibd_gp,
         py_ancibd_posteriors_hap,
+        py_ancibd_gp_ibd2,
+        py_ancibd_gp_posteriors,
         py_pseudohaploid_pmr,
         py_adna_read,
         py_qp_dstat,
