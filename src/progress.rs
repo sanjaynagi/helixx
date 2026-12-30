@@ -173,45 +173,34 @@ mod imp {
         }
     }
 
-    type CaptureStack = (u64, Vec<(u64, Arc<CaptureHandle>)>);
-    static CAPTURE: OnceLock<Mutex<CaptureStack>> = OnceLock::new();
-
-    fn capture_slot() -> &'static Mutex<CaptureStack> {
-        CAPTURE.get_or_init(|| Mutex::new((0, Vec::new())))
+    thread_local! {
+        static CAPTURE: std::cell::RefCell<Vec<Arc<CaptureHandle>>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    /// RAII guard that routes Rust progress tasks into a `CaptureHandle` instead of `stderr`.
-    /// Uses an ID-keyed stack so overlapping/out-of-order drops never restore a stale handle.
+    /// RAII guard that routes Rust progress tasks created on the current thread into a
+    /// `CaptureHandle` instead of `stderr`. Thread-local storage ensures overlapping
+    /// notebook/Dask operations never route into each other's handles.
     pub struct CaptureGuard {
-        id: u64,
+        _private: (),
     }
 
     impl CaptureGuard {
         pub fn install(handle: Arc<CaptureHandle>) -> Self {
-            let mut slot = capture_slot().lock().unwrap_or_else(|e| e.into_inner());
-            slot.0 = slot.0.wrapping_add(1);
-            let id = slot.0;
-            slot.1.push((id, handle));
-            Self { id }
+            CAPTURE.with(|stack| stack.borrow_mut().push(handle));
+            Self { _private: () }
         }
     }
 
     impl Drop for CaptureGuard {
         fn drop(&mut self) {
-            let mut slot = capture_slot().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pos) = slot.1.iter().position(|(id, _)| *id == self.id) {
-                slot.1.remove(pos);
-            }
+            CAPTURE.with(|stack| {
+                stack.borrow_mut().pop();
+            });
         }
     }
 
     pub(super) fn active_capture() -> Option<Arc<CaptureHandle>> {
-        capture_slot()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .1
-            .last()
-            .map(|(_, h)| h.clone())
+        CAPTURE.with(|stack| stack.borrow().last().cloned())
     }
 
     #[inline]
@@ -655,17 +644,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn capture_guard_handles_out_of_order_drop() {
+    fn capture_guards_are_thread_local_and_nested() {
         let h1 = CaptureHandle::new();
         let h2 = CaptureHandle::new();
         let g1 = CaptureGuard::install(std::sync::Arc::clone(&h1));
         let g2 = CaptureGuard::install(std::sync::Arc::clone(&h2));
-        // Drop g1 before g2; g2 must stay active (no stale restore).
-        drop(g1);
-        let g2_ptr = std::sync::Arc::as_ptr(&h2);
+        let other = std::thread::spawn(|| {
+            assert!(imp::active_capture().is_none());
+            let ht = CaptureHandle::new();
+            let _gt = CaptureGuard::install(std::sync::Arc::clone(&ht));
+            let active = imp::active_capture().expect("thread handle should be active");
+            assert!(std::sync::Arc::ptr_eq(&active, &ht));
+        });
+        other.join().unwrap();
         let active = imp::active_capture().expect("g2 should remain active");
-        assert_eq!(std::sync::Arc::as_ptr(&active), g2_ptr);
+        assert!(std::sync::Arc::ptr_eq(&active, &h2));
         drop(g2);
+        let active = imp::active_capture().expect("g1 should remain active");
+        assert!(std::sync::Arc::ptr_eq(&active, &h1));
+        drop(g1);
         assert!(imp::active_capture().is_none());
     }
 }

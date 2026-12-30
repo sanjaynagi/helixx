@@ -202,6 +202,27 @@ fn decode_int_slice(raw: &[u8], typesize: u8, out: &mut Vec<i64>) -> Result<()> 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn read_blosc_or_prefetched(
+    store: &Store,
+    field: &Field,
+    key: &[u64],
+    prefetched: Option<&Option<Vec<u8>>>,
+    typesize: u8,
+    expected: Option<usize>,
+    max_bytes: usize,
+    b: &mut Block,
+) -> Result<bool> {
+    if let Some(slot) = prefetched {
+        let Some(src) = slot else {
+            return Ok(false);
+        };
+        decode_blosc_bytes(src, typesize, expected, max_bytes, &mut b.raw)?;
+        return Ok(true);
+    }
+    read_blosc_bytes(store, field, key, typesize, expected, max_bytes, b)
+}
+
 fn read_blosc_bytes(
     store: &Store,
     field: &Field,
@@ -999,7 +1020,6 @@ impl Plan<'_> {
     fn select(&self, k: u64, b: &mut Block) -> Result<()> {
         let d = self.ds;
         let len = (d.gt.shape()[0] as usize - k as usize * d.rows).min(d.rows);
-        #[cfg(feature = "cloud")]
         struct Prefetched {
             chrom: Option<Vec<u8>>,
             pos: Option<Vec<u8>>,
@@ -1048,35 +1068,18 @@ impl Plan<'_> {
         } else {
             None
         };
+        #[cfg(not(feature = "cloud"))]
+        let prefetched: Option<Prefetched> = None;
         let all_cid = if let Some(spec) = d.chrom_direct {
             let expected = d
                 .rows
                 .checked_mul(spec.typesize as usize)
                 .ok_or("overflow")?;
-            #[cfg(feature = "cloud")]
-            let found = if let Some(ref pf) = prefetched {
-                if let Some(src) = &pf.chrom {
-                    decode_blosc_bytes(src, spec.typesize, Some(expected), expected, &mut b.raw)?;
-                    true
-                } else {
-                    false
-                }
-            } else {
-                read_blosc_bytes(
-                    &d.store,
-                    &d.chrom,
-                    &[k],
-                    spec.typesize,
-                    Some(expected),
-                    expected,
-                    b,
-                )?
-            };
-            #[cfg(not(feature = "cloud"))]
-            let found = read_blosc_bytes(
+            let found = read_blosc_or_prefetched(
                 &d.store,
                 &d.chrom,
                 &[k],
+                prefetched.as_ref().map(|p| &p.chrom),
                 spec.typesize,
                 Some(expected),
                 expected,
@@ -1111,30 +1114,11 @@ impl Plan<'_> {
                 .rows
                 .checked_mul(spec.typesize as usize)
                 .ok_or("overflow")?;
-            #[cfg(feature = "cloud")]
-            let found = if let Some(ref pf) = prefetched {
-                if let Some(src) = &pf.pos {
-                    decode_blosc_bytes(src, spec.typesize, Some(expected), expected, &mut b.raw)?;
-                    true
-                } else {
-                    false
-                }
-            } else {
-                read_blosc_bytes(
-                    &d.store,
-                    &d.pos,
-                    &[k],
-                    spec.typesize,
-                    Some(expected),
-                    expected,
-                    b,
-                )?
-            };
-            #[cfg(not(feature = "cloud"))]
-            let found = read_blosc_bytes(
+            let found = read_blosc_or_prefetched(
                 &d.store,
                 &d.pos,
                 &[k],
+                prefetched.as_ref().map(|p| &p.pos),
                 spec.typesize,
                 Some(expected),
                 expected,
@@ -1192,20 +1176,16 @@ impl Plan<'_> {
             let expected = d.rows.checked_mul(width).ok_or("overflow")?;
             let before = b.sites.len();
             if let Some(spec) = d.filter_direct {
-                #[cfg(feature = "cloud")]
-                let found = if let Some(ref pf) = prefetched {
-                    if let Some(src) = &pf.filter {
-                        decode_blosc_bytes(src, 1, Some(expected), expected, &mut b.raw)?;
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    read_blosc_bytes(&d.store, filters, &[k, 0], 1, Some(expected), expected, b)?
-                };
-                #[cfg(not(feature = "cloud"))]
-                let found =
-                    read_blosc_bytes(&d.store, filters, &[k, 0], 1, Some(expected), expected, b)?;
+                let found = read_blosc_or_prefetched(
+                    &d.store,
+                    filters,
+                    &[k, 0],
+                    prefetched.as_ref().map(|p| &p.filter),
+                    1,
+                    Some(expected),
+                    expected,
+                    b,
+                )?;
                 if found {
                     if b.raw.iter().any(|&v| v > 1) {
                         return Err("invalid filter flag".into());
@@ -1241,19 +1221,16 @@ impl Plan<'_> {
         }
         let width = d.alleles.shape()[1] as usize;
         if d.allele_direct {
-            #[cfg(feature = "cloud")]
-            let found = if let Some(ref pf) = prefetched {
-                if let Some(src) = &pf.alleles {
-                    decode_blosc_bytes(src, 1, None, 64 << 20, &mut b.raw)?;
-                    true
-                } else {
-                    false
-                }
-            } else {
-                read_blosc_bytes(&d.store, &d.alleles, &[k, 0], 1, None, 64 << 20, b)?
-            };
-            #[cfg(not(feature = "cloud"))]
-            let found = read_blosc_bytes(&d.store, &d.alleles, &[k, 0], 1, None, 64 << 20, b)?;
+            let found = read_blosc_or_prefetched(
+                &d.store,
+                &d.alleles,
+                &[k, 0],
+                prefetched.as_ref().map(|p| &p.alleles),
+                1,
+                None,
+                64 << 20,
+                b,
+            )?;
             if found {
                 return validate_vlen_alleles(&b.raw, d.rows, width, self.q.contig, &mut b.sites);
             }

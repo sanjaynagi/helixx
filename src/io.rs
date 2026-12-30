@@ -177,6 +177,133 @@ pub(crate) fn resolve_population_map(
     Ok(map)
 }
 
+/// Select sorted, callable, non-duplicate variant indices for a contig/region across
+/// flat metadata arrays (shared by PLINK BED and PGEN readers).
+pub(crate) fn select_variants(
+    lookup: &HashMap<String, usize>,
+    ids: &[usize],
+    positions: &[u64],
+    contig: &str,
+    region: crate::Region,
+    callable: Callable<'_>,
+) -> Result<(Vec<usize>, usize)> {
+    callable.validate()?;
+    if region.start == 0 || region.end < region.start {
+        return Err("invalid region".into());
+    }
+    let Some(&cid) = lookup.get(contig) else {
+        return Err(format!("unknown contig {contig}").into());
+    };
+    let mut prev_pos = 0u64;
+    let mut prev_kept = 0u64;
+    let mut masked = 0usize;
+    let mut indices = Vec::new();
+    for (i, (&v_cid, &pos)) in ids.iter().zip(positions).enumerate() {
+        if v_cid != cid {
+            continue;
+        }
+        if pos < prev_pos {
+            return Err(format!("unsorted positions on contig {contig}").into());
+        }
+        prev_pos = pos;
+        if pos < region.start || pos > region.end {
+            continue;
+        }
+        if !callable.contains(pos) {
+            masked += 1;
+            continue;
+        }
+        if pos <= prev_kept {
+            return Err("duplicate retained positions".into());
+        }
+        prev_kept = pos;
+        indices.push(i);
+    }
+    Ok((indices, masked))
+}
+
+/// Per-site QC counts accumulated across samples in VCF, BCF, and VCZ readers.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SiteQc {
+    pub ac: [u64; 4],
+    pub called: u64,
+    pub het: u64,
+    pub hom_ref: u64,
+    pub hom_alt: u64,
+    pub diploid: bool,
+}
+
+impl Default for SiteQc {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            ac: [0u64; 4],
+            called: 0,
+            het: 0,
+            hom_ref: 0,
+            hom_alt: 0,
+            diploid: true,
+        }
+    }
+}
+
+impl SiteQc {
+    #[inline]
+    pub fn observe<const STRICT_PADDING: bool>(
+        &mut self,
+        call: &[i8],
+        alleles: usize,
+        samples: &mut SampleQc,
+        out_s: usize,
+    ) -> Result<()> {
+        let mut first = None;
+        let mut het = false;
+        let mut missing = false;
+        let mut padded = false;
+        let mut eff_ploidy = 0usize;
+        for &a in call {
+            match a {
+                -2 => padded = true,
+                _ if STRICT_PADDING && padded => return Err("non-trailing padding".into()),
+                -1 => {
+                    eff_ploidy += 1;
+                    missing = true;
+                }
+                x if (x as usize) < alleles => {
+                    eff_ploidy += 1;
+                    self.ac[x as usize] += 1;
+                    match first {
+                        None => first = Some(x),
+                        Some(f) if f != x => het = true,
+                        Some(_) => {}
+                    }
+                }
+                _ => return Err("invalid allele index".into()),
+            }
+        }
+        if missing || first.is_none() {
+            samples.n_missing[out_s] += 1;
+        } else {
+            if eff_ploidy != 2 {
+                self.diploid = false;
+            }
+            samples.n_called[out_s] += 1;
+            self.called += 1;
+            if het {
+                samples.n_het[out_s] += 1;
+                self.het += 1;
+            } else if first == Some(0) {
+                samples.n_hom_ref[out_s] += 1;
+                self.hom_ref += 1;
+            } else {
+                samples.n_hom_alt[out_s] += 1;
+                self.hom_alt += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Streaming variant- and sample-level QC accumulator shared across readers.
 pub(crate) struct QcAccumulator {
     sample_ids: Vec<String>,
@@ -216,6 +343,14 @@ impl QcAccumulator {
             transversions: 0,
             max_an: 0,
         }
+    }
+
+    #[inline]
+    pub fn push_qc_site(&mut self, pos: u64, n_alleles: usize, ref_b: u8, alt_b: u8, qc: SiteQc) {
+        self.push_site(
+            pos, n_alleles, ref_b, alt_b, qc.ac, qc.called, qc.het, qc.hom_ref, qc.hom_alt,
+            qc.diploid,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]

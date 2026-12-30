@@ -698,6 +698,7 @@ impl VariantTile {
     }
 }
 
+#[cfg(feature = "parallel")]
 fn split_bands<'a, T>(mut slice: &'a mut [T], lengths: &[usize]) -> Vec<&'a mut [T]> {
     let mut out = Vec::with_capacity(lengths.len());
     for &len in lengths {

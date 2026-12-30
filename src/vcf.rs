@@ -1272,12 +1272,7 @@ impl VcfDataset {
             q.filter,
             options,
             |pos, n_alleles, rb, ab, gt_idx, sample_cols| {
-                let mut ac = [0u64; 4];
-                let mut site_called = 0u64;
-                let mut site_het = 0u64;
-                let mut site_hr = 0u64;
-                let mut site_ha = 0u64;
-                let mut site_diploid = true;
+                let mut qc = crate::io::SiteQc::default();
                 let mut rest = sample_cols;
                 let mut s_idx = 0usize;
                 while s_idx < n_all {
@@ -1289,61 +1284,12 @@ impl VcfDataset {
                     if out_s != usize::MAX {
                         let gt = extract_gt_subfield(field, gt_idx);
                         parse_gt_alleles(gt, n_alleles, &mut call_buf)?;
-                        let mut first = None;
-                        let mut het = false;
-                        let mut missing = false;
-                        let mut eff_ploidy = 0usize;
-                        for &a in &call_buf {
-                            if a == -2 {
-                                continue;
-                            }
-                            eff_ploidy += 1;
-                            if a < 0 {
-                                missing = true;
-                            } else {
-                                ac[a as usize] += 1;
-                                match first {
-                                    None => first = Some(a),
-                                    Some(f) if f != a => het = true,
-                                    Some(_) => {}
-                                }
-                            }
-                        }
-                        if missing || first.is_none() {
-                            acc.samples.n_missing[out_s] += 1;
-                        } else {
-                            if eff_ploidy != 2 {
-                                site_diploid = false;
-                            }
-                            acc.samples.n_called[out_s] += 1;
-                            site_called += 1;
-                            if het {
-                                acc.samples.n_het[out_s] += 1;
-                                site_het += 1;
-                            } else if first == Some(0) {
-                                acc.samples.n_hom_ref[out_s] += 1;
-                                site_hr += 1;
-                            } else {
-                                acc.samples.n_hom_alt[out_s] += 1;
-                                site_ha += 1;
-                            }
-                        }
+                        qc.observe::<false>(&call_buf, n_alleles, &mut acc.samples, out_s)?;
                     }
                     rest = next;
                     s_idx += 1;
                 }
-                acc.push_site(
-                    pos,
-                    n_alleles,
-                    rb,
-                    ab,
-                    ac,
-                    site_called,
-                    site_het,
-                    site_hr,
-                    site_ha,
-                    site_diploid,
-                );
+                acc.push_qc_site(pos, n_alleles, rb, ab, qc);
                 n_records += 1;
                 Ok(())
             },

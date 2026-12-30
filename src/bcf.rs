@@ -902,68 +902,12 @@ impl BcfDataset {
             q.filter,
             options,
             |pos, n_alleles, rb, ab, calls, ploidy| {
-                let mut ac = [0u64; 4];
-                let mut site_called = 0u64;
-                let mut site_het = 0u64;
-                let mut site_hr = 0u64;
-                let mut site_ha = 0u64;
-                let mut site_diploid = true;
+                let mut qc = crate::io::SiteQc::default();
                 for (out_s, &src_s) in selected.iter().enumerate() {
                     let call = &calls[src_s * ploidy..(src_s + 1) * ploidy];
-                    let mut first = None;
-                    let mut het = false;
-                    let mut missing = false;
-                    let mut eff_ploidy = 0usize;
-                    for &a in call {
-                        if a == -2 {
-                            continue;
-                        }
-                        eff_ploidy += 1;
-                        if a < 0 {
-                            missing = true;
-                        } else if (a as usize) < n_alleles {
-                            ac[a as usize] += 1;
-                            match first {
-                                None => first = Some(a),
-                                Some(f) if f != a => het = true,
-                                Some(_) => {}
-                            }
-                        } else {
-                            return Err("BCF allele index out of range".into());
-                        }
-                    }
-                    if missing || first.is_none() {
-                        acc.samples.n_missing[out_s] += 1;
-                    } else {
-                        if eff_ploidy != 2 {
-                            site_diploid = false;
-                        }
-                        acc.samples.n_called[out_s] += 1;
-                        site_called += 1;
-                        if het {
-                            acc.samples.n_het[out_s] += 1;
-                            site_het += 1;
-                        } else if first == Some(0) {
-                            acc.samples.n_hom_ref[out_s] += 1;
-                            site_hr += 1;
-                        } else {
-                            acc.samples.n_hom_alt[out_s] += 1;
-                            site_ha += 1;
-                        }
-                    }
+                    qc.observe::<false>(call, n_alleles, &mut acc.samples, out_s)?;
                 }
-                acc.push_site(
-                    pos,
-                    n_alleles,
-                    rb,
-                    ab,
-                    ac,
-                    site_called,
-                    site_het,
-                    site_hr,
-                    site_ha,
-                    site_diploid,
-                );
+                acc.push_qc_site(pos, n_alleles, rb, ab, qc);
                 n_records += 1;
                 Ok(())
             },

@@ -253,7 +253,7 @@ where
     use std::time::Duration;
 
     let handle = CaptureHandle::new();
-    let _guard = CaptureGuard::install(Arc::clone(&handle));
+    let worker_handle = Arc::clone(&handle);
     let done_pair = Arc::new((Mutex::new(false), Condvar::new()));
     let done_worker = Arc::clone(&done_pair);
 
@@ -269,6 +269,7 @@ where
     let result: crate::Result<T> = std::thread::scope(|scope| {
         let worker = scope.spawn(move || {
             let _done_guard = DoneGuard(done_worker);
+            let _guard = CaptureGuard::install(worker_handle);
             f()
         });
 
@@ -3197,10 +3198,7 @@ fn py_adna_read<'py>(
 ///
 /// Citation: Patterson et al. (2012), "Ancient admixture in human history", DOI: `10.1534/genetics.112.145037`.
 /// Reference semantics: `ADMIXTOOLS` `qpDstat` / `scikit-allel` `allel.blockwise_patterson_d`.
-fn qp_to_dict<'py>(
-    py: Python<'py>,
-    st: adna::BlockJackknifeStat,
-) -> PyResult<Bound<'py, PyDict>> {
+fn qp_to_dict<'py>(py: Python<'py>, st: adna::BlockJackknifeStat) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
     out.set_item("estimate", st.estimate)?;
     out.set_item("se", st.se)?;

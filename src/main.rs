@@ -1485,87 +1485,98 @@ fn run_admixture(block: &DosageBlock, args: &Args) -> Result<()> {
     Ok(())
 }
 
-fn is_dosage_cmd(cmd: &str) -> bool {
-    matches!(
-        cmd,
-        "grm"
-            | "king"
-            | "ibis"
-            | "pca"
-            | "ld"
-            | "roh"
-            | "gwas"
-            | "unrelated"
-            | "score"
-            | "clump"
-            | "admixture"
-    )
+#[derive(Clone, Copy)]
+enum Command {
+    Windows,
+    Qc,
+    Grm,
+    King,
+    Ibis,
+    Pca,
+    Ld,
+    Roh,
+    Tskit,
+    Intervals,
+    Gwas,
+    Unrelated,
+    Score,
+    Clump,
+    Admixture,
 }
 
-fn run_dosage_cmd(cmd: &str, input: &str, block: &DosageBlock, args: &Args) -> Result<()> {
-    match cmd {
-        "grm" => run_grm(block, args),
-        "king" => run_king(block, args),
-        "ibis" => run_ibis(block, args),
-        "pca" => run_pca(block, args),
-        "ld" => run_ld(input, block, args),
-        "roh" => run_roh(block, args),
-        "gwas" => run_gwas(block, args),
-        "unrelated" => run_unrelated(block, args),
-        "score" => run_score(block, args),
-        "clump" => run_clump(input, block, args),
-        "admixture" => run_admixture(block, args),
-        other => Err(format!("unknown command `{other}`; run `helixx --help`").into()),
+impl Command {
+    fn from_name(name: &str) -> Result<Self> {
+        Ok(match name {
+            "windows" => Self::Windows,
+            "qc" => Self::Qc,
+            "grm" => Self::Grm,
+            "king" => Self::King,
+            "ibis" => Self::Ibis,
+            "pca" => Self::Pca,
+            "ld" => Self::Ld,
+            "roh" => Self::Roh,
+            "tskit" => Self::Tskit,
+            "intervals" => Self::Intervals,
+            "gwas" => Self::Gwas,
+            "unrelated" => Self::Unrelated,
+            "score" => Self::Score,
+            "clump" => Self::Clump,
+            "admixture" => Self::Admixture,
+            other => return Err(format!("unknown command `{other}`; run `helixx --help`").into()),
+        })
     }
-}
 
-fn run_one(cmd: &str, input: &str, shared_block: Option<&DosageBlock>, args: &Args) -> Result<()> {
-    match cmd {
-        "windows" => run_windows(input, args),
-        "qc" => run_qc(input, args),
-        "tskit" => run_tskit(input, args),
-        "intervals" => run_intervals(input, args),
-        c if is_dosage_cmd(c) => {
-            if let Some(block) = shared_block {
-                run_dosage_cmd(c, input, block, args)
-            } else {
-                let block = load_dosages_any(input, args)?;
-                run_dosage_cmd(c, input, &block, args)
+    fn requires_dosages(self) -> bool {
+        !matches!(
+            self,
+            Self::Windows | Self::Qc | Self::Tskit | Self::Intervals
+        )
+    }
+
+    fn run(self, input: &str, shared_block: Option<&DosageBlock>, args: &Args) -> Result<()> {
+        match self {
+            Self::Windows => run_windows(input, args),
+            Self::Qc => run_qc(input, args),
+            Self::Tskit => run_tskit(input, args),
+            Self::Intervals => run_intervals(input, args),
+            _ => {
+                let owned;
+                let block = match shared_block {
+                    Some(b) => b,
+                    None => {
+                        owned = load_dosages_any(input, args)?;
+                        &owned
+                    }
+                };
+                match self {
+                    Self::Grm => run_grm(block, args),
+                    Self::King => run_king(block, args),
+                    Self::Ibis => run_ibis(block, args),
+                    Self::Pca => run_pca(block, args),
+                    Self::Ld => run_ld(input, block, args),
+                    Self::Roh => run_roh(block, args),
+                    Self::Gwas => run_gwas(block, args),
+                    Self::Unrelated => run_unrelated(block, args),
+                    Self::Score => run_score(block, args),
+                    Self::Clump => run_clump(input, block, args),
+                    Self::Admixture => run_admixture(block, args),
+                    Self::Windows | Self::Qc | Self::Tskit | Self::Intervals => unreachable!(),
+                }
             }
         }
-        other => Err(format!("unknown command `{other}`; run `helixx --help`").into()),
     }
 }
 
-fn parse_commands(raw: &str) -> Result<Vec<&str>> {
-    let mut cmds = Vec::new();
+fn parse_commands(raw: &str) -> Result<Vec<(&str, Command)>> {
+    let mut cmds: Vec<(&str, Command)> = Vec::new();
     for part in raw.split(',') {
         let c = part.trim();
         if c.is_empty() {
             return Err(format!("empty command in `{raw}`").into());
         }
-        if !matches!(
-            c,
-            "windows"
-                | "qc"
-                | "grm"
-                | "king"
-                | "ibis"
-                | "pca"
-                | "ld"
-                | "roh"
-                | "tskit"
-                | "intervals"
-                | "gwas"
-                | "unrelated"
-                | "score"
-                | "clump"
-                | "admixture"
-        ) {
-            return Err(format!("unknown command `{c}`; run `helixx --help`").into());
-        }
-        if !cmds.contains(&c) {
-            cmds.push(c);
+        let cmd = Command::from_name(c)?;
+        if !cmds.iter().any(|(name, _)| *name == c) {
+            cmds.push((c, cmd));
         }
     }
     Ok(cmds)
@@ -1611,7 +1622,7 @@ fn run() -> Result<()> {
         .first()
         .ok_or_else(|| format!("missing <input> for command `{}`", argv[0]))?;
     // When multiple dosage-based commands are requested, load & decompress the store once.
-    let dosage_count = cmds.iter().filter(|&&c| is_dosage_cmd(c)).count();
+    let dosage_count = cmds.iter().filter(|(_, c)| c.requires_dosages()).count();
     let shared_block = if dosage_count > 1 {
         Some(load_dosages_any(input, &args)?)
     } else {
@@ -1619,14 +1630,14 @@ fn run() -> Result<()> {
     };
     let multi = cmds.len() > 1;
     let is_json = args.format()? == "json";
-    for (idx, cmd) in cmds.iter().enumerate() {
+    for (idx, (name, cmd)) in cmds.iter().enumerate() {
         if multi && !is_json {
             if idx > 0 {
                 println!();
             }
-            println!("# {cmd}");
+            println!("# {name}");
         }
-        run_one(cmd, input, shared_block.as_ref(), &args)?;
+        cmd.run(input, shared_block.as_ref(), &args)?;
     }
     Ok(())
 }

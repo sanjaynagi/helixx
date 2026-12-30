@@ -191,6 +191,47 @@ fn pc_relate_recovers_twin_and_unrelated_pairs_with_structure() {
 }
 
 #[test]
+fn pc_relate_streaming_large_n_fallback_matches_twin_and_unrelated() {
+    let n_var = 140usize; // > V_TILE (128) to exercise both full-tile and tail flushes
+    let n_samp = 520usize; // > FUSED_MAX_SAMPLES (512) to hit streaming row-band fallback
+    let mut rng = 987654321u64;
+    let mut next_f = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        ((rng >> 11) as f64) / ((1u64 << 53) as f64)
+    };
+    let mut dos = vec![0i8; n_var * n_samp];
+    for v in 0..n_var {
+        let p = 0.2 + 0.6 * next_f();
+        for s in 0..n_samp {
+            if s == 1 {
+                dos[v * n_samp + s] = dos[v * n_samp];
+                continue;
+            }
+            dos[v * n_samp + s] = i8::from(next_f() < p) + i8::from(next_f() < p);
+        }
+    }
+    let pcs: Vec<f64> = (0..n_samp)
+        .map(|i| if i < n_samp / 2 { -1.0 } else { 1.0 })
+        .collect();
+    let res = pc_relate::pc_relate(&dos, n_var, n_samp, &pcs, 1, 0.02).unwrap();
+    let expected_pairs = n_samp * (n_samp - 1) / 2;
+    assert_eq!(res.phi.len(), expected_pairs);
+    assert!(
+        (res.phi[0] - 0.5).abs() < 0.08,
+        "streaming twin phi ~0.5, got {}",
+        res.phi[0]
+    );
+    assert!(res.k0[0] < 0.02, "streaming twin k0 ~0, got {}", res.k0[0]);
+    assert!(
+        res.phi[1].abs() < 0.15,
+        "streaming unrelated phi ~0, got {}",
+        res.phi[1]
+    );
+}
+
+#[test]
 fn bcf_uncompressed_v2_2_reads_dosages_and_filters() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("tiny.bcf");

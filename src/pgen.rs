@@ -1240,37 +1240,15 @@ impl PgenDataset {
         region: crate::Region,
         callable: Callable<'_>,
     ) -> Result<Vec<usize>> {
-        callable.validate()?;
-        if region.start == 0 || region.end < region.start {
-            return Err("invalid region".into());
-        }
-        let Some(&cid) = self.contig_lookup.get(contig) else {
-            return Err(format!("unknown contig {contig}").into());
-        };
-        let mut prev_pos = 0u64;
-        let mut prev_kept = 0u64;
-        let mut indices = Vec::new();
-        for (i, (&v_cid, &pos)) in self.contig_idx.iter().zip(&self.positions).enumerate() {
-            if v_cid != cid {
-                continue;
-            }
-            if pos < prev_pos {
-                return Err(format!("unsorted positions on contig {contig}").into());
-            }
-            prev_pos = pos;
-            if pos < region.start || pos > region.end {
-                continue;
-            }
-            if !callable.contains(pos) {
-                continue;
-            }
-            if pos <= prev_kept {
-                return Err("duplicate retained positions".into());
-            }
-            prev_kept = pos;
-            indices.push(i);
-        }
-        Ok(indices)
+        crate::io::select_variants(
+            &self.contig_lookup,
+            &self.contig_idx,
+            &self.positions,
+            contig,
+            region,
+            callable,
+        )
+        .map(|(indices, _)| indices)
     }
 
     /// Load diploid biallelic dosages (`0 = hom_ref, 1 = het, 2 = hom_alt, -1 = missing`)

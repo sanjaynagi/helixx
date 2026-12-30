@@ -596,20 +596,52 @@ impl ReadableStorageTraits for CloudStore {
             None
         };
 
-        let mut resolved: Vec<(usize, u64, Option<u64>)> = Vec::with_capacity(requested.len());
-        for (idx, r) in requested.iter().enumerate() {
-            match *r {
-                ByteRange::FromStart(start, Some(len)) => {
-                    resolved.push((idx, start, Some(start.saturating_add(len))));
-                }
-                ByteRange::FromStart(start, None) => {
-                    resolved.push((idx, start, None));
-                }
-                ByteRange::Suffix(len) => {
-                    let size = total_size.unwrap_or(0);
-                    resolved.push((idx, size.saturating_sub(len), Some(size)));
+        #[derive(Clone, Copy)]
+        struct Span {
+            idx: usize,
+            start: u64,
+            end: Option<u64>,
+        }
+        impl Span {
+            fn header(self) -> Option<String> {
+                match self.end {
+                    Some(e) if e > self.start => Some(format!("bytes={}-{}", self.start, e - 1)),
+                    Some(_) => None,
+                    None => Some(format!("bytes={}-", self.start)),
                 }
             }
+            fn expected_len(self) -> Option<u64> {
+                self.end.map(|e| e.saturating_sub(self.start))
+            }
+            fn slice_from<'a>(
+                self,
+                buf: &'a [u8],
+                base: u64,
+                err: &'static str,
+            ) -> Result<&'a [u8], StorageError> {
+                let s = self.start.saturating_sub(base) as usize;
+                let e = match self.end {
+                    Some(end) => end.saturating_sub(base) as usize,
+                    None => buf.len(),
+                };
+                if s > buf.len() || e > buf.len() || e < s {
+                    return Err(StorageError::from(err));
+                }
+                Ok(&buf[s..e])
+            }
+        }
+
+        let mut resolved: Vec<Span> = Vec::with_capacity(requested.len());
+        for (idx, r) in requested.iter().enumerate() {
+            let (start, end) = match *r {
+                ByteRange::FromStart(start, Some(len)) => (start, Some(start.saturating_add(len))),
+                ByteRange::FromStart(start, None) => (start, None),
+                ByteRange::Suffix(len) => {
+                    let size = total_size.unwrap_or(0);
+                    (size.saturating_sub(len), Some(size))
+                }
+            };
+            resolved.push(Span { idx, start, end });
         }
 
         let fetch_cached_range = |rel: &str,
@@ -661,29 +693,18 @@ impl ReadableStorageTraits for CloudStore {
 
         // Fast path for a single bounded/unbounded range.
         if resolved.len() == 1 {
-            let (_, start, end) = resolved[0];
-            let expected_len = end.map(|e| e.saturating_sub(start));
-            let header = match end {
-                Some(e) if e > start => format!("bytes={start}-{}", e - 1),
-                Some(_) => {
-                    return Ok(Some(Box::new(std::iter::once(Ok(Vec::new().into())))));
-                }
-                None => format!("bytes={start}-"),
+            let span = resolved[0];
+            let Some(header) = span.header() else {
+                return Ok(Some(Box::new(std::iter::once(Ok(Vec::new().into())))));
             };
             let mut buf = Vec::new();
-            let Some(code) = fetch_cached_range(rel, header, expected_len, false, &mut buf)? else {
+            let Some(code) = fetch_cached_range(rel, header, span.expected_len(), false, &mut buf)?
+            else {
                 return Ok(None);
             };
             let slice = if code == 200 {
-                let s = start as usize;
-                let e = match end {
-                    Some(v) => v as usize,
-                    None => buf.len(),
-                };
-                if s > buf.len() || e > buf.len() || e < s {
-                    return Err(StorageError::from("cloud range out of bounds"));
-                }
-                buf[s..e].to_vec()
+                span.slice_from(&buf, 0, "cloud range out of bounds")?
+                    .to_vec()
             } else {
                 buf
             };
@@ -692,66 +713,58 @@ impl ReadableStorageTraits for CloudStore {
 
         // Zero-length bounded ranges are already empty — never coalesce them into a cluster
         // where a past-EOF offset could extend `c_end` past the object size.
-        type Span = (usize, u64, Option<u64>);
-        type Cluster = (u64, Option<u64>, Vec<Span>);
+        type Cluster = (Span, Vec<Span>);
         let mut ordered: Vec<Span> = resolved
             .into_iter()
-            .filter(|&(_, s, e)| e != Some(s))
+            .filter(|s| s.end != Some(s.start))
             .collect();
         if ordered.is_empty() {
             return Ok(Some(Box::new(
                 (0..requested.len()).map(|_| Ok(Vec::new().into())),
             )));
         }
-        ordered.sort_by_key(|&(_, s, _)| s);
+        ordered.sort_by_key(|s| s.start);
         let mut clusters: Vec<Cluster> = Vec::new();
         for item in ordered {
-            let (_, s, e) = item;
             if let Some(last) = clusters.last_mut()
-                && let Some(prev_end) = last.1
-                && s <= prev_end.saturating_add(COALESCE_GAP)
+                && let Some(prev_end) = last.0.end
+                && item.start <= prev_end.saturating_add(COALESCE_GAP)
             {
-                last.1 = e.map(|end| prev_end.max(end));
-                last.2.push(item);
+                last.0.end = item.end.map(|end| prev_end.max(end));
+                last.1.push(item);
             } else {
-                clusters.push((s, e, vec![item]));
+                clusters.push((item, vec![item]));
             }
         }
 
         type Extracted = Vec<(usize, Vec<u8>)>;
         type ClusterResult = Result<Option<Extracted>, StorageError>;
         const MAX_RANGE_CONCURRENCY: usize = 8;
-        let fetch_cluster = |c_start: u64, c_end: Option<u64>, items: Vec<Span>| -> ClusterResult {
-            let header = match c_end {
-                Some(e) if e > c_start => format!("bytes={c_start}-{}", e - 1),
-                Some(_) => return Ok(Some(Vec::new())),
-                None => format!("bytes={c_start}-"),
+        let fetch_cluster = |cluster: Span, items: Vec<Span>| -> ClusterResult {
+            let Some(header) = cluster.header() else {
+                return Ok(Some(Vec::new()));
             };
-            let expected_len = c_end.map(|e| e.saturating_sub(c_start));
             let mut buf = Vec::new();
-            let Some(code) = fetch_cached_range(rel, header, expected_len, true, &mut buf)? else {
+            let Some(code) =
+                fetch_cached_range(rel, header, cluster.expected_len(), true, &mut buf)?
+            else {
                 return Ok(None);
             };
-            let base = if code == 200 { 0u64 } else { c_start };
+            let base = if code == 200 { 0u64 } else { cluster.start };
             let mut extracted = Vec::with_capacity(items.len());
-            for (orig_idx, s, e) in items {
-                let rel_s = s.saturating_sub(base) as usize;
-                let rel_e = match e {
-                    Some(end) => end.saturating_sub(base) as usize,
-                    None => buf.len(),
-                };
-                if rel_s > buf.len() || rel_e > buf.len() || rel_e < rel_s {
-                    return Err(StorageError::from("cloud coalesced range out of bounds"));
-                }
-                extracted.push((orig_idx, buf[rel_s..rel_e].to_vec()));
+            for item in items {
+                let bytes = item
+                    .slice_from(&buf, base, "cloud coalesced range out of bounds")?
+                    .to_vec();
+                extracted.push((item.idx, bytes));
             }
             Ok(Some(extracted))
         };
 
         let mut parts: Vec<Vec<u8>> = vec![Vec::new(); requested.len()];
         if clusters.len() == 1 {
-            let (c_start, c_end, items) = clusters.pop().unwrap();
-            let Some(extracted) = fetch_cluster(c_start, c_end, items)? else {
+            let (cluster, items) = clusters.pop().unwrap();
+            let Some(extracted) = fetch_cluster(cluster, items)? else {
                 return Ok(None);
             };
             for (orig_idx, bytes) in extracted {
@@ -769,9 +782,7 @@ impl ReadableStorageTraits for CloudStore {
                 let results: Vec<ClusterResult> = thread::scope(|scope| {
                     let handles: Vec<_> = wave
                         .into_iter()
-                        .map(|(c_start, c_end, items)| {
-                            scope.spawn(move || fetch_cluster(c_start, c_end, items))
-                        })
+                        .map(|(cluster, items)| scope.spawn(move || fetch_cluster(cluster, items)))
                         .collect();
                     handles
                         .into_iter()
