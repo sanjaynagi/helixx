@@ -984,15 +984,7 @@ pub fn gwas_linear(
                         };
                         let b = gty * inv_gss;
                         let rss = (y_ss[t] - b * gty).max(0.0);
-                        let se_v = (rss / (df_complete_f * g_ss)).sqrt();
-                        let (tstat, pval) = if se_v > 0.0 {
-                            let ts_v = b / se_v;
-                            (ts_v, t_pvalue_two_sided(ts_v, df_complete_f))
-                        } else if b == 0.0 {
-                            (f64::NAN, f64::NAN)
-                        } else {
-                            (f64::INFINITY * b.signum(), 0.0)
-                        };
+                        let (se_v, tstat, pval) = linear_stats(b, rss, df_complete_f, g_ss);
                         b_s[off + t] = b;
                         se_s[off + t] = se_v;
                         t_s[off + t] = tstat;
@@ -1034,15 +1026,7 @@ pub fn gwas_linear(
                             let gty = dot_f64(&g_scratch, &yt);
                             let b = gty * inv_gss;
                             let rss = (y_ss_t - b * gty).max(0.0);
-                            let se_v = (rss / (df_f * g_ss)).sqrt();
-                            let (tstat, pval) = if se_v > 0.0 {
-                                let ts_v = b / se_v;
-                                (ts_v, t_pvalue_two_sided(ts_v, df_f))
-                            } else if b == 0.0 {
-                                (f64::NAN, f64::NAN)
-                            } else {
-                                (f64::INFINITY * b.signum(), 0.0)
-                            };
+                            let (se_v, tstat, pval) = linear_stats(b, rss, df_f, g_ss);
                             b_s[off + t] = b;
                             se_s[off + t] = se_v;
                             t_s[off + t] = tstat;
@@ -1378,6 +1362,133 @@ fn wdot_f64(w: &[f64], a: &[f64], b: &[f64]) -> f64 {
     s
 }
 
+#[inline]
+fn linear_stats(b: f64, rss: f64, df: f64, g_ss: f64) -> (f64, f64, f64) {
+    let se_v = (rss / (df * g_ss)).sqrt();
+    let (tstat, pval) = if se_v > 0.0 {
+        let ts_v = b / se_v;
+        (ts_v, t_pvalue_two_sided(ts_v, df))
+    } else if b == 0.0 {
+        (f64::NAN, f64::NAN)
+    } else {
+        (f64::INFINITY * b.signum(), 0.0)
+    };
+    (se_v, tstat, pval)
+}
+
+enum StepOutcome {
+    Continue,
+    Converged,
+    Abort,
+}
+
+#[inline]
+fn apply_logistic_step(
+    beta: &mut [f64],
+    step: &[f64],
+    max_step: f64,
+    check_sep: bool,
+    firth: bool,
+) -> StepOutcome {
+    let scale = if max_step > 5.0 { 5.0 / max_step } else { 1.0 };
+    for (b, &s) in beta.iter_mut().zip(step) {
+        *b += scale * s;
+    }
+    if check_sep && !firth && !beta.is_empty() && beta[beta.len() - 1].abs() > 15.0 {
+        return StepOutcome::Abort; // signal variant separation -> trigger Firth fallback
+    }
+    if max_step < 1e-8 {
+        StepOutcome::Converged
+    } else {
+        StepOutcome::Continue
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn refresh_fisher_const<const M: usize>(
+    xs: &[&[f64]; M],
+    beta: &[f64; M],
+    eta_buf: &mut [f64],
+    p_buf: &mut [f64],
+    w_buf: &mut [f64],
+    chol_l: &mut [[f64; M]; M],
+    inv: &mut [[f64; M]; M],
+    chol_y: &mut [f64; M],
+) -> bool {
+    let n = eta_buf.len();
+    let b0 = beta[0];
+    for (dst, &x0) in eta_buf.iter_mut().zip(xs[0]) {
+        *dst = b0 * x0;
+    }
+    for (j, col) in xs.iter().enumerate().skip(1) {
+        let bj = beta[j];
+        for (dst, &xj) in eta_buf.iter_mut().zip(*col) {
+            *dst += bj * xj;
+        }
+    }
+    sigmoid_batch_clamped(eta_buf, p_buf, w_buf);
+    let mut info = [[0.0f64; M]; M];
+    #[allow(clippy::needless_range_loop)]
+    for i in 0..n {
+        let wi = w_buf[i];
+        let mut x = [0.0f64; M];
+        for j in 0..M {
+            x[j] = xs[j][i];
+        }
+        for r in 0..M {
+            let wr = wi * x[r];
+            for c in r..M {
+                info[r][c] += wr * x[c];
+            }
+        }
+    }
+    for r in 0..M {
+        for c in (r + 1)..M {
+            info[c][r] = info[r][c];
+        }
+    }
+    invert_spd_into(
+        info.as_flattened(),
+        M,
+        chol_l.as_flattened_mut(),
+        inv.as_flattened_mut(),
+        chol_y,
+    )
+}
+
+#[inline]
+fn refresh_fisher_dynamic(x_cols: &[&[f64]], n: usize, m: usize, sc: &mut LogisticScratch) -> bool {
+    let b0 = sc.beta[0];
+    for (dst, &x0) in sc.eta[..n].iter_mut().zip(x_cols[0]) {
+        *dst = b0 * x0;
+    }
+    for (j, &col) in x_cols.iter().enumerate().skip(1) {
+        let bj = sc.beta[j];
+        for (dst, &xj) in sc.eta[..n].iter_mut().zip(col) {
+            *dst += bj * xj;
+        }
+    }
+    sigmoid_batch_clamped(&sc.eta[..n], &mut sc.p[..n], &mut sc.w[..n]);
+    let info = &mut sc.info[..m * m];
+    info.fill(0.0);
+    for r in 0..m {
+        let cr = x_cols[r];
+        for c in r..m {
+            let s = wdot_f64(&sc.w[..n], cr, x_cols[c]);
+            info[r * m + c] = s;
+            info[c * m + r] = s;
+        }
+    }
+    invert_spd_into(
+        &sc.info[..m * m],
+        m,
+        &mut sc.chol_l[..m * m],
+        &mut sc.inv[..m * m],
+        &mut sc.chol_y[..m],
+    )
+}
+
 /// Const-generic register-resident IRLS / Firth logistic regression for small design matrices
 /// (`M <= 8`). Fuses `eta`, `p`, `w`, and symmetric `info = X^T W X` into a single pass over
 /// samples, and exploits symmetry of `inv` in the Firth leverage/score pass with zero heap
@@ -1399,7 +1510,6 @@ fn fit_logistic_const<const M: usize>(
     let xs: [&[f64]; M] = std::array::from_fn(|j| &x_cols[j][..n]);
     let mut beta = [0.0f64; M];
     beta.copy_from_slice(&init[..M]);
-    let mut info: [[f64; M]; M];
     let mut chol_l = [[0.0f64; M]; M];
     let mut inv = [[0.0f64; M]; M];
     let mut chol_y = [0.0f64; M];
@@ -1408,42 +1518,14 @@ fn fit_logistic_const<const M: usize>(
     let w_buf = &mut sc.w[..n];
 
     for _iter in 0..35 {
-        // Compute linear predictor eta = X * beta, vectorized sigmoid+weights, then info = X^T W X.
-        let b0 = beta[0];
-        for (dst, &x0) in eta_buf.iter_mut().zip(xs[0]) {
-            *dst = b0 * x0;
-        }
-        for (j, col) in xs.iter().enumerate().skip(1) {
-            let bj = beta[j];
-            for (dst, &xj) in eta_buf.iter_mut().zip(*col) {
-                *dst += bj * xj;
-            }
-        }
-        sigmoid_batch_clamped(eta_buf, p_buf, w_buf);
-        info = [[0.0f64; M]; M];
-        for i in 0..n {
-            let wi = w_buf[i];
-            let mut x = [0.0f64; M];
-            for j in 0..M {
-                x[j] = xs[j][i];
-            }
-            for r in 0..M {
-                let wr = wi * x[r];
-                for c in r..M {
-                    info[r][c] += wr * x[c];
-                }
-            }
-        }
-        for r in 0..M {
-            for c in (r + 1)..M {
-                info[c][r] = info[r][c];
-            }
-        }
-        if !invert_spd_into(
-            info.as_flattened(),
-            M,
-            chol_l.as_flattened_mut(),
-            inv.as_flattened_mut(),
+        if !refresh_fisher_const(
+            &xs,
+            &beta,
+            eta_buf,
+            p_buf,
+            w_buf,
+            &mut chol_l,
+            &mut inv,
             &mut chol_y,
         ) {
             return false;
@@ -1501,59 +1583,26 @@ fn fit_logistic_const<const M: usize>(
             step[r] = s;
             max_step = max_step.max(s.abs());
         }
-        // Step-halving clamp prevents divergence near separation.
-        let scale = if max_step > 5.0 { 5.0 / max_step } else { 1.0 };
-        for r in 0..M {
-            beta[r] += scale * step[r];
-        }
-        if check_sep && !firth && M > 0 && beta[M - 1].abs() > 15.0 {
-            return false; // signal variant separation -> trigger Firth fallback
-        }
-        if max_step < 1e-8 {
-            // Recompute final Fisher information inverse at converged beta.
-            let b0 = beta[0];
-            for (dst, &x0) in eta_buf.iter_mut().zip(xs[0]) {
-                *dst = b0 * x0;
-            }
-            for (j, col) in xs.iter().enumerate().skip(1) {
-                let bj = beta[j];
-                for (dst, &xj) in eta_buf.iter_mut().zip(*col) {
-                    *dst += bj * xj;
+        match apply_logistic_step(&mut beta, &step, max_step, check_sep, firth) {
+            StepOutcome::Abort => return false,
+            StepOutcome::Continue => {}
+            StepOutcome::Converged => {
+                if !refresh_fisher_const(
+                    &xs,
+                    &beta,
+                    eta_buf,
+                    p_buf,
+                    w_buf,
+                    &mut chol_l,
+                    &mut inv,
+                    &mut chol_y,
+                ) {
+                    return false;
                 }
+                sc.beta[..M].copy_from_slice(&beta);
+                sc.inv[..M * M].copy_from_slice(inv.as_flattened());
+                return true;
             }
-            sigmoid_batch_clamped(eta_buf, p_buf, w_buf);
-            info = [[0.0f64; M]; M];
-            #[allow(clippy::needless_range_loop)]
-            for i in 0..n {
-                let wi = w_buf[i];
-                let mut x = [0.0f64; M];
-                for j in 0..M {
-                    x[j] = xs[j][i];
-                }
-                for r in 0..M {
-                    let wr = wi * x[r];
-                    for c in r..M {
-                        info[r][c] += wr * x[c];
-                    }
-                }
-            }
-            for r in 0..M {
-                for c in (r + 1)..M {
-                    info[c][r] = info[r][c];
-                }
-            }
-            if !invert_spd_into(
-                info.as_flattened(),
-                M,
-                chol_l.as_flattened_mut(),
-                inv.as_flattened_mut(),
-                &mut chol_y,
-            ) {
-                return false;
-            }
-            sc.beta[..M].copy_from_slice(&beta);
-            sc.inv[..M * M].copy_from_slice(inv.as_flattened());
-            return true;
         }
     }
     false
@@ -1599,35 +1648,7 @@ fn fit_logistic(
     sc.beta[..m].copy_from_slice(&init[..m]);
 
     for _iter in 0..35 {
-        // Compute linear predictor `eta = sum_j beta[j] * x_cols[j]` column-by-column (SIMD axpy).
-        let b0 = sc.beta[0];
-        for (dst, &x0) in sc.eta[..n].iter_mut().zip(x_cols[0]) {
-            *dst = b0 * x0;
-        }
-        for (j, &col) in x_cols.iter().enumerate().skip(1) {
-            let bj = sc.beta[j];
-            for (dst, &xj) in sc.eta[..n].iter_mut().zip(col) {
-                *dst += bj * xj;
-            }
-        }
-        sigmoid_batch_clamped(&sc.eta[..n], &mut sc.p[..n], &mut sc.w[..n]);
-        let info = &mut sc.info[..m * m];
-        info.fill(0.0);
-        for r in 0..m {
-            let cr = x_cols[r];
-            for c in r..m {
-                let s = wdot_f64(&sc.w[..n], cr, x_cols[c]);
-                info[r * m + c] = s;
-                info[c * m + r] = s;
-            }
-        }
-        if !invert_spd_into(
-            &sc.info[..m * m],
-            m,
-            &mut sc.chol_l[..m * m],
-            &mut sc.inv[..m * m],
-            &mut sc.chol_y[..m],
-        ) {
+        if !refresh_fisher_dynamic(x_cols, n, m, sc) {
             return false;
         }
         let inv = &sc.inv[..m * m];
@@ -1673,44 +1694,10 @@ fn fit_logistic(
             step[r] = s;
             max_step = max_step.max(s.abs());
         }
-        // Step-halving clamp prevents divergence near separation.
-        let scale = if max_step > 5.0 { 5.0 / max_step } else { 1.0 };
-        for r in 0..m {
-            sc.beta[r] += scale * step[r];
-        }
-        if check_sep && !firth && m > 0 && sc.beta[m - 1].abs() > 15.0 {
-            return false; // signal variant separation -> trigger Firth fallback
-        }
-        if max_step < 1e-8 {
-            // Recompute final Fisher information inverse at converged beta.
-            let b0 = sc.beta[0];
-            for (dst, &x0) in sc.eta[..n].iter_mut().zip(x_cols[0]) {
-                *dst = b0 * x0;
-            }
-            for (j, &col) in x_cols.iter().enumerate().skip(1) {
-                let bj = sc.beta[j];
-                for (dst, &xj) in sc.eta[..n].iter_mut().zip(col) {
-                    *dst += bj * xj;
-                }
-            }
-            sigmoid_batch_clamped(&sc.eta[..n], &mut sc.p[..n], &mut sc.w[..n]);
-            let info = &mut sc.info[..m * m];
-            info.fill(0.0);
-            for r in 0..m {
-                let cr = x_cols[r];
-                for c in r..m {
-                    let s = wdot_f64(&sc.w[..n], cr, x_cols[c]);
-                    info[r * m + c] = s;
-                    info[c * m + r] = s;
-                }
-            }
-            return invert_spd_into(
-                &sc.info[..m * m],
-                m,
-                &mut sc.chol_l[..m * m],
-                &mut sc.inv[..m * m],
-                &mut sc.chol_y[..m],
-            );
+        match apply_logistic_step(&mut sc.beta[..m], step, max_step, check_sep, firth) {
+            StepOutcome::Abort => return false,
+            StepOutcome::Continue => {}
+            StepOutcome::Converged => return refresh_fisher_dynamic(x_cols, n, m, sc),
         }
     }
     false

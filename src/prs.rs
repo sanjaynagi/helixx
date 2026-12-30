@@ -280,26 +280,9 @@ pub fn prs_ridge(
         }
         gwas::solve_spd(&a, &rhs_primal, n_variants).ok_or("ridge primal system failed Cholesky")?
     } else {
-        // Woodbury dual: cache-blocked 32x32 transpose to `(n_samples, n_variants)`
+        // Woodbury dual: transpose to `(n_samples, n_variants)` via NEON/cache-blocked helper
         // so `symmetric_gram` builds `X^T X` with sequential loads.
-        const TILE: usize = 32;
-        let mut xt = vec![0.0f64; n_samples * n_variants];
-        let mut v0 = 0usize;
-        while v0 < n_variants {
-            let v1 = (v0 + TILE).min(n_variants);
-            let mut s0 = 0usize;
-            while s0 < n_samples {
-                let s1 = (s0 + TILE).min(n_samples);
-                for v in v0..v1 {
-                    let row = &x[v * n_samples..];
-                    for s in s0..s1 {
-                        xt[s * n_variants + v] = row[s];
-                    }
-                }
-                s0 = s1;
-            }
-            v0 = v1;
-        }
+        let xt = crate::rare::transpose_blocked(&x, n_variants, n_samples);
         let mut k = symmetric_gram(&xt, n_samples, n_variants, 1.0);
         for i in 0..n_samples {
             k[i * n_samples + i] += lambda;

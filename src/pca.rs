@@ -1175,7 +1175,7 @@ fn apply_qt_wy_4x8(
     }
 }
 
-fn tqli_evals_only(d: &mut [f64], e: &mut [f64]) {
+fn tqli(d: &mut [f64], e: &mut [f64], mut rotate: impl FnMut(usize, f64, f64)) {
     let m = d.len();
     if m <= 1 {
         return;
@@ -1221,6 +1221,7 @@ fn tqli_evals_only(d: &mut [f64], e: &mut [f64]) {
                 p = s * r;
                 d[i + 1] = g + p;
                 g = c * r - b;
+                rotate(i, c, s);
             }
             if !i_hit {
                 d[l] -= p;
@@ -1231,65 +1232,24 @@ fn tqli_evals_only(d: &mut [f64], e: &mut [f64]) {
     }
 }
 
+#[inline]
+fn tqli_evals_only(d: &mut [f64], e: &mut [f64]) {
+    tqli(d, e, |_, _, _| {});
+}
+
+#[inline]
 fn tqli_fast(d: &mut [f64], e: &mut [f64], zt: &mut [f64], m: usize) {
-    for l in 0..m {
-        let mut iter = 0usize;
-        loop {
-            let mut mm = l;
-            while mm < m - 1 {
-                let dd = d[mm].abs() + d[mm + 1].abs();
-                if e[mm].abs() <= f64::EPSILON * dd {
-                    break;
-                }
-                mm += 1;
-            }
-            if mm == l {
-                break;
-            }
-            iter += 1;
-            if iter > 60 {
-                break;
-            }
-            let mut g = (d[l + 1] - d[l]) / (2.0 * e[l]);
-            let mut r = pythag(g, 1.0);
-            g = d[mm] - d[l] + e[l] / (g + r.copysign(g));
-            let (mut s, mut c, mut p) = (1.0f64, 1.0f64, 0.0f64);
-            let mut i_hit = false;
-            for i in (l..mm).rev() {
-                let f = s * e[i];
-                let b = c * e[i];
-                let (c1, s1, r1) = givens(f, g);
-                e[i + 1] = r1;
-                if r1 == 0.0 {
-                    d[i + 1] -= p;
-                    e[mm] = 0.0;
-                    i_hit = true;
-                    break;
-                }
-                c = c1;
-                s = s1;
-                g = d[i + 1] - p;
-                r = (d[i] - g) * s + 2.0 * c * b;
-                p = s * r;
-                d[i + 1] = g + p;
-                g = c * r - b;
-                let (left, right) = zt.split_at_mut((i + 1) * m);
-                let col_i = &mut left[i * m..(i + 1) * m];
-                let col_i1 = &mut right[..m];
-                for (a, b) in col_i.iter_mut().zip(col_i1.iter_mut()) {
-                    let av = *a;
-                    let bv = *b;
-                    *b = s * av + c * bv;
-                    *a = c * av - s * bv;
-                }
-            }
-            if !i_hit {
-                d[l] -= p;
-                e[l] = g;
-                e[mm] = 0.0;
-            }
+    tqli(d, e, |i, c, s| {
+        let (left, right) = zt.split_at_mut((i + 1) * m);
+        let col_i = &mut left[i * m..(i + 1) * m];
+        let col_i1 = &mut right[..m];
+        for (a, b) in col_i.iter_mut().zip(col_i1.iter_mut()) {
+            let av = *a;
+            let bv = *b;
+            *b = s * av + c * bv;
+            *a = c * av - s * bv;
         }
-    }
+    });
 }
 
 /// `C[m x n] = A[m x k] * B[k x n]` (`4x8` register-tiled, `KC = 64` blocked).

@@ -21,6 +21,19 @@ pub struct SetTestResult {
     pub p_value: f64,
 }
 
+impl SetTestResult {
+    #[inline]
+    fn undefined(n_variants: usize) -> Self {
+        Self {
+            n_variants,
+            stat: f64::NAN,
+            beta: f64::NAN,
+            se: f64::NAN,
+            p_value: f64::NAN,
+        }
+    }
+}
+
 /// Combined omnibus summary for a single gene/feature window.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GeneTestResult {
@@ -190,7 +203,7 @@ fn weighted_chi2_pvalue_from_gram(q: f64, gram: &mut [f64], d: usize) -> f64 {
 ///
 /// Uses NEON `4x8` / `4x4` `vzip1q_f64` + `vzip2q_f64` micro-tiles on `aarch64`
 /// (discovered with `ideavolve`, task `rare_transpose_blocked`, 4.58x holdout).
-fn transpose_blocked(src: &[f64], n_rows: usize, n_cols: usize) -> Vec<f64> {
+pub(crate) fn transpose_blocked(src: &[f64], n_rows: usize, n_cols: usize) -> Vec<f64> {
     let len = n_rows
         .checked_mul(n_cols)
         .expect("matrix dimensions overflow");
@@ -946,6 +959,77 @@ fn project_y(y: &[f64], q_cols: &[Vec<f64>]) -> (Vec<f64>, f64) {
     (yp, ss)
 }
 
+fn burden_from_z(
+    z: &[f64],
+    kept: usize,
+    n_samples: usize,
+    y_perp: &[f64],
+    y_ss: f64,
+    df: f64,
+) -> SetTestResult {
+    let mut burden_col = vec![0.0f64; n_samples];
+    for row in z.chunks_exact(n_samples) {
+        for (b, &x) in burden_col.iter_mut().zip(row) {
+            *b += x;
+        }
+    }
+    let b_ss = dot_f64(&burden_col, &burden_col);
+    if b_ss <= 1e-12 {
+        return SetTestResult::undefined(kept);
+    }
+    let bty = dot_f64(&burden_col, y_perp);
+    let beta = bty / b_ss;
+    let rss = (y_ss - beta * bty).max(0.0);
+    let se = (rss / (df * b_ss)).sqrt();
+    let (tstat, pval) = if se > 0.0 {
+        let t = beta / se;
+        (t, gwas::t_pvalue_two_sided(t, df))
+    } else if beta == 0.0 {
+        (f64::NAN, f64::NAN)
+    } else {
+        (f64::INFINITY * beta.signum(), 0.0)
+    };
+    SetTestResult {
+        n_variants: kept,
+        stat: tstat,
+        beta,
+        se,
+        p_value: pval,
+    }
+}
+
+fn skat_from_z(
+    z: &[f64],
+    kept: usize,
+    n_samples: usize,
+    y_perp: &[f64],
+    sigma2: f64,
+) -> SetTestResult {
+    if sigma2 <= 0.0 {
+        return SetTestResult {
+            n_variants: kept,
+            stat: 0.0,
+            beta: f64::NAN,
+            se: f64::NAN,
+            p_value: f64::NAN,
+        };
+    }
+    let mut score_sq = 0.0f64;
+    for row in z.chunks_exact(n_samples) {
+        let s = dot_f64(row, y_perp);
+        score_sq += s * s;
+    }
+    let q_stat = score_sq / sigma2;
+    let pval = weighted_chi2_pvalue_from_z(q_stat, z, kept, n_samples);
+    SetTestResult {
+        n_variants: kept,
+        stat: q_stat,
+        beta: f64::NAN,
+        se: f64::NAN,
+        p_value: pval,
+    }
+}
+
 /// Weighted rare-variant **Burden** test (`S_i = sum_j w_j * g_ij`) adjusted for covariates
 /// via exact FWL regression (defaults to `Beta(1, 25)` weights when `weights` is `None`).
 #[allow(clippy::too_many_arguments)]
@@ -969,51 +1053,17 @@ pub fn burden_test(
     }
     let (z, kept) = build_rare_z(dosages, n_variants, n_samples, &q_cols, weights, maf_max)?;
     if kept == 0 {
-        return Ok(SetTestResult {
-            n_variants: 0,
-            stat: f64::NAN,
-            beta: f64::NAN,
-            se: f64::NAN,
-            p_value: f64::NAN,
-        });
-    }
-    let mut burden_col = vec![0.0f64; n_samples];
-    for row in z.chunks_exact(n_samples) {
-        for (b, &x) in burden_col.iter_mut().zip(row) {
-            *b += x;
-        }
+        return Ok(SetTestResult::undefined(0));
     }
     let (y_perp, y_ss) = project_y(y, &q_cols);
-    let b_ss = dot_f64(&burden_col, &burden_col);
-    if b_ss <= 1e-12 {
-        return Ok(SetTestResult {
-            n_variants: kept,
-            stat: f64::NAN,
-            beta: f64::NAN,
-            se: f64::NAN,
-            p_value: f64::NAN,
-        });
-    }
-    let df = (n_samples - rank - 1) as f64;
-    let bty = dot_f64(&burden_col, &y_perp);
-    let beta = bty / b_ss;
-    let rss = (y_ss - beta * bty).max(0.0);
-    let se = (rss / (df * b_ss)).sqrt();
-    let (tstat, pval) = if se > 0.0 {
-        let t = beta / se;
-        (t, gwas::t_pvalue_two_sided(t, df))
-    } else if beta == 0.0 {
-        (f64::NAN, f64::NAN)
-    } else {
-        (f64::INFINITY * beta.signum(), 0.0)
-    };
-    Ok(SetTestResult {
-        n_variants: kept,
-        stat: tstat,
-        beta,
-        se,
-        p_value: pval,
-    })
+    Ok(burden_from_z(
+        &z,
+        kept,
+        n_samples,
+        &y_perp,
+        y_ss,
+        (n_samples - rank - 1) as f64,
+    ))
 }
 
 /// **SKAT** continuous-trait variance-component score test (Wu et al. 2011, *AJHG*).
@@ -1042,39 +1092,11 @@ pub fn skat_test(
     }
     let (z, kept) = build_rare_z(dosages, n_variants, n_samples, &q_cols, weights, maf_max)?;
     if kept == 0 {
-        return Ok(SetTestResult {
-            n_variants: 0,
-            stat: f64::NAN,
-            beta: f64::NAN,
-            se: f64::NAN,
-            p_value: f64::NAN,
-        });
+        return Ok(SetTestResult::undefined(0));
     }
     let (y_perp, y_ss) = project_y(y, &q_cols);
     let sigma2 = y_ss / (n_samples - rank) as f64;
-    if sigma2 <= 0.0 {
-        return Ok(SetTestResult {
-            n_variants: kept,
-            stat: 0.0,
-            beta: f64::NAN,
-            se: f64::NAN,
-            p_value: f64::NAN,
-        });
-    }
-    let mut score_sq = 0.0f64;
-    for row in z.chunks_exact(n_samples) {
-        let s = dot_f64(row, &y_perp);
-        score_sq += s * s;
-    }
-    let q_stat = score_sq / sigma2;
-    let pval = weighted_chi2_pvalue_from_z(q_stat, &z, kept, n_samples);
-    Ok(SetTestResult {
-        n_variants: kept,
-        stat: q_stat,
-        beta: f64::NAN,
-        se: f64::NAN,
-        p_value: pval,
-    })
+    Ok(skat_from_z(&z, kept, n_samples, &y_perp, sigma2))
 }
 
 /// Run Burden, SKAT, and ACAT omnibus tests for every GFF3/GTF [`Feature`] on `contig`.
@@ -1127,68 +1149,8 @@ pub fn scan_genes(
         if kept == 0 {
             return Ok(None);
         }
-        // Burden from shared `z`
-        let mut burden_col = vec![0.0f64; n_samples];
-        for row in z.chunks_exact(n_samples) {
-            for (b, &x) in burden_col.iter_mut().zip(row) {
-                *b += x;
-            }
-        }
-        let b_ss = dot_f64(&burden_col, &burden_col);
-        let burden = if b_ss <= 1e-12 {
-            SetTestResult {
-                n_variants: kept,
-                stat: f64::NAN,
-                beta: f64::NAN,
-                se: f64::NAN,
-                p_value: f64::NAN,
-            }
-        } else {
-            let bty = dot_f64(&burden_col, &y_perp);
-            let beta = bty / b_ss;
-            let rss = (y_ss - beta * bty).max(0.0);
-            let se = (rss / (df_burden * b_ss)).sqrt();
-            let (tstat, pval) = if se > 0.0 {
-                let t = beta / se;
-                (t, gwas::t_pvalue_two_sided(t, df_burden))
-            } else if beta == 0.0 {
-                (f64::NAN, f64::NAN)
-            } else {
-                (f64::INFINITY * beta.signum(), 0.0)
-            };
-            SetTestResult {
-                n_variants: kept,
-                stat: tstat,
-                beta,
-                se,
-                p_value: pval,
-            }
-        };
-        // SKAT from shared `z` via Satterthwaite/trace-moment chi-squared approximation.
-        let skat = if sigma2_skat <= 0.0 {
-            SetTestResult {
-                n_variants: kept,
-                stat: 0.0,
-                beta: f64::NAN,
-                se: f64::NAN,
-                p_value: f64::NAN,
-            }
-        } else {
-            let mut score_sq = 0.0f64;
-            for row in z.chunks_exact(n_samples) {
-                let sc = dot_f64(row, &y_perp);
-                score_sq += sc * sc;
-            }
-            let q_stat = score_sq / sigma2_skat;
-            let pval = weighted_chi2_pvalue_from_z(q_stat, &z, kept, n_samples);
-            SetTestResult {
-                n_variants: kept,
-                stat: q_stat,
-                beta: f64::NAN,
-                se: f64::NAN,
-                p_value: pval,
-            }
-        };
+        let burden = burden_from_z(&z, kept, n_samples, &y_perp, y_ss, df_burden);
+        let skat = skat_from_z(&z, kept, n_samples, &y_perp, sigma2_skat);
         let acat_p = acat_combine(&[burden.p_value, skat.p_value], None)?;
         let gene_id = feat
             .gene_name()

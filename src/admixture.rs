@@ -584,7 +584,59 @@ pub struct AdmixtureSummary {
     pub jackknife_values: Vec<f64>,
 }
 
+fn ratio_summary(
+    num: &[f64],
+    den: &[f64],
+    blen: usize,
+    paired_finite: bool,
+) -> Result<AdmixtureSummary> {
+    let n_blocks = num.len() / blen;
+    if n_blocks < 2 {
+        return Err("need at least two full blocks for jackknife".into());
+    }
+    let sum_pair = |ns: &[f64], ds: &[f64]| -> (f64, f64) {
+        if paired_finite {
+            let (mut sn, mut sd) = (0.0f64, 0.0f64);
+            for (&ni, &di) in ns.iter().zip(ds) {
+                if ni.is_finite() && di.is_finite() {
+                    sn += ni;
+                    sd += di;
+                }
+            }
+            (sn, sd)
+        } else {
+            (
+                ns.iter().filter(|v| !v.is_nan()).sum(),
+                ds.iter().filter(|v| !v.is_nan()).sum(),
+            )
+        }
+    };
+    let (n_total, d_total) = sum_pair(num, den);
+    let overall = n_total / d_total;
+    let mut n_bsum = Vec::with_capacity(n_blocks);
+    let mut d_bsum = Vec::with_capacity(n_blocks);
+    let mut vb = Vec::with_capacity(n_blocks);
+    for blk in 0..n_blocks {
+        let s = blk * blen;
+        let (sn, sd) = sum_pair(&num[s..s + blen], &den[s..s + blen]);
+        n_bsum.push(sn);
+        d_bsum.push(sd);
+        vb.push(sn / sd);
+    }
+    let jk = sfs::block_jackknife_ratio(&n_bsum, &d_bsum)?;
+    Ok(AdmixtureSummary {
+        estimate: overall,
+        standard_error: jk.standard_error,
+        z_score: overall / jk.standard_error,
+        block_values: vb,
+        jackknife_values: jk.values,
+    })
+}
+
 /// Block-jackknifed average Patterson `f3(C; A, B)` matching `scikit-allel.average_patterson_f3`.
+///
+/// When `normed` is `true`, computes `sum(t) / sum(b)` using ratio block jackknife.
+/// Otherwise computes the mean per-site `t`.
 pub fn average_patterson_f3(
     acc: &[Counts],
     aca: &[Counts],
@@ -596,70 +648,36 @@ pub fn average_patterson_f3(
         return Err("block length must be positive".into());
     }
     let (t, b) = patterson_f3(acc, aca, acb)?;
+    if normed {
+        return ratio_summary(&t, &b, blen, true);
+    }
     let n_blocks = t.len() / blen;
     if n_blocks < 2 {
         return Err("need at least two full blocks for jackknife".into());
     }
-    if normed {
-        let mut t_total = 0.0f64;
-        let mut b_total = 0.0f64;
-        for (&ti, &bi) in t.iter().zip(&b) {
-            if ti.is_finite() && bi.is_finite() {
-                t_total += ti;
-                b_total += bi;
+    let valid: Vec<f64> = t.iter().copied().filter(|v| !v.is_nan()).collect();
+    let overall = valid.iter().sum::<f64>() / valid.len() as f64;
+    let mut vb = Vec::with_capacity(n_blocks);
+    for blk in 0..n_blocks {
+        let s = blk * blen;
+        let mut sum = 0.0f64;
+        let mut cnt = 0usize;
+        for &v in &t[s..s + blen] {
+            if !v.is_nan() {
+                sum += v;
+                cnt += 1;
             }
         }
-        let overall = t_total / b_total;
-        let mut t_bsum = Vec::with_capacity(n_blocks);
-        let mut b_bsum = Vec::with_capacity(n_blocks);
-        let mut vb = Vec::with_capacity(n_blocks);
-        for blk in 0..n_blocks {
-            let s = blk * blen;
-            let mut st = 0.0f64;
-            let mut sb = 0.0f64;
-            for (&ti, &bi) in t[s..s + blen].iter().zip(&b[s..s + blen]) {
-                if ti.is_finite() && bi.is_finite() {
-                    st += ti;
-                    sb += bi;
-                }
-            }
-            t_bsum.push(st);
-            b_bsum.push(sb);
-            vb.push(st / sb);
-        }
-        let jk = sfs::block_jackknife_ratio(&t_bsum, &b_bsum)?;
-        Ok(AdmixtureSummary {
-            estimate: overall,
-            standard_error: jk.standard_error,
-            z_score: overall / jk.standard_error,
-            block_values: vb,
-            jackknife_values: jk.values,
-        })
-    } else {
-        let valid: Vec<f64> = t.iter().copied().filter(|v| !v.is_nan()).collect();
-        let overall = valid.iter().sum::<f64>() / valid.len() as f64;
-        let mut vb = Vec::with_capacity(n_blocks);
-        for blk in 0..n_blocks {
-            let s = blk * blen;
-            let mut sum = 0.0f64;
-            let mut cnt = 0usize;
-            for &v in &t[s..s + blen] {
-                if !v.is_nan() {
-                    sum += v;
-                    cnt += 1;
-                }
-            }
-            vb.push(sum / cnt as f64);
-        }
-        let jk = sfs::block_jackknife(&vb)?;
-        Ok(AdmixtureSummary {
-            estimate: overall,
-            standard_error: jk.standard_error,
-            z_score: overall / jk.standard_error,
-            block_values: vb,
-            jackknife_values: jk.values,
-        })
+        vb.push(sum / cnt as f64);
     }
+    let jk = sfs::block_jackknife(&vb)?;
+    Ok(AdmixtureSummary {
+        estimate: overall,
+        standard_error: jk.standard_error,
+        z_score: overall / jk.standard_error,
+        block_values: vb,
+        jackknife_values: jk.values,
+    })
 }
 
 /// Block-jackknifed average Patterson `D(A, B; C, D)` matching `scikit-allel.average_patterson_d`.
@@ -674,32 +692,7 @@ pub fn average_patterson_d(
         return Err("block length must be positive".into());
     }
     let (num, den) = patterson_d(aca, acb, acc, acd)?;
-    let n_blocks = num.len() / blen;
-    if n_blocks < 2 {
-        return Err("need at least two full blocks for jackknife".into());
-    }
-    let num_total: f64 = num.iter().filter(|v| !v.is_nan()).sum();
-    let den_total: f64 = den.iter().filter(|v| !v.is_nan()).sum();
-    let overall = num_total / den_total;
-    let mut n_bsum = Vec::with_capacity(n_blocks);
-    let mut d_bsum = Vec::with_capacity(n_blocks);
-    let mut vb = Vec::with_capacity(n_blocks);
-    for blk in 0..n_blocks {
-        let s = blk * blen;
-        let sn: f64 = num[s..s + blen].iter().filter(|v| !v.is_nan()).sum();
-        let sd: f64 = den[s..s + blen].iter().filter(|v| !v.is_nan()).sum();
-        n_bsum.push(sn);
-        d_bsum.push(sd);
-        vb.push(sn / sd);
-    }
-    let jk = sfs::block_jackknife_ratio(&n_bsum, &d_bsum)?;
-    Ok(AdmixtureSummary {
-        estimate: overall,
-        standard_error: jk.standard_error,
-        z_score: overall / jk.standard_error,
-        block_values: vb,
-        jackknife_values: jk.values,
-    })
+    ratio_summary(&num, &den, blen, false)
 }
 
 /// Patterson et al. (2012) `f4-ratio` ancestry proportion estimator:

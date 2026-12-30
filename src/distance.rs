@@ -1735,6 +1735,41 @@ pub fn king_kinship(dosages: &[i8], n_variants: usize, n_samples: usize) -> Resu
         let a2 = &hom2[i * nb..(i + 1) * nb];
         let ci = complete[i];
         let hi_i = het_counts[i];
+        let eval_pair = |jj: usize| -> f64 {
+            let b0 = &hom0[jj * nb..(jj + 1) * nb];
+            let b1 = &het[jj * nb..(jj + 1) * nb];
+            let b2 = &hom2[jj * nb..(jj + 1) * nb];
+            let (hi, hj, hb, oh) = if ci && complete[jj] {
+                #[cfg(target_arch = "x86_64")]
+                let (hb, oh) = if use_avx2 {
+                    // SAFETY: runtime-verified `avx2` + `popcnt` above.
+                    unsafe { king_complete_soa_avx2(a0, a1, a2, b0, b1, b2) }
+                } else if use_popcnt {
+                    // SAFETY: runtime-verified `popcnt` above.
+                    unsafe { king_complete_soa_popcnt(a0, a1, a2, b0, b1, b2) }
+                } else {
+                    king_complete_soa_scalar(a0, a1, a2, b0, b1, b2)
+                };
+                #[cfg(target_arch = "aarch64")]
+                // SAFETY: NEON is always available on `aarch64`.
+                let (hb, oh) = unsafe { king_complete_soa_neon(a0, a1, a2, b0, b1, b2) };
+                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+                let (hb, oh) = king_complete_soa_scalar(a0, a1, a2, b0, b1, b2);
+                (hi_i, het_counts[jj], hb, oh)
+            } else {
+                #[cfg(target_arch = "x86_64")]
+                let r = if use_popcnt {
+                    // SAFETY: runtime-verified `popcnt` above.
+                    unsafe { king_missing_soa_popcnt(a0, a1, a2, b0, b1, b2) }
+                } else {
+                    king_missing_soa_scalar(a0, a1, a2, b0, b1, b2)
+                };
+                #[cfg(not(target_arch = "x86_64"))]
+                let r = king_missing_soa_scalar(a0, a1, a2, b0, b1, b2);
+                r
+            };
+            finalize(hi, hj, hb, oh)
+        };
         let mut row = Vec::with_capacity(n_samples - 1 - i);
         let mut j = i + 1;
         while j + 4 <= n_samples {
@@ -1791,76 +1826,12 @@ pub fn king_kinship(dosages: &[i8], n_variants: usize, n_samples: usize) -> Resu
                 continue;
             }
             for jj in j..j + 4 {
-                let b0 = &hom0[jj * nb..(jj + 1) * nb];
-                let b1 = &het[jj * nb..(jj + 1) * nb];
-                let b2 = &hom2[jj * nb..(jj + 1) * nb];
-                let (hi, hj, hb, oh) = if ci && complete[jj] {
-                    #[cfg(target_arch = "x86_64")]
-                    let (hb, oh) = if use_avx2 {
-                        // SAFETY: runtime-verified `avx2` + `popcnt` above.
-                        unsafe { king_complete_soa_avx2(a0, a1, a2, b0, b1, b2) }
-                    } else if use_popcnt {
-                        // SAFETY: runtime-verified `popcnt` above.
-                        unsafe { king_complete_soa_popcnt(a0, a1, a2, b0, b1, b2) }
-                    } else {
-                        king_complete_soa_scalar(a0, a1, a2, b0, b1, b2)
-                    };
-                    #[cfg(target_arch = "aarch64")]
-                    // SAFETY: NEON is always available on `aarch64`.
-                    let (hb, oh) = unsafe { king_complete_soa_neon(a0, a1, a2, b0, b1, b2) };
-                    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-                    let (hb, oh) = king_complete_soa_scalar(a0, a1, a2, b0, b1, b2);
-                    (hi_i, het_counts[jj], hb, oh)
-                } else {
-                    #[cfg(target_arch = "x86_64")]
-                    let r = if use_popcnt {
-                        // SAFETY: runtime-verified `popcnt` above.
-                        unsafe { king_missing_soa_popcnt(a0, a1, a2, b0, b1, b2) }
-                    } else {
-                        king_missing_soa_scalar(a0, a1, a2, b0, b1, b2)
-                    };
-                    #[cfg(not(target_arch = "x86_64"))]
-                    let r = king_missing_soa_scalar(a0, a1, a2, b0, b1, b2);
-                    r
-                };
-                row.push(finalize(hi, hj, hb, oh));
+                row.push(eval_pair(jj));
             }
             j += 4;
         }
         while j < n_samples {
-            let b0 = &hom0[j * nb..(j + 1) * nb];
-            let b1 = &het[j * nb..(j + 1) * nb];
-            let b2 = &hom2[j * nb..(j + 1) * nb];
-            let (hi, hj, hb, oh) = if ci && complete[j] {
-                #[cfg(target_arch = "x86_64")]
-                let (hb, oh) = if use_avx2 {
-                    // SAFETY: runtime-verified `avx2` + `popcnt` above.
-                    unsafe { king_complete_soa_avx2(a0, a1, a2, b0, b1, b2) }
-                } else if use_popcnt {
-                    // SAFETY: runtime-verified `popcnt` above.
-                    unsafe { king_complete_soa_popcnt(a0, a1, a2, b0, b1, b2) }
-                } else {
-                    king_complete_soa_scalar(a0, a1, a2, b0, b1, b2)
-                };
-                #[cfg(target_arch = "aarch64")]
-                // SAFETY: NEON is always available on `aarch64`.
-                let (hb, oh) = unsafe { king_complete_soa_neon(a0, a1, a2, b0, b1, b2) };
-                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-                let (hb, oh) = king_complete_soa_scalar(a0, a1, a2, b0, b1, b2);
-                (hi_i, het_counts[j], hb, oh)
-            } else {
-                #[cfg(target_arch = "x86_64")]
-                let r = if use_popcnt {
-                    // SAFETY: runtime-verified `popcnt` above.
-                    unsafe { king_missing_soa_popcnt(a0, a1, a2, b0, b1, b2) }
-                } else {
-                    king_missing_soa_scalar(a0, a1, a2, b0, b1, b2)
-                };
-                #[cfg(not(target_arch = "x86_64"))]
-                let r = king_missing_soa_scalar(a0, a1, a2, b0, b1, b2);
-                r
-            };
-            row.push(finalize(hi, hj, hb, oh));
+            row.push(eval_pair(j));
             j += 1;
         }
         pb.inc((n_samples - 1 - i) as u64);
