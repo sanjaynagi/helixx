@@ -1,6 +1,14 @@
 //! Site frequency spectra, Watterson's theta, Tajima's D, and block jackknife.
 use crate::{Callable, Counts, Result};
 
+fn alloc_zero_u64(len: usize) -> Result<Vec<u64>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| "sfs allocation overflow or out of memory")?;
+    out.resize(len, 0);
+    Ok(out)
+}
+
 /// Unfolded site frequency spectrum from derived allele counts.
 /// Entry `k` is the number of sites with `k` derived alleles.
 pub fn sfs(dac: &[u64], n: Option<usize>) -> Result<Vec<u64>> {
@@ -8,7 +16,8 @@ pub fn sfs(dac: &[u64], n: Option<usize>) -> Result<Vec<u64>> {
         Some(n) => n,
         None => dac.iter().copied().max().unwrap_or(0) as usize,
     };
-    let mut out = vec![0u64; n + 1];
+    let len = n.checked_add(1).ok_or("sfs bin count overflow")?;
+    let mut out = alloc_zero_u64(len)?;
     for &d in dac {
         let k = usize::try_from(d).map_err(|_| "derived allele count overflow")?;
         if k > n {
@@ -30,7 +39,10 @@ pub fn sfs_folded(ac: &[[u64; 2]], n: Option<usize>) -> Result<Vec<u64>> {
             .max()
             .unwrap_or(0) as usize,
     };
-    let mut out = vec![0u64; n / 2 + 1];
+    let len = (n / 2)
+        .checked_add(1)
+        .ok_or("folded sfs bin count overflow")?;
+    let mut out = alloc_zero_u64(len)?;
     for &[r, a] in ac {
         if r.saturating_add(a) > n as u64 {
             return Err("allele count sum exceeds n".into());
@@ -412,9 +424,16 @@ pub fn joint_sfs_folded(
             .max()
             .unwrap_or(0) as usize,
     };
-    let rows = n1 / 2 + 1;
-    let cols = n2 / 2 + 1;
-    let mut out = vec![0u64; rows * cols];
+    let rows = (n1 / 2)
+        .checked_add(1)
+        .ok_or("joint_sfs_folded row count overflow")?;
+    let cols = (n2 / 2)
+        .checked_add(1)
+        .ok_or("joint_sfs_folded column count overflow")?;
+    let len = rows
+        .checked_mul(cols)
+        .ok_or("joint_sfs_folded output size overflow")?;
+    let mut out = alloc_zero_u64(len)?;
     for (&[r1, a1], &[r2, a2]) in ac1.iter().zip(ac2) {
         if r1.saturating_add(a1) > n1 as u64 || r2.saturating_add(a2) > n2 as u64 {
             return Err("allele count sum exceeds n".into());
@@ -479,33 +498,9 @@ pub fn joint_sfs_folded_scaled(
 }
 
 /// Helper computing harmonic sums `(a_n, b_n)` up to `k = 1..=n-1`.
-///
-/// Uses an Euler-Maclaurin asymptotic expansion for `n >= 65` (discovered with
-/// `ideavolve`, task `sfs_fay_wu_h`, 1.51x holdout).
 #[inline]
 pub(crate) fn harmonic_ab(n: usize) -> (f64, f64) {
-    if n < 65 {
-        let mut a = 0.0f64;
-        let mut b = 0.0f64;
-        for k in 1..n {
-            let inv = 1.0 / (k as f64);
-            a += inv;
-            b += inv * inv;
-        }
-        return (a, b);
-    }
-    let x = (n - 1) as f64;
-    let inv = 1.0 / x;
-    let inv2 = inv * inv;
-    let inv3 = inv2 * inv;
-    let inv4 = inv2 * inv2;
-    let inv5 = inv4 * inv;
-    let inv6 = inv3 * inv3;
-    let inv7 = inv6 * inv;
-    let a =
-        x.ln() + 0.577_215_664_901_532_9 + 0.5 * inv - inv2 / 12.0 + inv4 / 120.0 - inv6 / 252.0;
-    let b = 1.644_934_066_848_226_4 - inv + 0.5 * inv2 - inv3 / 6.0 + inv5 / 30.0 - inv7 / 42.0;
-    (a, b)
+    harmonic_sums(n as u64)
 }
 
 /// Fay & Wu's `H` (2000) and Zeng et al. (2006) normalized `H` from unfolded derived allele counts.

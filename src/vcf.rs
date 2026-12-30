@@ -1277,6 +1277,7 @@ impl VcfDataset {
                 let mut site_het = 0u64;
                 let mut site_hr = 0u64;
                 let mut site_ha = 0u64;
+                let mut site_diploid = true;
                 let mut rest = sample_cols;
                 let mut s_idx = 0usize;
                 while s_idx < n_all {
@@ -1291,7 +1292,12 @@ impl VcfDataset {
                         let mut first = None;
                         let mut het = false;
                         let mut missing = false;
+                        let mut eff_ploidy = 0usize;
                         for &a in &call_buf {
+                            if a == -2 {
+                                continue;
+                            }
+                            eff_ploidy += 1;
                             if a < 0 {
                                 missing = true;
                             } else {
@@ -1306,6 +1312,9 @@ impl VcfDataset {
                         if missing || first.is_none() {
                             acc.samples.n_missing[out_s] += 1;
                         } else {
+                            if eff_ploidy != 2 {
+                                site_diploid = false;
+                            }
                             acc.samples.n_called[out_s] += 1;
                             site_called += 1;
                             if het {
@@ -1333,6 +1342,7 @@ impl VcfDataset {
                     site_het,
                     site_hr,
                     site_ha,
+                    site_diploid,
                 );
                 n_records += 1;
                 Ok(())

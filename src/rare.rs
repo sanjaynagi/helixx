@@ -1164,7 +1164,7 @@ pub fn scan_genes(
                 p_value: pval,
             }
         };
-        // SKAT from shared `z` (eigenvalues-only solver skips all eigenvector work!)
+        // SKAT from shared `z` via Satterthwaite/trace-moment chi-squared approximation.
         let skat = if sigma2_skat <= 0.0 {
             SetTestResult {
                 n_variants: kept,

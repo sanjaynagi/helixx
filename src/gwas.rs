@@ -1817,7 +1817,7 @@ pub fn gwas_logistic(
             };
             nc_s[lv] = called;
             af_s[lv] = af_v;
-            if (called as usize) <= base_cols.len() + 1 || min_g == max_g {
+            if (called as usize) < 2 || min_g == max_g {
                 continue;
             }
 
@@ -1841,6 +1841,9 @@ pub fn gwas_logistic(
             };
 
             let (ok, used_firth, m) = if called as usize == n_samples {
+                if (called as usize) <= base_cols.len() + 1 {
+                    continue;
+                }
                 sc.g_col.resize(n_samples, 0.0);
                 for (dst, &g) in sc.g_col.iter_mut().zip(row) {
                     *dst = f64::from(g);
@@ -1869,6 +1872,9 @@ pub fn gwas_logistic(
                         .filter_map(|(i, &g)| (g >= 0).then_some(i)),
                 );
                 let mut cols = orthonormalize_subset(covars, n_cov, &sc.keep);
+                if sc.keep.len() <= cols.len() + 1 {
+                    continue;
+                }
                 let sq_k = (sc.keep.len() as f64).sqrt();
                 for col in &mut cols {
                     for x in col.iter_mut() {

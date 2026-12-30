@@ -812,11 +812,37 @@ pub(crate) fn sym_gram_row_panel_accum(
     }
 }
 
+/// Deterministic Knuth/PCG-style LCG step (`6364136223846793005 * s + 1442695040888963407`).
+#[inline]
+pub(crate) fn lcg_next_u64(state: &mut u64) -> u64 {
+    *state = state
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(1442695040888963407);
+    *state
+}
+
+/// Deterministic uniform float in `[0, 1)` derived from the top 53 bits of [`lcg_next_u64`].
+#[inline]
+pub(crate) fn lcg_next_uniform(state: &mut u64) -> f64 {
+    ((lcg_next_u64(state) >> 11) as f64) / ((1u64 << 53) as f64)
+}
+
 /// Symmetric Gram matrix `W * W^T` (`n_rows x n_rows`, scaled by `scale`) for row-major
 /// `W` of shape `(n_rows, n_cols)`, using BLIS `6x6` NEON outer-product panels on `aarch64`,
 /// runtime-dispatched AVX-512F / AVX2+FMA on `x86_64`, and optional `rayon`.
 pub(crate) fn symmetric_gram(w: &[f64], n_rows: usize, n_cols: usize, scale: f64) -> Vec<f64> {
-    let mut out = vec![0.0f64; n_rows * n_rows];
+    let n_out = n_rows
+        .checked_mul(n_rows)
+        .expect("symmetric_gram output size overflow");
+    let expected_w = n_rows
+        .checked_mul(n_cols)
+        .expect("symmetric_gram input size overflow");
+    assert!(
+        w.len() >= expected_w,
+        "symmetric_gram input too short: got {}, expected at least {expected_w}",
+        w.len()
+    );
+    let mut out = vec![0.0f64; n_out];
     if n_rows == 0 || n_cols == 0 {
         return out;
     }

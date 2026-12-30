@@ -642,7 +642,18 @@ impl PlinkDataset {
                 first_base(&self.allele2[idx]),
                 first_base(&self.allele1[idx]),
             );
-            acc.push_site(self.positions[idx], 2, rb, ab, ac, called, het, hr, ha);
+            acc.push_site(
+                self.positions[idx],
+                2,
+                rb,
+                ab,
+                ac,
+                called,
+                het,
+                hr,
+                ha,
+                true,
+            );
             Ok(())
         })?;
 

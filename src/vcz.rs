@@ -307,6 +307,8 @@ fn validate_vlen_alleles(
                     return Err("duplicate or missing reference allele".into());
                 }
                 s.alleles = 2;
+                s.ref_b = raw[cursor + 4];
+                s.alt_b = raw[cursor + 9];
                 cursor += 10;
                 row_idx += 1;
                 continue;
@@ -327,6 +329,8 @@ fn validate_vlen_alleles(
                     return Err("duplicate or missing reference allele".into());
                 }
                 s.alleles = 2;
+                s.ref_b = raw[cursor + 4];
+                s.alt_b = raw[cursor + 9];
                 cursor += 18;
                 row_idx += 1;
                 continue;
@@ -344,6 +348,8 @@ fn validate_vlen_alleles(
                     return Err("duplicate or non-trailing empty allele".into());
                 }
                 s.alleles = 3;
+                s.ref_b = raw[cursor + 4];
+                s.alt_b = raw[cursor + 9];
                 cursor += 19;
                 row_idx += 1;
                 continue;
@@ -367,6 +373,11 @@ fn validate_vlen_alleles(
             }
             if j != s.alleles || seen & bit != 0 {
                 return Err("duplicate or non-trailing empty allele".into());
+            }
+            if j == 0 {
+                s.ref_b = allele[0];
+            } else if j == 1 {
+                s.alt_b = allele[0];
             }
             seen |= bit;
             s.alleles += 1;
@@ -888,6 +899,8 @@ struct Site {
     row: usize,
     pos: u64,
     alleles: usize,
+    ref_b: u8,
+    alt_b: u8,
     groups: [Counts; 2],
 }
 enum SparsePlan {
@@ -1164,6 +1177,8 @@ impl Plan<'_> {
                 row: i,
                 pos: p,
                 alleles: 0,
+                ref_b: 0,
+                alt_b: 0,
                 groups: Default::default(),
             });
         }
@@ -1266,6 +1281,11 @@ impl Plan<'_> {
                 }
                 if j != s.alleles || seen & bit != 0 {
                     return Err("duplicate or non-trailing empty allele".into());
+                }
+                if j == 0 {
+                    s.ref_b = allele[0];
+                } else if j == 1 {
+                    s.alt_b = allele[0];
                 }
                 seen |= bit;
                 s.alleles += 1;

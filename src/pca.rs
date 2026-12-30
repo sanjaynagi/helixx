@@ -2212,13 +2212,7 @@ pub fn randomized_pca(
 
     // Deterministic Box-Muller standard normals for Omega (n_variants x l).
     let mut state = seed.wrapping_add(0x9e3779b97f4a7c15);
-    let mut next_u = || -> f64 {
-        state = state
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        let u = ((state >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
-        u.max(1e-12)
-    };
+    let mut next_u = || -> f64 { crate::lcg_next_uniform(&mut state).max(1e-12) };
     let mut omega = vec![0.0f64; n_variants * l];
     let mut idx = 0usize;
     while idx < omega.len() {

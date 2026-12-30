@@ -34,7 +34,10 @@ fn classify_call(call: &[i8]) -> Result<Option<bool>> {
     let mut missing = false;
     for &a in call {
         match a {
-            -2 => padded = true,
+            -2 => {
+                padded = true;
+                missing = true;
+            }
             _ if padded => return Err("non-trailing padding".into()),
             -1 => missing = true,
             x if x >= 0 => match first {
@@ -376,9 +379,8 @@ unsafe fn accum_diploid_het_row_avx2(row: &[i8], called: &mut [u64], het: &mut [
             );
             let a_ge0 = _mm_cmpgt_epi8(a, _mm_set1_epi8(-1));
             let b_ge0 = _mm_cmpgt_epi8(b, _mm_set1_epi8(-1));
-            let b_m2 = _mm_cmpeq_epi8(b, minus_two);
-            // Match scalar `classify_call`: `[x, y]` (`x, y >= 0`) or trailing-padded `[x, -2]` (`x >= 0`).
-            let called_v = _mm_and_si128(a_ge0, _mm_or_si128(b_ge0, b_m2));
+            // Match scalar `classify_call`: only fully non-negative `[x, y]` (`x, y >= 0`) are called.
+            let called_v = _mm_and_si128(a_ge0, b_ge0);
             let called_m = (_mm_movemask_epi8(called_v) as u32) & 0xFFFF;
             let het_v = _mm_and_si128(
                 _mm_and_si128(a_ge0, b_ge0),
@@ -409,7 +411,7 @@ unsafe fn accum_diploid_het_row_avx2(row: &[i8], called: &mut [u64], het: &mut [
     let tail_base = blocks.len() * 16;
     for (lane, &[a, b]) in tail.as_chunks::<2>().0.iter().enumerate() {
         bad |= a < -2 || b < -2 || (a == -2 && b != -2);
-        let is_called = a >= 0 && (b >= 0 || b == -2);
+        let is_called = a >= 0 && b >= 0;
         let sample = tail_base + lane;
         called[sample] = called[sample].wrapping_add(u64::from(is_called));
         het[sample] = het[sample].wrapping_add(u64::from(a >= 0 && b >= 0 && a != b));
@@ -1734,6 +1736,8 @@ pub fn inbreeding_coefficient(
         }
         // General fallback: validates calls (matching `observed_heterozygosity`) and handles
         // missing, padded, multiallelic, and polyploid genotypes.
+        // Allele frequencies (`he`) include nonnegative alleles from incomplete calls to match
+        // `Counts::add` semantics; `ho` counts complete calls only.
         let mut het = 0u64;
         let mut called = 0u64;
         let mut counts = [0u64; 4];

@@ -370,6 +370,19 @@ def ancibd_gp_ibd2(
     - ``kind == "IBD1"``: called where ``P(IBD1) + P(IBD2) >= post_thresh`` (total ``IBD >= 1``,
       matching ``ancibd_gp`` so full-sibling tracks do not fragment at ``IBD1 <-> IBD2`` switches).
     For mutually exclusive ``[P(IBD0), P(IBD1), P(IBD2)]`` tracks, use ``ancibd_gp_posteriors``.
+
+    Provenance: Custom ``helixx`` method — **not** a direct port of ``hringbauer/ancIBD``
+    (whose core model is a 5-state phased haplotype-sharing HMM, with optional phased
+    ``IBD2=True`` in v0.6+, not an unphased 3-state diploid ``GP`` HMM). Combines classical
+    3-state ``{IBD0, IBD1, IBD2}`` HMM modeling and genotype-uncertainty IBD-tract inference
+    with the ``ancIBD`` segment-calling workflow, HWE-mixing error smoothing, and 5-float
+    sample-major pre-packing.
+
+    Citations:
+    - Purcell et al. (2007), "PLINK: A Tool Set for Whole-Genome Association and Population-Based Linkage Analyses", DOI: ``10.1086/519795``.
+    - Albrechtsen et al. (2009), "Relatedness mapping and tracts of relatedness for genome-wide data in the presence of linkage disequilibrium", DOI: ``10.1002/gepi.20378``.
+    - Severson, Korneliussen & Moltke (2022), "LocalNgsRelate: a software tool for inferring IBD sharing along the genome between pairs of individuals from low-depth NGS data", DOI: ``10.1093/bioinformatics/btab732``.
+    - Ringbauer et al. (2024), "Accurate detection of identity-by-descent segments in human ancient DNA", DOI: ``10.1038/s41588-023-01582-w``.
     """
     ...
 def ancibd_gp_posteriors(
@@ -388,7 +401,18 @@ def ancibd_gp_posteriors(
     error_rate: float = 0.001,
     min_af: float = 0.01,
 ) -> NDArray[np.float64]:
-    """Compute per-variant 3-state ``[P(IBD0), P(IBD1), P(IBD2)]`` posteriors of shape ``(n_variants, 3)``."""
+    """Compute per-variant 3-state ``[P(IBD0), P(IBD1), P(IBD2)]`` posteriors of shape ``(n_variants, 3)``.
+
+    Provenance: Custom ``helixx`` method — **not** a direct port of ``hringbauer/ancIBD``
+    (whose core model is a 5-state phased haplotype-sharing HMM, with optional phased
+    ``IBD2=True`` in v0.6+, not an unphased 3-state diploid ``GP`` HMM).
+
+    Citations:
+    - Purcell et al. (2007), "PLINK: A Tool Set for Whole-Genome Association and Population-Based Linkage Analyses", DOI: ``10.1086/519795``.
+    - Albrechtsen et al. (2009), "Relatedness mapping and tracts of relatedness for genome-wide data in the presence of linkage disequilibrium", DOI: ``10.1002/gepi.20378``.
+    - Severson, Korneliussen & Moltke (2022), "LocalNgsRelate: a software tool for inferring IBD sharing along the genome between pairs of individuals from low-depth NGS data", DOI: ``10.1093/bioinformatics/btab732``.
+    - Ringbauer et al. (2024), "Accurate detection of identity-by-descent segments in human ancient DNA", DOI: ``10.1038/s41588-023-01582-w``.
+    """
     ...
 
 # GWAS, Rare-Variant Tests & PRS

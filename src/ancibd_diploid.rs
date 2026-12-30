@@ -7,6 +7,31 @@
 //! separating full siblings (`FS`: `IBD1` + `IBD2`) from parent–offspring (`PO`:
 //! `IBD1` only) and unrelated pairs is essential.
 //!
+//! ### Provenance & Citations
+//! This is a **custom `helixx` method** — **not** a direct port of `hringbauer/ancIBD`.
+//! Original `ancIBD` uses a 5-state phased haplotype-sharing HMM (with optional phased
+//! `IBD2=True` expansion from v0.6+), and does not implement an unphased 3-state
+//! diploid genotype-posterior HMM. The statistical framework builds on classical
+//! 3-state `{IBD0, IBD1, IBD2}` HMM and genotype-uncertainty IBD-tract methods:
+//! * Purcell et al. (2007), "PLINK: A Tool Set for Whole-Genome Association and
+//!   Population-Based Linkage Analyses", DOI: `10.1086/519795` (classical 3-state
+//!   IBD HMM, `--genome` / IBS emissions).
+//! * Albrechtsen et al. (2009), "Relatedness mapping and tracts of relatedness for
+//!   genome-wide data in the presence of linkage disequilibrium",
+//!   DOI: `10.1002/gepi.20378` (HMM-based IBD tract inference).
+//! * Severson, Korneliussen & Moltke (2022), "LocalNgsRelate: a software tool for
+//!   inferring IBD sharing along the genome between pairs of individuals from low-depth
+//!   NGS data", DOI: `10.1093/bioinformatics/btab732` (genotype-likelihood-based local
+//!   IBD tract inference).
+//! * Ringbauer et al. (2024), "Accurate detection of identity-by-descent segments in
+//!   human ancient DNA", DOI: `10.1038/s41588-023-01582-w` (`ancIBD` segment-calling
+//!   workflow and genetic-map parameterization; adapted here to unphased diploid `GP`
+//!   triples with `IBD0`/`IBD1`/`IBD2`).
+//!
+//! Specific to `helixx`: the HWE-mixing likelihood-ratio smoothing
+//! `L̃[g] = (1 - e) * (w[g] / P[g]) + e`, the 5-float sample-major pre-packing
+//! layout, and the `ancibd_gp`-compatible segment-calling contract below.
+//!
 //! ### Emission model
 //! Given site allele frequency `p` clamped to `[min_af, 1 - min_af]`, `q = 1 - p`,
 //! HWE priors `P = [q², 2pq, p²]`, normalized posterior `w = [g0, g1, g2] / sum(g)`,
@@ -673,7 +698,7 @@ fn call_segments_from_post(
     for (l, &p) in post.iter().enumerate() {
         if p >= opts.post_thresh {
             if let Some(s) = cur_s {
-                if map_cm[l] - map_cm[cur_e] <= opts.max_gap_cm {
+                if l == cur_e + 1 || map_cm[l] - map_cm[cur_e] <= opts.max_gap_cm {
                     cur_e = l;
                 } else {
                     emit_segment(kind, i, j, s, cur_e, post, positions, map_cm, opts, out);
@@ -760,7 +785,7 @@ fn call_segments_from_hits(
     let mut hit_count = 1usize;
 
     for &(l, p) in iter {
-        if map_cm[l] - map_cm[cur_e] <= opts.max_gap_cm {
+        if l == cur_e + 1 || map_cm[l] - map_cm[cur_e] <= opts.max_gap_cm {
             cur_e = l;
             if p > max_p {
                 max_p = p;
@@ -1145,13 +1170,7 @@ mod tests {
     fn separates_po_fs_unr_under_dropout_and_matches_posteriors() {
         // Simple deterministic LCG.
         let mut seed = 0x5EED_CAFE_1234_5678u64;
-        let mut next_u64 = || {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            seed
-        };
-        let mut rand_f64 = || ((next_u64() >> 11) as f64) / ((1u64 << 53) as f64);
+        let mut rand_f64 = || crate::lcg_next_uniform(&mut seed);
         let draw_allele = |p: f64, u: f64| -> u8 { u8::from(u < p) };
 
         let nv = 1200usize;

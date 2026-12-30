@@ -1308,6 +1308,8 @@ impl PgenDataset {
 
         match &self.layout {
             PgenLayout::Fixed { data_offset } => {
+                let is_identity =
+                    selected.len() == n_all && selected.iter().enumerate().all(|(i, &s)| i == s);
                 let bytes_per_snp = n_all.div_ceil(4);
                 raw.resize(bytes_per_snp, 0);
                 let mut next_idx = usize::MAX;
@@ -1320,8 +1322,7 @@ impl PgenDataset {
                     file.read_exact(&mut raw)?;
                     next_idx = idx + 1;
                     decode_2bit_row(&raw, &mut row);
-                    if selected.len() == n_all && selected.iter().enumerate().all(|(i, &s)| i == s)
-                    {
+                    if is_identity {
                         dosages.extend_from_slice(&row);
                     } else {
                         for &s in &selected {
@@ -1337,14 +1338,26 @@ impl PgenDataset {
             } => {
                 let is_identity =
                     selected.len() == n_all && selected.iter().enumerate().all(|(i, &s)| i == s);
+                let mut scan_pos = 0usize;
+                let mut last_non_ld: Option<usize> = None;
                 for &idx in &indices {
                     let vrt = vrtypes[idx];
                     let kind = vrt & 0x07;
                     if matches!(kind, 0x2 | 0x3) {
-                        // Find the latest preceding non-LD variant (may be before region start).
-                        let target_anchor = (0..idx)
-                            .rev()
-                            .find(|&j| !matches!(vrtypes[j] & 0x07, 0x2 | 0x3))
+                        // Initialize the first anchor via reverse scan, then advance monotonically.
+                        if last_non_ld.is_some() {
+                            for (j, &jt) in vrtypes.iter().enumerate().take(idx).skip(scan_pos) {
+                                if !matches!(jt & 0x07, 0x2 | 0x3) {
+                                    last_non_ld = Some(j);
+                                }
+                            }
+                        } else {
+                            last_non_ld = (0..idx)
+                                .rev()
+                                .find(|&j| !matches!(vrtypes[j] & 0x07, 0x2 | 0x3));
+                        }
+                        scan_pos = scan_pos.max(idx);
+                        let target_anchor = last_non_ld
                             .ok_or("PLINK 2 .pgen LD record has no preceding non-LD anchor")?;
                         if anchor_idx != Some(target_anchor) {
                             let a_len = lens[target_anchor] as usize;

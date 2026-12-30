@@ -304,6 +304,9 @@ impl TreeSequence {
         {
             return Err("mismatched node table column lengths".into());
         }
+        if node_time.iter().any(|t| !t.is_finite()) {
+            return Err("node times must be finite".into());
+        }
 
         let edge_left = ks.get_f64("edges/left")?;
         let edge_right = ks.get_f64("edges/right")?;
@@ -324,6 +327,12 @@ impl TreeSequence {
             }
             if p == c {
                 return Err("edge parent and child must differ".into());
+            }
+            if !matches!(
+                node_time[p as usize].partial_cmp(&node_time[c as usize]),
+                Some(std::cmp::Ordering::Greater)
+            ) {
+                return Err("edge parent time must be strictly greater than child time".into());
             }
             if !edge_left[e].is_finite()
                 || !edge_right[e].is_finite()
@@ -405,6 +414,12 @@ impl TreeSequence {
         let n_sites = site_position.len();
         if site_ancestral_state_offset.len() != n_sites + 1 {
             return Err("mismatched site ancestral_state_offset length".into());
+        }
+        if site_position
+            .iter()
+            .any(|&p| !p.is_finite() || p < 0.0 || p >= sequence_length)
+        {
+            return Err("sites/position must be finite and in [0, sequence_length)".into());
         }
         if site_position.windows(2).any(|w| w[1] < w[0]) {
             return Err("sites/position must be sorted ascending".into());

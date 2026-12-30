@@ -834,9 +834,12 @@ fn jackknife_by_position(
     if positions.windows(2).any(|w| w[1] < w[0]) {
         return Err("positions must be sorted ascending".into());
     }
-    let mut block_num: Vec<f64> = Vec::new();
-    let mut block_den: Vec<f64> = Vec::new();
-    let mut block_m: Vec<f64> = Vec::new();
+    struct JkBlock {
+        num: f64,
+        den: f64,
+        m: f64,
+    }
+    let mut blocks: Vec<JkBlock> = Vec::new();
     let mut cur_block: Option<u64> = None;
     let mut n_sites = 0usize;
 
@@ -846,50 +849,45 @@ fn jackknife_by_position(
         }
         let bid = pos / block_size_bp;
         if cur_block != Some(bid) {
-            block_num.push(0.0);
-            block_den.push(0.0);
-            block_m.push(0.0);
+            blocks.push(JkBlock {
+                num: 0.0,
+                den: 0.0,
+                m: 0.0,
+            });
             cur_block = Some(bid);
         }
-        *block_num.last_mut().unwrap() += n;
-        *block_den.last_mut().unwrap() += d;
-        *block_m.last_mut().unwrap() += 1.0;
+        let last = blocks.last_mut().unwrap();
+        last.num += n;
+        last.den += d;
+        last.m += 1.0;
+        // Note: counts all finite sites, including those in zero-denominator blocks dropped below.
         n_sites += 1;
     }
 
-    // Drop zero-denominator blocks (e.g. monomorphic-only windows).
-    let mut kept_num = Vec::with_capacity(block_num.len());
-    let mut kept_den = Vec::with_capacity(block_den.len());
-    let mut kept_m = Vec::with_capacity(block_m.len());
-    for ((n, d), m) in block_num.into_iter().zip(block_den).zip(block_m) {
-        if d != 0.0 {
-            kept_num.push(n);
-            kept_den.push(d);
-            kept_m.push(m);
-        }
-    }
-    let n_blocks = kept_num.len();
+    // Drop zero-denominator blocks (e.g. monomorphic-only windows) in place.
+    blocks.retain(|b| b.den != 0.0);
+    let n_blocks = blocks.len();
     if n_blocks < 2 {
         return Err("block jackknife requires at least two informative blocks".into());
     }
-    let total_num: f64 = kept_num.iter().sum();
-    let total_den: f64 = kept_den.iter().sum();
+    let total_num: f64 = blocks.iter().map(|b| b.num).sum();
+    let total_den: f64 = blocks.iter().map(|b| b.den).sum();
     if total_den == 0.0 {
         return Err("total denominator is zero in block jackknife".into());
     }
     // Busing et al. (1999) SNP-count weighted delete-block jackknife.
     let estimate = total_num / total_den;
-    let m_total: f64 = kept_m.iter().sum();
+    let m_total: f64 = blocks.iter().map(|b| b.m).sum();
     let g_f = n_blocks as f64;
     let mut theta_jk = 0.0f64;
     let mut var_terms = Vec::with_capacity(n_blocks);
-    for j in 0..n_blocks {
-        let h_j = m_total / kept_m[j];
-        let leave_den = total_den - kept_den[j];
+    for b in &blocks {
+        let h_j = m_total / b.m;
+        let leave_den = total_den - b.den;
         if leave_den == 0.0 || !h_j.is_finite() || h_j <= 1.0 {
             return Err("degenerate block weight in weighted jackknife".into());
         }
-        let theta_j = (total_num - kept_num[j]) / leave_den;
+        let theta_j = (total_num - b.num) / leave_den;
         let pseudo_j = h_j * estimate - (h_j - 1.0) * theta_j;
         theta_jk += pseudo_j / h_j;
         var_terms.push((h_j, pseudo_j));

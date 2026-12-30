@@ -183,3 +183,185 @@ fn l2_statgen_nan_thresholds_rejected_and_roh_smoke() {
     .unwrap();
     assert!(!res.segments.is_empty());
 }
+
+#[test]
+fn vcf_haploid_calls_yield_nan_hwe() {
+    use helixx::io::{Filter, RegionQuery};
+    use helixx::vcf::{VcfDataset, VcfOptions};
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("hap.vcf");
+    std::fs::write(
+        &p,
+        "##fileformat=VCFv4.2\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts0\ts1\ts2\ts3\n\
+         1\t10\t.\tA\tG\t.\tPASS\t.\tGT\t0\t1\t0\t1\n\
+         1\t20\t.\tC\tT\t.\tPASS\t.\tGT\t0/0\t0/1\t0/1\t1/1\n",
+    )
+    .unwrap();
+    let ds = VcfDataset::open(&p).unwrap();
+    let qc = ds
+        .qc_scan(
+            &RegionQuery {
+                contig: "1",
+                region: helixx::Region {
+                    start: 1,
+                    end: 30,
+                    width: 30,
+                },
+                samples: Some(&["s0", "s1", "s2", "s3"]),
+                filter: Filter::All,
+            },
+            VcfOptions::default(),
+        )
+        .unwrap();
+    assert!(qc.hwe_p[0].is_nan(), "haploid site must have NaN HWE");
+    assert!(qc.hwe_p[1].is_finite(), "diploid site must have finite HWE");
+}
+
+#[test]
+fn bcf_honors_explicit_contig_idx_and_rejects_bad_header_or_eof() {
+    use helixx::bcf::{BcfDataset, BcfOptions};
+    use helixx::io::{Filter, RegionQuery};
+    let dir = tempfile::tempdir().unwrap();
+    let write_bcf = |name: &str, hdr: &str, body: &[u8]| {
+        let p = dir.path().join(name);
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"BCF\x02\x02");
+        let hbytes = hdr.as_bytes();
+        buf.extend_from_slice(&(hbytes.len() as u32 + 1).to_le_bytes());
+        buf.extend_from_slice(hbytes);
+        buf.push(0);
+        buf.extend_from_slice(body);
+        std::fs::write(&p, buf).unwrap();
+        p
+    };
+    let make_record = |rid: i32, pos0: i32| {
+        let mut shared = Vec::new();
+        shared.extend_from_slice(&rid.to_le_bytes());
+        shared.extend_from_slice(&pos0.to_le_bytes());
+        shared.extend_from_slice(&1i32.to_le_bytes()); // rlen
+        shared.extend_from_slice(&0f32.to_le_bytes()); // qual
+        shared.extend_from_slice(&0u16.to_le_bytes()); // n_info
+        shared.extend_from_slice(&2u16.to_le_bytes()); // n_allele
+        shared.extend_from_slice(&1u8.to_le_bytes()); // n_sample (low 24 bits)
+        shared.extend_from_slice(&[0, 0, 1]); // n_fmt = 1
+        shared.extend_from_slice(&[0x17, 0x00]); // ID="."
+        shared.extend_from_slice(&[0x17, b'A', 0x17, b'G']); // REF=A, ALT=G
+        shared.extend_from_slice(&[0x01, 0x00]); // FILTER count=0
+        let indiv = vec![0x11, 0x01, 0x21, 0x02, 0x04]; // GT=0/1 (key=1, int8 vector len=2)
+        let mut rec = Vec::new();
+        rec.extend_from_slice(&(shared.len() as u32).to_le_bytes());
+        rec.extend_from_slice(&(indiv.len() as u32).to_le_bytes());
+        rec.extend_from_slice(&shared);
+        rec.extend_from_slice(&indiv);
+        rec
+    };
+    let hdr = "##fileformat=VCFv4.2\n\
+               ##contig=<ID=chrA,IDX=5>\n\
+               ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\",IDX=1>\n\
+               #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts0\n";
+    let p = write_bcf("explicit.bcf", hdr, &make_record(5, 9));
+    let ds = BcfDataset::open(&p).unwrap();
+    let block = ds
+        .load_dosages(
+            &RegionQuery {
+                contig: "chrA",
+                region: helixx::Region {
+                    start: 1,
+                    end: 20,
+                    width: 20,
+                },
+                samples: Some(&["s0"]),
+                filter: Filter::All,
+            },
+            BcfOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(block.positions, vec![10]);
+    assert_eq!(block.dosages, vec![1]);
+
+    // Duplicate contig IDX rejected.
+    let dup_hdr = "##fileformat=VCFv4.2\n\
+                   ##contig=<ID=chrA,IDX=2>\n\
+                   ##contig=<ID=chrB,IDX=2>\n\
+                   ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"GT\",IDX=1>\n\
+                   #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts0\n";
+    let dup_p = write_bcf("dup.bcf", dup_hdr, &[]);
+    assert!(BcfDataset::open(&dup_p).is_err());
+
+    // Truncated 2-byte trailing l_shared prefix rejected.
+    let trunc_p = write_bcf("trunc.bcf", hdr, &[0x01, 0x02]);
+    let trunc_ds = BcfDataset::open(&trunc_p).unwrap();
+    assert!(
+        trunc_ds
+            .load_dosages(
+                &RegionQuery {
+                    contig: "chrA",
+                    region: helixx::Region {
+                        start: 1,
+                        end: 20,
+                        width: 20,
+                    },
+                    samples: Some(&["s0"]),
+                    filter: Filter::All,
+                },
+                BcfOptions::default(),
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn logistic_gwas_subset_rank_and_prs_ct_unusable_lead() {
+    // Missingness turns covariate constant on called samples (all 1.0), while y still has 0 & 1.
+    let dosages = vec![0i8, 1, 0, 1, -1, -1];
+    let y = vec![0.0f64, 1.0, 0.0, 1.0, 0.0, 1.0];
+    let covars = vec![1.0f64, 1.0, 1.0, 1.0, 0.0, 0.0];
+    let res = helixx::gwas::gwas_logistic(&dosages, 1, 6, &y, Some(&covars), 1, false).unwrap();
+    assert!(res.beta[0].is_finite(), "expected estimable logistic beta");
+
+    // Unusable lead SNP (beta=0, tiny p) must not mask a correlated valid SNP.
+    let val = vec![0i8, 1, 2, 0, 0, 1, 2, 0, 0, 1, 2, 0];
+    let yv = vec![0.0f64, 1.0, 2.0, 0.0];
+    let ct = helixx::prs::prs_ct_tune(
+        &val,
+        &[10, 20, 500_000],
+        4,
+        &yv,
+        &[0.0, 1.0, 0.0],
+        &[1e-10, 1e-5, 0.5],
+        10_000,
+        &[1e-3],
+        &[0.1],
+    )
+    .unwrap();
+    assert_eq!(ct.weights, vec![(1, 1.0)]);
+    assert!(ct.best_val_r2 > 0.99);
+}
+
+#[test]
+fn padding_sfs_ld_and_ancibd_overflow_guards() {
+    // `-2` trailing padding is consistently treated as missing across ploidy 2 and 3.
+    let h2 = helixx::genotype::observed_heterozygosity(&[0, -2], 1, 1, 2).unwrap();
+    let h3 = helixx::genotype::observed_heterozygosity(&[0, -2, -2], 1, 1, 3).unwrap();
+    assert!(h2[0].is_nan());
+    assert!(h3[0].is_nan());
+
+    // Overflowing dimensions return Err instead of panicking.
+    assert!(helixx::sfs::sfs(&[], Some(usize::MAX)).is_err());
+    assert!(helixx::sfs::sfs_folded(&[], Some(usize::MAX)).is_err());
+    assert!(helixx::sfs::joint_sfs_folded(&[], &[], Some(usize::MAX), Some(usize::MAX)).is_err());
+    assert!(helixx::ld::phased_ld_decay(&[], &[], 0, u64::MAX, 1).is_err());
+    assert!(
+        helixx::ancibd::ancibd_hap(
+            &[],
+            &[10],
+            &[0.0],
+            None,
+            usize::MAX / 2 + 1,
+            helixx::ancibd::AncIbdOptions::default(),
+        )
+        .is_err()
+    );
+}

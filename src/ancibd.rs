@@ -492,7 +492,7 @@ fn call_segments_from_hits(
     let mut hit_count = 1usize;
 
     for &(l, p) in iter {
-        if map_cm[l] - map_cm[cur_e] <= opts.max_gap_cm {
+        if l == cur_e + 1 || map_cm[l] - map_cm[cur_e] <= opts.max_gap_cm {
             cur_e = l;
             if p > max_p {
                 max_p = p;
@@ -1811,7 +1811,7 @@ pub fn ancibd_posteriors_hap(
     validate_coords_and_map(positions, map_cm)?;
     let nv = positions.len();
     let expected = nv
-        .checked_mul(2 * n_samples)
+        .checked_mul(n_samples.checked_mul(2).ok_or("hap_probs shape overflow")?)
         .ok_or("hap_probs shape overflow")?;
     if hap_probs.len() != expected {
         return Err("invalid hap_probs shape".into());
@@ -1859,7 +1859,7 @@ pub fn ancibd_hap(
     validate_coords_and_map(positions, map_cm)?;
     let nv = positions.len();
     let expected = nv
-        .checked_mul(2 * n_samples)
+        .checked_mul(n_samples.checked_mul(2).ok_or("hap_probs shape overflow")?)
         .ok_or("hap_probs shape overflow")?;
     if hap_probs.len() != expected {
         return Err("invalid hap_probs shape".into());
@@ -2006,7 +2006,7 @@ pub fn ancibd_gp(
     validate_coords_and_map(positions, map_cm)?;
     let nv = positions.len();
     let expected = nv
-        .checked_mul(3 * n_samples)
+        .checked_mul(n_samples.checked_mul(3).ok_or("GP array shape overflow")?)
         .ok_or("GP array shape overflow")?;
     if gp.len() != expected {
         return Err("invalid GP array shape".into());
@@ -2259,5 +2259,35 @@ mod tests {
             assert!((seg.max_post - max_p).abs() < 1e-12);
             assert!((seg.mean_post - sum_p / slice.len() as f64).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn sparse_and_dense_segment_callers_match_over_sparse_gap() {
+        let positions = [10u64, 20, 30, 40];
+        let map_cm = [0.0f64, 5.0, 10.0, 15.0]; // adjacent gaps (5 cM) > max_gap_cm (0.75 cM)
+        let post = [0.99f64, 0.99, 0.99, 0.99];
+        let hits_desc: Vec<(usize, f64)> = post.iter().copied().enumerate().rev().collect();
+        let opts = super::AncIbdOptions {
+            post_thresh: 0.95,
+            max_gap_cm: 0.75,
+            min_cm: 10.0,
+            min_snps: 4,
+            ..super::AncIbdOptions::default()
+        };
+        let mut dense = Vec::new();
+        super::call_segments(0, 1, &post, &positions, &map_cm, &opts, &mut dense);
+        let mut sparse = Vec::new();
+        let needs_fallback = super::call_segments_from_hits(
+            0,
+            1,
+            &hits_desc,
+            &positions,
+            &map_cm,
+            &opts,
+            &mut sparse,
+        );
+        assert!(!needs_fallback);
+        assert_eq!(dense.len(), 1);
+        assert_eq!(sparse, dense);
     }
 }

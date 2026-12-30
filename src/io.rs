@@ -230,6 +230,7 @@ impl QcAccumulator {
         site_het: u64,
         site_hr: u64,
         site_ha: u64,
+        site_diploid: bool,
     ) {
         let an: u64 = ac.iter().sum();
         self.max_an = self.max_an.max(an);
@@ -247,7 +248,11 @@ impl QcAccumulator {
             let minor = ac[0].min(ac[1]);
             self.maf.push(minor as f64 / an as f64);
             self.ac2_all.push([ac[0], ac[1]]);
-            self.hwe_p.push(hwe_exact_test(site_het, site_hr, site_ha));
+            self.hwe_p.push(if site_diploid {
+                hwe_exact_test(site_het, site_hr, site_ha)
+            } else {
+                f64::NAN
+            });
             if is_transition(ref_b, alt_b) {
                 self.transitions += 1;
             } else if ref_b != 0 && alt_b != 0 && ref_b != alt_b {

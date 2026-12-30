@@ -179,3 +179,60 @@ fn tskit_branch_and_site_stats_exact() {
     assert_eq!(blk.positions, vec![10]);
     assert_eq!(blk.dosages, vec![2, 0]);
 }
+
+#[test]
+fn tskit_rejects_parent_cycles_and_invalid_sites() {
+    let make = |n_time: &[f64], e_parent: &[i32], e_child: &[i32], s_pos: &[f64]| {
+        let fmt = b"tskit.trees";
+        let seq_len = le_f64(&[100.0]);
+        let n_flags = le_u32(&vec![1u32; n_time.len()]);
+        let nt = le_f64(n_time);
+        let npop = le_i32(&vec![0i32; n_time.len()]);
+        let nind = le_i32(&vec![-1i32; n_time.len()]);
+        let el = le_f64(&vec![0.0; e_parent.len()]);
+        let er = le_f64(&vec![100.0; e_parent.len()]);
+        let ep = le_i32(e_parent);
+        let ec = le_i32(e_child);
+        let sp = le_f64(s_pos);
+        let sa = vec![b'A'; s_pos.len()];
+        let so: Vec<u32> = (0..=s_pos.len() as u32).collect();
+        let sob = le_u32(&so);
+        let mo = le_u32(&[0u32]);
+        let bytes = build_kastore(&[
+            ("format/name", 0, fmt, fmt.len()),
+            ("sequence_length", 9, &seq_len, 1),
+            ("nodes/flags", 5, &n_flags, n_time.len()),
+            ("nodes/time", 9, &nt, n_time.len()),
+            ("nodes/population", 4, &npop, n_time.len()),
+            ("nodes/individual", 4, &nind, n_time.len()),
+            ("edges/left", 9, &el, e_parent.len()),
+            ("edges/right", 9, &er, e_parent.len()),
+            ("edges/parent", 4, &ep, e_parent.len()),
+            ("edges/child", 4, &ec, e_parent.len()),
+            ("sites/position", 9, &sp, s_pos.len()),
+            ("sites/ancestral_state", 1, &sa, sa.len()),
+            ("sites/ancestral_state_offset", 5, &sob, so.len()),
+            ("mutations/site", 4, &[], 0),
+            ("mutations/node", 4, &[], 0),
+            ("mutations/parent", 4, &[], 0),
+            ("mutations/time", 9, &[], 0),
+            ("mutations/derived_state", 1, &[], 0),
+            ("mutations/derived_state_offset", 5, &mo, 1),
+            ("time_units", 0, b"gen", 3),
+            ("uuid", 0, b"x", 1),
+        ]);
+        TreeSequence::from_bytes(&bytes)
+    };
+    // 2-node parent cycle (0 -> 1 -> 0) must be rejected.
+    assert!(make(&[0.0, 1.0], &[1, 0], &[0, 1], &[10.0]).is_err());
+    // Equal parent/child time must be rejected.
+    assert!(make(&[1.0, 1.0], &[1], &[0], &[10.0]).is_err());
+    // Non-finite node time must be rejected.
+    assert!(make(&[0.0, f64::NAN], &[1], &[0], &[10.0]).is_err());
+    // NaN and out-of-range site positions must be rejected.
+    assert!(make(&[0.0, 1.0], &[1], &[0], &[f64::NAN]).is_err());
+    assert!(make(&[0.0, 1.0], &[1], &[0], &[100.0]).is_err());
+    assert!(make(&[0.0, 1.0], &[1], &[0], &[-1.0]).is_err());
+    // Valid baseline succeeds.
+    assert!(make(&[0.0, 1.0], &[1], &[0], &[10.0]).is_ok());
+}

@@ -24,6 +24,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --features cli,cloud --all-targets -- -D warnings
       - run: cargo clippy --features python --lib -- -D warnings
+      - run: cargo clippy --no-default-features --features vcz -- -D warnings
       - run: cargo clippy --no-default-features -- -D warnings
       - name: Python lint (ruff)
         run: |
@@ -50,7 +51,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -80,6 +81,22 @@ jobs:
           np.testing.assert_array_equal(hd.observed_heterozygosity(g).compute(), np.zeros(10))
           assert helixx._detect_format('https://example.org/a.vcz') == 'vcz'
           assert helixx._detect_format('foo.vcf.gz') == 'vcf'
+          assert helixx._detect_format('foo.bcf.gz') == 'bcf'
           assert helixx._detect_format('foo.pgen') == 'pgen'
+          # Fortran-order rejection
+          try:
+              helixx.observed_heterozygosity(np.asfortranarray(np.zeros((2, 2, 2), dtype=np.int8)))
+              raise AssertionError('Expected ValueError for Fortran-order array')
+          except ValueError:
+              pass
+          # Multi-trait Dask linear GWAS parity
+          rng = np.random.default_rng(7)
+          gn2 = rng.integers(0, 3, size=(5, 20), dtype=np.int8)
+          y2 = rng.normal(size=(20, 2))
+          e = helixx.gwas_linear(gn2, y2)
+          l = hd.gwas_linear(da.from_array(gn2, chunks=(2, 10)), y2)
+          assert l['df_complete'] == e['df_complete']
+          assert l['beta'].compute().shape == (5, 2)
+          np.testing.assert_allclose(l['beta'].compute(), e['beta'], rtol=1e-12, atol=1e-12)
           print('helixx wheel OK:', len(helixx.__all__), 'exports')
           "

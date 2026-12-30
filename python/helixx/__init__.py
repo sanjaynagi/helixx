@@ -25,7 +25,12 @@ from .helixx import (
     vcf_scan_windows,
 )
 
-__version__ = "0.1.0"
+from importlib.metadata import PackageNotFoundError, version as _pkg_version
+
+try:
+    __version__ = _pkg_version("helixx")
+except PackageNotFoundError:  # pragma: no cover
+    __version__ = "0.1.0"
 
 
 def _detect_format(path: str) -> str:
@@ -36,7 +41,7 @@ def _detect_format(path: str) -> str:
         return "vcz"
     if lower.endswith((".vcf.gz", ".vcf.bgz", ".vcf")):
         return "vcf"
-    if lower.endswith(".bcf"):
+    if lower.endswith((".bcf.gz", ".bcf.bgz", ".bcf")):
         return "bcf"
     if lower.endswith((".pgen", ".pvar", ".psam")):
         return "pgen"
@@ -53,7 +58,7 @@ def _detect_format(path: str) -> str:
         return "plink"
     raise ValueError(
         f"Cannot infer genetic file format for {path!r}. "
-        "Supported: .vcz/.zarr/cloud URIs, .vcf/.vcf.gz/.bcf, .bed/.pgen prefixes, .trees."
+        "Supported: .vcz/.zarr/cloud URIs, .vcf/.vcf.gz/.bcf/.bcf.gz, .bed/.pgen prefixes, .trees."
     )
 
 

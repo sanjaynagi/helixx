@@ -653,21 +653,24 @@ pub fn pairwise_distance(
     #[cfg(feature = "parallel")]
     if n_samples >= 32 {
         use rayon::prelude::*;
-        let rows: Vec<Vec<f64>> = (0..n_samples.saturating_sub(1))
-            .into_par_iter()
-            .map(|i| {
-                let a = &t[i * n_variants..(i + 1) * n_variants];
-                let row: Vec<f64> = ((i + 1)..n_samples)
-                    .map(|j| {
-                        let b = &t[j * n_variants..(j + 1) * n_variants];
-                        dist_pair(a, b, metric)
-                    })
-                    .collect();
-                pb.inc((n_samples - 1 - i) as u64);
-                row
-            })
-            .collect();
-        return Ok(rows.into_iter().flatten().collect());
+        let mut out = vec![0.0f64; pairs];
+        let mut row_slices: Vec<(usize, &mut [f64])> = Vec::with_capacity(n_samples - 1);
+        let mut rem = out.as_mut_slice();
+        for i in 0..(n_samples - 1) {
+            let len = n_samples - 1 - i;
+            let (head, tail) = rem.split_at_mut(len);
+            row_slices.push((i, head));
+            rem = tail;
+        }
+        row_slices.into_par_iter().for_each(|(i, row)| {
+            let a = &t[i * n_variants..(i + 1) * n_variants];
+            for (dst, j) in row.iter_mut().zip((i + 1)..n_samples) {
+                let b = &t[j * n_variants..(j + 1) * n_variants];
+                *dst = dist_pair(a, b, metric);
+            }
+            pb.inc((n_samples - 1 - i) as u64);
+        });
+        return Ok(out);
     }
 
     let mut out = Vec::with_capacity(pairs);

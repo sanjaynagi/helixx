@@ -3013,7 +3013,15 @@ pub fn phased_ld_decay(
     }
     let bb = HaplotypeBitboards::pack(haplotypes, n_variants, n_haplotypes)?;
     let pb = crate::progress::Task::bar(n_variants as u64, "phased_ld_decay", "variants");
-    let n_bins = (max_distance / bin_size) as usize + 1;
+    let n_bins = usize::try_from(max_distance / bin_size)
+        .ok()
+        .and_then(|b| b.checked_add(1))
+        .ok_or("phased_ld_decay bin count overflow")?;
+    let mut probe = Vec::<u64>::new();
+    probe
+        .try_reserve_exact(n_bins)
+        .map_err(|_| "phased_ld_decay bin allocation overflow or out of memory")?;
+    drop(probe);
     let fold_range = |start_i: usize, end_i: usize| -> (Vec<u64>, Vec<f64>, Vec<f64>) {
         let mut counts = vec![0u64; n_bins];
         let mut sum_r2 = vec![0.0f64; n_bins];

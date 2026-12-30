@@ -1274,8 +1274,9 @@ fn ihh_scan_bitset(
     let total_pairs = ((n_haplotypes as u64) * ((n_haplotypes - 1) as u64) / 2) as f64;
     let all_mask = all_hap_mask(n_haplotypes, words);
     // Flat pool of active group bitmasks (length = n_active * words).
-    let mut groups: Vec<u64> = Vec::with_capacity(n_haplotypes * words);
-    let mut next_groups: Vec<u64> = Vec::with_capacity(n_haplotypes * words);
+    let init_cap = n_haplotypes.min(64).saturating_mul(words);
+    let mut groups: Vec<u64> = Vec::with_capacity(init_cap);
+    let mut next_groups: Vec<u64> = Vec::with_capacity(init_cap);
 
     for (i, slot) in out.iter_mut().enumerate().take(n_variants) {
         groups.clear();
@@ -2209,8 +2210,9 @@ fn sl01_scan_bitset(
     let mut out0 = vec![f64::NAN; n_variants];
     let mut out1 = vec![f64::NAN; n_variants];
     let all_mask = all_hap_mask(n_haplotypes, words);
-    let mut groups: Vec<u64> = Vec::with_capacity(n_haplotypes * words);
-    let mut next_groups: Vec<u64> = Vec::with_capacity(n_haplotypes * words);
+    let init_cap = n_haplotypes.min(64).saturating_mul(words);
+    let mut groups: Vec<u64> = Vec::with_capacity(init_cap);
+    let mut next_groups: Vec<u64> = Vec::with_capacity(init_cap);
     let mut seed = vec![0u64; words];
 
     for i in 0..n_variants {
@@ -2275,8 +2277,9 @@ fn sl_scan_bitset(
     }
     let total_pairs = ((n_haplotypes as u64) * ((n_haplotypes - 1) as u64) / 2) as f64;
     let all_mask = all_hap_mask(n_haplotypes, words);
-    let mut groups: Vec<u64> = Vec::with_capacity(n_haplotypes * words);
-    let mut next_groups: Vec<u64> = Vec::with_capacity(n_haplotypes * words);
+    let init_cap = n_haplotypes.min(64).saturating_mul(words);
+    let mut groups: Vec<u64> = Vec::with_capacity(init_cap);
+    let mut next_groups: Vec<u64> = Vec::with_capacity(init_cap);
     for (i, slot) in out.iter_mut().enumerate().take(n_variants) {
         groups.clear();
         groups.extend_from_slice(&all_mask);
@@ -2317,8 +2320,9 @@ fn ihh01_scan_bitset(
     let mut out0 = vec![f64::NAN; n_variants];
     let mut out1 = vec![f64::NAN; n_variants];
     let all_mask = all_hap_mask(n_haplotypes, words);
-    let mut groups: Vec<u64> = Vec::with_capacity(n_haplotypes * words);
-    let mut next_groups: Vec<u64> = Vec::with_capacity(n_haplotypes * words);
+    let init_cap = n_haplotypes.min(64).saturating_mul(words);
+    let mut groups: Vec<u64> = Vec::with_capacity(init_cap);
+    let mut next_groups: Vec<u64> = Vec::with_capacity(init_cap);
     let mut seed = vec![0u64; words];
 
     for i in 0..n_variants {

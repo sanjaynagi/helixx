@@ -1,4 +1,9 @@
 //! Coarse-grained Python bindings via PyO3 + zero-copy NumPy arrays.
+//!
+//! # Concurrency contract
+//! Functions releasing the GIL while borrowing C-contiguous NumPy buffers assume the
+//! caller does not mutate those buffers (or any writable alias) concurrently from
+//! another Python thread while the call is executing.
 use crate::{
     Callable, Counts, Region, Window, admixture, adna, ancibd, ancibd_diploid,
     bcf::{BcfDataset, BcfOptions},
@@ -44,6 +49,26 @@ fn checked_width(start: u64, end: u64) -> PyResult<u64> {
     Ok(end.saturating_sub(start).saturating_add(1))
 }
 
+fn c_slice_2d<'a, T: numpy::Element>(arr: &'a PyReadonlyArray2<'_, T>) -> PyResult<&'a [T]> {
+    if !arr.is_c_contiguous() {
+        return Err(PyValueError::new_err(
+            "array must be C-contiguous (row-major)",
+        ));
+    }
+    arr.as_slice()
+        .map_err(|_| PyValueError::new_err("array must be contiguous"))
+}
+
+fn c_slice_3d<'a, T: numpy::Element>(arr: &'a PyReadonlyArray3<'_, T>) -> PyResult<&'a [T]> {
+    if !arr.is_c_contiguous() {
+        return Err(PyValueError::new_err(
+            "array must be C-contiguous (row-major)",
+        ));
+    }
+    arr.as_slice()
+        .map_err(|_| PyValueError::new_err("array must be contiguous"))
+}
+
 fn counts_from_2d(arr: &PyReadonlyArray2<'_, u64>) -> PyResult<Vec<Counts>> {
     let shape = arr.shape();
     if shape[1] < 2 || shape[1] > 4 {
@@ -51,9 +76,7 @@ fn counts_from_2d(arr: &PyReadonlyArray2<'_, u64>) -> PyResult<Vec<Counts>> {
             "allele counts must have 2 to 4 columns",
         ));
     }
-    let slice = arr
-        .as_slice()
-        .map_err(|_| PyValueError::new_err("array must be contiguous"))?;
+    let slice = c_slice_2d(arr)?;
     let w = shape[1];
     let mut out = Vec::with_capacity(shape[0]);
     for row in slice.chunks_exact(w) {
@@ -74,9 +97,7 @@ fn ac2_from_2d(arr: &PyReadonlyArray2<'_, u64>) -> PyResult<Vec<[u64; 2]>> {
     if shape[1] != 2 {
         return Err(PyValueError::new_err("expected biallelic (n, 2) array"));
     }
-    let slice = arr
-        .as_slice()
-        .map_err(|_| PyValueError::new_err("array must be contiguous"))?;
+    let slice = c_slice_2d(arr)?;
     Ok(slice.as_chunks::<2>().0.to_vec())
 }
 
@@ -236,13 +257,19 @@ where
     let done_pair = Arc::new((Mutex::new(false), Condvar::new()));
     let done_worker = Arc::clone(&done_pair);
 
-    let result: crate::Result<T> = std::thread::scope(|scope| {
-        let worker = scope.spawn(move || {
-            let out = f();
-            let (lock, cv) = &*done_worker;
+    struct DoneGuard(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for DoneGuard {
+        fn drop(&mut self) {
+            let (lock, cv) = &*self.0;
             *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
             cv.notify_all();
-            out
+        }
+    }
+
+    let result: crate::Result<T> = std::thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            let _done_guard = DoneGuard(done_worker);
+            f()
         });
 
         let delay_secs = (cfg.delay_ms as f64) * 1e-3;
@@ -252,17 +279,18 @@ where
         let mut jupyter_shown = false;
 
         loop {
-            let is_done = py.detach(|| {
-                let (lock, cv) = &*done_pair;
-                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                if *guard {
-                    return true;
-                }
-                let (g, _) = cv
-                    .wait_timeout(guard, Duration::from_millis(80))
-                    .unwrap_or_else(|e| e.into_inner());
-                *g
-            });
+            let is_done = worker.is_finished()
+                || py.detach(|| {
+                    let (lock, cv) = &*done_pair;
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if *guard {
+                        return true;
+                    }
+                    let (g, _) = cv
+                        .wait_timeout(guard, Duration::from_millis(80))
+                        .unwrap_or_else(|e| e.into_inner());
+                    *g
+                });
 
             if let Some(snap) = handle.snapshot()
                 && !is_done
@@ -589,7 +617,8 @@ fn py_observed_heterozygosity<'py>(
     g: PyReadonlyArray3<'py, i8>,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let s = g.shape();
-    let out = genotype::observed_heterozygosity(g.as_slice()?, s[0], s[1], s[2]).map_err(py_err)?;
+    let out =
+        genotype::observed_heterozygosity(c_slice_3d(&g)?, s[0], s[1], s[2]).map_err(py_err)?;
     Ok(out.into_pyarray(py))
 }
 
@@ -603,7 +632,8 @@ fn py_inbreeding_coefficient<'py>(
     g: PyReadonlyArray3<'py, i8>,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let s = g.shape();
-    let out = genotype::inbreeding_coefficient(g.as_slice()?, s[0], s[1], s[2]).map_err(py_err)?;
+    let out =
+        genotype::inbreeding_coefficient(c_slice_3d(&g)?, s[0], s[1], s[2]).map_err(py_err)?;
     Ok(out.into_pyarray(py))
 }
 
@@ -640,7 +670,7 @@ fn py_weir_cockerham_fst<'py>(
         ));
     }
     let refs: Vec<&[usize]> = subpops.iter().map(Vec::as_slice).collect();
-    let wc = genotype::weir_cockerham_fst(g.as_slice()?, s[0], s[1], &refs, max_allele)
+    let wc = genotype::weir_cockerham_fst(c_slice_3d(&g)?, s[0], s[1], &refs, max_allele)
         .map_err(py_err)?;
     let cols = max_allele + 1;
     let a: Vec<f64> = wc.a.into_iter().flatten().collect();
@@ -666,7 +696,7 @@ fn py_rogers_huff_r<'py>(
     gn: PyReadonlyArray2<'py, i8>,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let s = gn.shape();
-    let slice = gn.as_slice()?;
+    let slice = c_slice_2d(&gn)?;
     let out = run_with_progress(py, || ld::rogers_huff_r(slice, s[0], s[1]))?;
     Ok(out.into_pyarray(py))
 }
@@ -685,7 +715,7 @@ fn py_ld_prune<'py>(
     threshold: f64,
 ) -> PyResult<Bound<'py, PyArray1<bool>>> {
     let s = gn.shape();
-    let slice = gn.as_slice()?;
+    let slice = c_slice_2d(&gn)?;
     let out = run_with_progress(py, || {
         ld::ld_prune(slice, s[0], s[1], size, step, threshold)
     })?;
@@ -707,7 +737,7 @@ fn py_windowed_garud_h<'py>(
     step: usize,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
     let s = h.shape();
-    let slice = h.as_slice()?;
+    let slice = c_slice_2d(&h)?;
     let res = run_with_progress(py, || {
         selection::windowed_garud_h(slice, s[0], s[1], size, step)
     })?;
@@ -732,7 +762,7 @@ fn py_windowed_garud_g<'py>(
     step: usize,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
     let s = gn.shape();
-    let slice = gn.as_slice()?;
+    let slice = c_slice_2d(&gn)?;
     let res = run_with_progress(py, || {
         selection::windowed_garud_g(slice, s[0], s[1], size, step)
     })?;
@@ -783,7 +813,7 @@ fn py_ehh_decay<'py>(
     truncate: bool,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let s = h.shape();
-    let out = selection::ehh_decay(h.as_slice()?, s[0], s[1], truncate).map_err(py_err)?;
+    let out = selection::ehh_decay(c_slice_2d(&h)?, s[0], s[1], truncate).map_err(py_err)?;
     Ok(out.into_pyarray(py))
 }
 
@@ -819,8 +849,8 @@ fn py_xpehh<'py>(
         max_gap,
         callable: Callable::All,
     };
-    let h1_s = h1.as_slice()?;
-    let h2_s = h2.as_slice()?;
+    let h1_s = c_slice_2d(&h1)?;
+    let h2_s = c_slice_2d(&h2)?;
     let pos_s = pos.as_slice()?;
     let out = run_with_progress(py, || {
         selection::xpehh(h1_s, h2_s, s1[1], s2[1], pos_s, opts)
@@ -854,7 +884,7 @@ fn py_ihs<'py>(
         max_gap,
         callable: Callable::All,
     };
-    let h_s = h.as_slice()?;
+    let h_s = c_slice_2d(&h)?;
     let pos_s = pos.as_slice()?;
     let out = run_with_progress(py, || selection::ihs(h_s, s[0], s[1], pos_s, min_maf, opts))?;
     Ok(out.into_pyarray(py))
@@ -871,7 +901,7 @@ fn py_nsl<'py>(
     h: PyReadonlyArray2<'py, i8>,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let s = h.shape();
-    let h_s = h.as_slice()?;
+    let h_s = c_slice_2d(&h)?;
     let out = run_with_progress(py, || selection::nsl(h_s, s[0], s[1]))?;
     Ok(out.into_pyarray(py))
 }
@@ -892,8 +922,8 @@ fn py_xpnsl<'py>(
     if s1[0] != s2[0] {
         return Err(PyValueError::new_err("h1 and h2 row counts must match"));
     }
-    let h1_s = h1.as_slice()?;
-    let h2_s = h2.as_slice()?;
+    let h1_s = c_slice_2d(&h1)?;
+    let h2_s = c_slice_2d(&h2)?;
     let out = run_with_progress(py, || selection::xpnsl(h1_s, h2_s, s1[0], s1[1], s2[1]))?;
     Ok(out.into_pyarray(py))
 }
@@ -917,7 +947,7 @@ fn py_pca<'py>(
     Bound<'py, PyArray2<f64>>,
 )> {
     let s = gn.shape();
-    let gn_s = gn.as_slice()?;
+    let gn_s = c_slice_2d(&gn)?;
     let res = run_with_progress(py, || {
         pca::pca(gn_s, s[0], s[1], n_components, Scaler::Patterson { ploidy })
     })?;
@@ -948,7 +978,7 @@ fn py_pairwise_distance<'py>(
         _ => return Err(PyValueError::new_err(format!("unknown metric {metric}"))),
     };
     let s = x.shape();
-    let x_s = x.as_slice()?;
+    let x_s = c_slice_2d(&x)?;
     let out = run_with_progress(py, || distance::pairwise_distance(x_s, s[0], s[1], m))?;
     Ok(out.into_pyarray(py))
 }
@@ -974,7 +1004,7 @@ fn py_grm<'py>(
         }
     };
     let s = gn.shape();
-    let gn_s = gn.as_slice()?;
+    let gn_s = c_slice_2d(&gn)?;
     let out = run_with_progress(py, || distance::grm(gn_s, s[0], s[1], m))?;
     to_py_arr2(py, out, s[1], s[1])
 }
@@ -990,7 +1020,7 @@ fn py_king_kinship<'py>(
     gn: PyReadonlyArray2<'py, i8>,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let s = gn.shape();
-    let gn_s = gn.as_slice()?;
+    let gn_s = c_slice_2d(&gn)?;
     let out = run_with_progress(py, || distance::king_kinship(gn_s, s[0], s[1]))?;
     Ok(out.into_pyarray(py))
 }
@@ -1016,7 +1046,7 @@ fn py_find_ibd<'py>(
     if s[0] != pos.len() {
         return Err(PyValueError::new_err("gn row count must match pos length"));
     }
-    let gn_s = gn.as_slice()?;
+    let gn_s = c_slice_2d(&gn)?;
     let pos_s = pos.as_slice()?;
     let segs = run_with_progress(py, || {
         ibis::find_ibd(
@@ -1641,7 +1671,7 @@ fn py_windowed_weir_cockerham_fst<'py>(
     }
     let refs: Vec<&[usize]> = subpops.iter().map(Vec::as_slice).collect();
     let wins = genotype::windowed_weir_cockerham_fst(
-        calls.as_slice()?,
+        c_slice_3d(&calls)?,
         shape[0],
         shape[1],
         &refs,
@@ -1746,8 +1776,8 @@ fn py_pc_relate<'py>(
             "pcs row count must match dosages sample count",
         ));
     }
-    let d_s = dosages.as_slice()?;
-    let pc_s = pcs.as_slice()?;
+    let d_s = c_slice_2d(&dosages)?;
+    let pc_s = c_slice_2d(&pcs)?;
     let res = run_with_progress(py, || {
         pc_relate::pc_relate(d_s, ds[0], ds[1], pc_s, ps[1], maf_thresh)
     })?;
@@ -2487,7 +2517,7 @@ fn py_phased_ld_matrix<'py>(
     Bound<'py, PyArray1<u64>>,
 )> {
     let s = haplotypes.shape();
-    let data = haplotypes.as_slice()?;
+    let data = c_slice_2d(&haplotypes)?;
     let rows = run_with_progress(py, || ld::phased_ld_matrix(data, s[0], s[1]))?;
     let n = rows.len();
     let mut d = Vec::with_capacity(n);
@@ -2532,7 +2562,7 @@ fn py_phased_bounded_ld<'py>(
     Bound<'py, PyArray1<u64>>,
 )> {
     let s = haplotypes.shape();
-    let data = haplotypes.as_slice()?;
+    let data = c_slice_2d(&haplotypes)?;
     let pos = positions.as_slice()?;
     let pairs = run_with_progress(py, || {
         ld::phased_bounded_ld(data, pos, s[1], max_distance, min_r2)
@@ -2586,7 +2616,7 @@ fn py_phased_ld_decay<'py>(
     Bound<'py, PyArray1<f64>>,
 )> {
     let s = haplotypes.shape();
-    let data = haplotypes.as_slice()?;
+    let data = c_slice_2d(&haplotypes)?;
     let pos = positions.as_slice()?;
     let bins = run_with_progress(py, || {
         ld::phased_ld_decay(data, pos, s[1], max_distance, bin_size)
@@ -2684,8 +2714,8 @@ fn py_gwas_linear<'py>(
             "y row count must match dosages sample count",
         ));
     }
-    let g_data = dosages.as_slice()?;
-    let y_data = y.as_slice()?;
+    let g_data = c_slice_2d(&dosages)?;
+    let y_data = c_slice_2d(&y)?;
     let c_pair = match &covars {
         Some(c) => {
             if c.shape()[0] != gs[1] {
@@ -2693,7 +2723,7 @@ fn py_gwas_linear<'py>(
                     "covars row count must match dosages sample count",
                 ));
             }
-            Some((c.as_slice()?, c.shape()[1]))
+            Some((c_slice_2d(c)?, c.shape()[1]))
         }
         None => None,
     };
@@ -2747,7 +2777,7 @@ fn py_gwas_logistic<'py>(
             "y length must match dosages sample count",
         ));
     }
-    let g_data = dosages.as_slice()?;
+    let g_data = c_slice_2d(&dosages)?;
     let y_data = y.as_slice()?;
     let c_pair = match &covars {
         Some(c) => {
@@ -2756,7 +2786,7 @@ fn py_gwas_logistic<'py>(
                     "covars row count must match dosages sample count",
                 ));
             }
-            Some((c.as_slice()?, c.shape()[1]))
+            Some((c_slice_2d(c)?, c.shape()[1]))
         }
         None => None,
     };
@@ -2808,10 +2838,10 @@ fn py_prs_score<'py>(
     impute_mean: bool,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let s = dosages.shape();
-    let d = dosages.as_slice()?.to_vec();
-    let w = weights.as_slice()?.to_vec();
+    let d = c_slice_2d(&dosages)?;
+    let w = weights.as_slice()?;
     let scores = py
-        .detach(move || statgen::prs_score(&d, s[0], s[1], &w, impute_mean))
+        .detach(move || statgen::prs_score(d, s[0], s[1], w, impute_mean))
         .map_err(py_err)?;
     Ok(scores.into_pyarray(py))
 }
@@ -2876,7 +2906,7 @@ fn py_admixture_em<'py>(
     accelerate: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let s = dosages.shape();
-    let data = dosages.as_slice()?;
+    let data = c_slice_2d(&dosages)?;
     let opts = admixture::AdmixtureOptions {
         k,
         max_iter,
@@ -2923,10 +2953,10 @@ fn py_ancibd_hap<'py>(
         ));
     }
     let n_samples = s[1] / 2;
-    let hp = hap_probs.as_slice()?.to_vec();
-    let pos = positions.as_slice()?.to_vec();
-    let cm = map_cm.as_slice()?.to_vec();
-    let af_vec = af.map(|a| a.as_slice().map(<[f64]>::to_vec)).transpose()?;
+    let hp = c_slice_2d(&hap_probs)?;
+    let pos = positions.as_slice()?;
+    let cm = map_cm.as_slice()?;
+    let af_s = af.as_ref().map(|a| a.as_slice()).transpose()?;
     let opts = ancibd::AncIbdOptions {
         ibd_in,
         ibd_out,
@@ -2939,7 +2969,7 @@ fn py_ancibd_hap<'py>(
         min_snps,
     };
     let segs = run_with_progress(py, || {
-        ancibd::ancibd_hap(&hp, &pos, &cm, af_vec.as_deref(), n_samples, opts)
+        ancibd::ancibd_hap(hp, pos, cm, af_s, n_samples, opts)
     })?;
     let out = PyList::empty(py);
     for seg in segs {
@@ -2990,10 +3020,10 @@ fn py_ancibd_gp<'py>(
         ));
     }
     let n_samples = s[1];
-    let gp_vec = gp.as_slice()?.to_vec();
-    let pos = positions.as_slice()?.to_vec();
-    let cm = map_cm.as_slice()?.to_vec();
-    let af_vec = af.map(|a| a.as_slice().map(<[f64]>::to_vec)).transpose()?;
+    let gp_s = c_slice_3d(&gp)?;
+    let pos = positions.as_slice()?;
+    let cm = map_cm.as_slice()?;
+    let af_s = af.as_ref().map(|a| a.as_slice()).transpose()?;
     let opts = ancibd::AncIbdOptions {
         ibd_in,
         ibd_out,
@@ -3006,7 +3036,7 @@ fn py_ancibd_gp<'py>(
         min_snps,
     };
     let segs = run_with_progress(py, || {
-        ancibd::ancibd_gp(&gp_vec, &pos, &cm, af_vec.as_deref(), n_samples, opts)
+        ancibd::ancibd_gp(gp_s, pos, cm, af_s, n_samples, opts)
     })?;
     let out = PyList::empty(py);
     for seg in segs {
@@ -3055,10 +3085,10 @@ fn py_ancibd_posteriors_hap<'py>(
         ));
     }
     let n_samples = s[1] / 2;
-    let hp = hap_probs.as_slice()?.to_vec();
-    let pos = positions.as_slice()?.to_vec();
-    let cm = map_cm.as_slice()?.to_vec();
-    let af_vec = af.map(|a| a.as_slice().map(<[f64]>::to_vec)).transpose()?;
+    let hp = c_slice_2d(&hap_probs)?;
+    let pos = positions.as_slice()?;
+    let cm = map_cm.as_slice()?;
+    let af_s = af.as_ref().map(|a| a.as_slice()).transpose()?;
     let opts = ancibd::AncIbdOptions {
         ibd_in,
         ibd_out,
@@ -3068,9 +3098,7 @@ fn py_ancibd_posteriors_hap<'py>(
         ..ancibd::AncIbdOptions::default()
     };
     let post = py
-        .detach(move || {
-            ancibd::ancibd_posteriors_hap(&hp, &pos, &cm, af_vec.as_deref(), n_samples, i, j, opts)
-        })
+        .detach(move || ancibd::ancibd_posteriors_hap(hp, pos, cm, af_s, n_samples, i, j, opts))
         .map_err(py_err)?;
     Ok(post.into_pyarray(py))
 }
@@ -3084,7 +3112,17 @@ fn py_ancibd_posteriors_hap<'py>(
 /// matching `ancibd_gp` so true full-sibling tracks are not fragmented at `IBD1 <-> IBD2` switches).
 /// Use `ancibd_gp_posteriors` for mutually exclusive `[P(IBD0), P(IBD1), P(IBD2)]` tracks.
 ///
-/// Inspiration: Ringbauer et al. (2024), "Accurate detection of identity-by-descent segments in human ancient DNA", DOI: `10.1038/s41588-023-01582-w` (extended to 3-state unphased diploid `IBD0`/`IBD1`/`IBD2`).
+/// Provenance: Custom `helixx` method — **not** a direct port of `hringbauer/ancIBD`
+/// (whose core model is a 5-state phased haplotype-sharing HMM, with optional phased
+/// `IBD2=True` in v0.6+, not an unphased 3-state diploid `GP` HMM). Combines classical
+/// 3-state `{IBD0, IBD1, IBD2}` HMM modeling and genotype-uncertainty IBD-tract inference
+/// with the `ancIBD` segment-calling workflow, HWE-mixing error smoothing, and 5-float
+/// sample-major pre-packing.
+///
+/// Citation: Purcell et al. (2007), "PLINK: A Tool Set for Whole-Genome Association and Population-Based Linkage Analyses", DOI: `10.1086/519795`.
+/// Citation: Albrechtsen et al. (2009), "Relatedness mapping and tracts of relatedness for genome-wide data in the presence of linkage disequilibrium", DOI: `10.1002/gepi.20378`.
+/// Citation: Severson, Korneliussen & Moltke (2022), "LocalNgsRelate: a software tool for inferring IBD sharing along the genome between pairs of individuals from low-depth NGS data", DOI: `10.1093/bioinformatics/btab732`.
+/// Citation: Ringbauer et al. (2024), "Accurate detection of identity-by-descent segments in human ancient DNA", DOI: `10.1038/s41588-023-01582-w`.
 #[pyfunction]
 #[pyo3(name = "ancibd_gp_ibd2", signature = (gp, positions, map_cm, af=None, r01=1.0, r10=10.0, r12=5.0, r21=10.0, r02=0.0, r20=0.0, error_rate=0.001, min_af=0.01, post_thresh=0.95, max_gap_cm=0.75, min_cm=8.0, min_snps=220))]
 #[allow(clippy::too_many_arguments)]
@@ -3114,10 +3152,10 @@ fn py_ancibd_gp_ibd2<'py>(
         ));
     }
     let n_samples = s[1];
-    let gp_vec = gp.as_slice()?.to_vec();
-    let pos = positions.as_slice()?.to_vec();
-    let cm = map_cm.as_slice()?.to_vec();
-    let af_vec = af.map(|a| a.as_slice().map(<[f64]>::to_vec)).transpose()?;
+    let gp_s = c_slice_3d(&gp)?;
+    let pos = positions.as_slice()?;
+    let cm = map_cm.as_slice()?;
+    let af_s = af.as_ref().map(|a| a.as_slice()).transpose()?;
     let opts = ancibd_diploid::AncIbdDiploidOptions {
         r01,
         r10,
@@ -3133,7 +3171,7 @@ fn py_ancibd_gp_ibd2<'py>(
         min_snps,
     };
     let segs = run_with_progress(py, || {
-        ancibd_diploid::ancibd_gp_ibd2(&gp_vec, &pos, &cm, af_vec.as_deref(), n_samples, opts)
+        ancibd_diploid::ancibd_gp_ibd2(gp_s, pos, cm, af_s, n_samples, opts)
     })?;
     let out = PyList::empty(py);
     for seg in segs {
@@ -3159,7 +3197,14 @@ fn py_ancibd_gp_ibd2<'py>(
 /// Compute per-variant 3-state `[P(IBD0), P(IBD1), P(IBD2)]` posteriors of shape `(n_variants, 3)`
 /// for sample pair `(i, j)` from unphased diploid genotype posterior triples `gp` of shape `(n_variants, n_samples, 3)`.
 ///
-/// Inspiration: Ringbauer et al. (2024), "Accurate detection of identity-by-descent segments in human ancient DNA", DOI: `10.1038/s41588-023-01582-w` (extended to 3-state unphased diploid `IBD0`/`IBD1`/`IBD2`).
+/// Provenance: Custom `helixx` method — **not** a direct port of `hringbauer/ancIBD`
+/// (whose core model is a 5-state phased haplotype-sharing HMM, with optional phased
+/// `IBD2=True` in v0.6+, not an unphased 3-state diploid `GP` HMM).
+///
+/// Citation: Purcell et al. (2007), "PLINK: A Tool Set for Whole-Genome Association and Population-Based Linkage Analyses", DOI: `10.1086/519795`.
+/// Citation: Albrechtsen et al. (2009), "Relatedness mapping and tracts of relatedness for genome-wide data in the presence of linkage disequilibrium", DOI: `10.1002/gepi.20378`.
+/// Citation: Severson, Korneliussen & Moltke (2022), "LocalNgsRelate: a software tool for inferring IBD sharing along the genome between pairs of individuals from low-depth NGS data", DOI: `10.1093/bioinformatics/btab732`.
+/// Citation: Ringbauer et al. (2024), "Accurate detection of identity-by-descent segments in human ancient DNA", DOI: `10.1038/s41588-023-01582-w`.
 #[pyfunction]
 #[pyo3(name = "ancibd_gp_posteriors", signature = (gp, positions, map_cm, i, j, af=None, r01=1.0, r10=10.0, r12=5.0, r21=10.0, r02=0.0, r20=0.0, error_rate=0.001, min_af=0.01))]
 #[allow(clippy::too_many_arguments)]
@@ -3187,10 +3232,10 @@ fn py_ancibd_gp_posteriors<'py>(
         ));
     }
     let n_samples = s[1];
-    let gp_vec = gp.as_slice()?.to_vec();
-    let pos = positions.as_slice()?.to_vec();
-    let cm = map_cm.as_slice()?.to_vec();
-    let af_vec = af.map(|a| a.as_slice().map(<[f64]>::to_vec)).transpose()?;
+    let gp_s = c_slice_3d(&gp)?;
+    let pos = positions.as_slice()?;
+    let cm = map_cm.as_slice()?;
+    let af_s = af.as_ref().map(|a| a.as_slice()).transpose()?;
     let opts = ancibd_diploid::AncIbdDiploidOptions {
         r01,
         r10,
@@ -3204,16 +3249,7 @@ fn py_ancibd_gp_posteriors<'py>(
     };
     let post = py
         .detach(move || {
-            ancibd_diploid::ancibd_gp_posteriors(
-                &gp_vec,
-                &pos,
-                &cm,
-                af_vec.as_deref(),
-                n_samples,
-                i,
-                j,
-                opts,
-            )
+            ancibd_diploid::ancibd_gp_posteriors(gp_s, pos, cm, af_s, n_samples, i, j, opts)
         })
         .map_err(py_err)?;
     let nv = post.len();
@@ -3231,7 +3267,7 @@ fn py_pseudohaploid_pmr<'py>(
     calls: PyReadonlyArray2<'py, i8>,
 ) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<u64>>)> {
     let s = calls.shape();
-    let data = calls.as_slice()?;
+    let data = c_slice_2d(&calls)?;
     let (pmr, cnt) = run_with_progress(py, || adna::pseudohaploid_pmr(data, s[0], s[1]))?;
     Ok((pmr.into_pyarray(py), cnt.into_pyarray(py)))
 }
@@ -3393,35 +3429,21 @@ fn py_burden_test<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let shape = dosages.shape();
     let (nv, ns) = (shape[0], shape[1]);
-    let g = dosages.as_slice()?.to_vec();
-    let yv = y.as_slice()?.to_vec();
-    let (cov, n_cov) = match covars {
+    let g = c_slice_2d(&dosages)?;
+    let yv = y.as_slice()?;
+    let (cov, n_cov) = match &covars {
         Some(c) => {
             let cs = c.shape();
             if cs[0] != ns {
                 return Err(PyValueError::new_err("covars rows must match n_samples"));
             }
-            (Some(c.as_slice()?.to_vec()), cs[1])
+            (Some(c_slice_2d(c)?), cs[1])
         }
         None => (None, 0),
     };
-    let ws = match weights {
-        Some(w) => Some(w.as_slice()?.to_vec()),
-        None => None,
-    };
+    let ws = weights.as_ref().map(|w| w.as_slice()).transpose()?;
     let res = py
-        .detach(move || {
-            rare::burden_test(
-                &g,
-                nv,
-                ns,
-                &yv,
-                cov.as_deref(),
-                n_cov,
-                ws.as_deref(),
-                maf_max,
-            )
-        })
+        .detach(move || rare::burden_test(g, nv, ns, yv, cov, n_cov, ws, maf_max))
         .map_err(py_err)?;
     set_test_to_dict(py, res)
 }
@@ -3442,35 +3464,21 @@ fn py_skat_test<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let shape = dosages.shape();
     let (nv, ns) = (shape[0], shape[1]);
-    let g = dosages.as_slice()?.to_vec();
-    let yv = y.as_slice()?.to_vec();
-    let (cov, n_cov) = match covars {
+    let g = c_slice_2d(&dosages)?;
+    let yv = y.as_slice()?;
+    let (cov, n_cov) = match &covars {
         Some(c) => {
             let cs = c.shape();
             if cs[0] != ns {
                 return Err(PyValueError::new_err("covars rows must match n_samples"));
             }
-            (Some(c.as_slice()?.to_vec()), cs[1])
+            (Some(c_slice_2d(c)?), cs[1])
         }
         None => (None, 0),
     };
-    let ws = match weights {
-        Some(w) => Some(w.as_slice()?.to_vec()),
-        None => None,
-    };
+    let ws = weights.as_ref().map(|w| w.as_slice()).transpose()?;
     let res = py
-        .detach(move || {
-            rare::skat_test(
-                &g,
-                nv,
-                ns,
-                &yv,
-                cov.as_deref(),
-                n_cov,
-                ws.as_deref(),
-                maf_max,
-            )
-        })
+        .detach(move || rare::skat_test(g, nv, ns, yv, cov, n_cov, ws, maf_max))
         .map_err(py_err)?;
     set_test_to_dict(py, res)
 }
@@ -3494,21 +3502,21 @@ fn py_scan_genes<'py>(
 ) -> PyResult<Bound<'py, PyList>> {
     let shape = dosages.shape();
     let (nv, ns) = (shape[0], shape[1]);
-    let pos = positions.as_slice()?.to_vec();
+    let pos = positions.as_slice()?;
     if pos.len() != nv {
         return Err(PyValueError::new_err(
             "positions length must match dosages rows",
         ));
     }
-    let g = dosages.as_slice()?.to_vec();
-    let yv = y.as_slice()?.to_vec();
-    let (cov, n_cov) = match covars {
+    let g = c_slice_2d(&dosages)?;
+    let yv = y.as_slice()?;
+    let (cov, n_cov) = match &covars {
         Some(c) => {
             let cs = c.shape();
             if cs[0] != ns {
                 return Err(PyValueError::new_err("covars rows must match n_samples"));
             }
-            (Some(c.as_slice()?.to_vec()), cs[1])
+            (Some(c_slice_2d(c)?), cs[1])
         }
         None => (None, 0),
     };
@@ -3520,17 +3528,7 @@ fn py_scan_genes<'py>(
                 .as_ref()
                 .map(|v| v.iter().map(String::as_str).collect());
             let feats = intervals::read_gff(&gff_owned, ft_refs.as_deref())?;
-            rare::scan_genes(
-                &g,
-                &pos,
-                ns,
-                &contig_owned,
-                &feats,
-                &yv,
-                cov.as_deref(),
-                n_cov,
-                maf_max,
-            )
+            rare::scan_genes(g, pos, ns, &contig_owned, &feats, yv, cov, n_cov, maf_max)
         })
         .map_err(py_err)?;
     let out = PyList::empty(py);
@@ -3570,15 +3568,15 @@ fn py_prs_ct_tune<'py>(
         ));
     }
     let n_val = vs[1];
-    let g = val_dosages.as_slice()?.to_vec();
-    let pos = positions.as_slice()?.to_vec();
-    let yv = y_val.as_slice()?.to_vec();
-    let bs = betas.as_slice()?.to_vec();
-    let ps = p_values.as_slice()?.to_vec();
+    let g = c_slice_2d(&val_dosages)?;
+    let pos = positions.as_slice()?;
+    let yv = y_val.as_slice()?;
+    let bs = betas.as_slice()?;
+    let ps = p_values.as_slice()?;
     let pg = p_grid.unwrap_or_else(|| vec![5e-8, 1e-6, 1e-4, 1e-3, 1e-2, 0.05, 0.1, 0.5, 1.0]);
     let rg = r2_grid.unwrap_or_else(|| vec![0.1, 0.2, 0.5]);
     let res = py
-        .detach(move || prs::prs_ct_tune(&g, &pos, n_val, &yv, &bs, &ps, max_dist_bp, &pg, &rg))
+        .detach(move || prs::prs_ct_tune(g, pos, n_val, yv, bs, ps, max_dist_bp, &pg, &rg))
         .map_err(py_err)?;
     let out = PyDict::new(py);
     out.set_item("best_p_thresh", res.best_p_thresh)?;
@@ -3600,10 +3598,10 @@ fn py_prs_ridge<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let shape = dosages.shape();
     let (nv, ns) = (shape[0], shape[1]);
-    let g = dosages.as_slice()?.to_vec();
-    let yv = y.as_slice()?.to_vec();
+    let g = c_slice_2d(&dosages)?;
+    let yv = y.as_slice()?;
     let res = py
-        .detach(move || prs::prs_ridge(&g, nv, ns, &yv, lambda_val))
+        .detach(move || prs::prs_ridge(g, nv, ns, yv, lambda_val))
         .map_err(py_err)?;
     let out = PyDict::new(py);
     out.set_item("lambda", res.lambda)?;

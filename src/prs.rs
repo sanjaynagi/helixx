@@ -112,6 +112,36 @@ pub fn prs_ct_tune(
     }
     let min_r2 = r2_grid.iter().copied().fold(f64::INFINITY, f64::min);
     let pairs = ld::bounded_ld(val_dosages, positions, n_val, max_dist_bp, min_r2)?;
+    let edges: Vec<(usize, usize, f64)> = pairs.iter().map(|p| (p.i, p.j, p.r * p.r)).collect();
+    let masked_p: Vec<f64> = p_values
+        .iter()
+        .zip(betas)
+        .map(|(&p, &b)| {
+            if b.is_finite() && b != 0.0 {
+                p
+            } else {
+                f64::NAN
+            }
+        })
+        .collect();
+    let row_means: Vec<f64> = (0..nv)
+        .map(|idx| {
+            let row = &val_dosages[idx * n_val..(idx + 1) * n_val];
+            let mut called = 0u64;
+            let mut sum = 0i64;
+            for &g in row {
+                if g >= 0 {
+                    called += 1;
+                    sum += i64::from(g);
+                }
+            }
+            if called > 0 {
+                sum as f64 / called as f64
+            } else {
+                0.0
+            }
+        })
+        .collect();
 
     let mut best = CtPrsResult {
         best_p_thresh: p_grid[0],
@@ -123,7 +153,7 @@ pub fn prs_ct_tune(
     let mut scores = vec![0.0f64; n_val];
     for &r2_t in r2_grid {
         for &p_t in p_grid {
-            let clumps = statgen::ld_clump_from_dosage_pairs(p_values, &pairs, p_t, p_t, r2_t)?;
+            let clumps = statgen::ld_clump(&masked_p, &edges, p_t, p_t, r2_t)?;
             scores.fill(0.0);
             let mut weights = Vec::with_capacity(clumps.len());
             for c in clumps {
@@ -134,19 +164,7 @@ pub fn prs_ct_tune(
                 }
                 weights.push((idx, w));
                 let row = &val_dosages[idx * n_val..(idx + 1) * n_val];
-                let mut called = 0u64;
-                let mut sum = 0i64;
-                for &g in row {
-                    if g >= 0 {
-                        called += 1;
-                        sum += i64::from(g);
-                    }
-                }
-                let mu = if called > 0 {
-                    sum as f64 / called as f64
-                } else {
-                    0.0
-                };
+                let mu = row_means[idx];
                 for (sc, &g) in scores.iter_mut().zip(row) {
                     *sc += w * if g < 0 { mu } else { g as f64 };
                 }

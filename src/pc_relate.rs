@@ -591,7 +591,7 @@ pub fn pc_relate(
         return Err("invalid PCs shape for pc_relate".into());
     }
     if !(0.0..0.5).contains(&maf_thresh) {
-        return Err("maf_thresh must be in (0, 0.5)".into());
+        return Err("maf_thresh must be in [0, 0.5)".into());
     }
     let pairs = n_samples.saturating_mul(n_samples.saturating_sub(1)) / 2;
     if pairs == 0 || n_variants == 0 {

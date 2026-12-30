@@ -50,6 +50,16 @@ fn read_u32(r: &mut impl Read) -> Result<u32> {
     Ok(u32::from_le_bytes(b))
 }
 
+fn read_u32_opt(r: &mut impl Read) -> Result<Option<u32>> {
+    let mut b = [0u8; 4];
+    let n = r.read(&mut b[..1])?;
+    if n == 0 {
+        return Ok(None);
+    }
+    r.read_exact(&mut b[1..])?;
+    Ok(Some(u32::from_le_bytes(b)))
+}
+
 fn detect_gzip(path: &Path) -> Result<bool> {
     let mut f = File::open(path)?;
     let mut m = [0u8; 2];
@@ -82,7 +92,7 @@ fn open_bcf_stream(path: &Path, is_gzip: bool, offset: u64) -> Result<Box<dyn Re
 
 /// Extract `ID=<name>` and optional `IDX=<n>` from a BCF/VCF `##contig` / `##FILTER` / `##FORMAT` line,
 /// respecting double-quoted values (e.g., `Description="a, IDX=99"`).
-fn parse_header_kv(line: &str) -> (Option<String>, Option<u32>) {
+fn parse_header_kv_strict(line: &str) -> Result<(Option<String>, Option<u32>)> {
     let mut id = None;
     let mut idx = None;
     if let Some(start) = line.find('<')
@@ -93,11 +103,15 @@ fn parse_header_kv(line: &str) -> (Option<String>, Option<u32>) {
         let mut in_quotes = false;
         let mut escaped = false;
         let mut seg_start = 0usize;
+        let mut bad_idx = false;
         let mut handle = |item: &str| {
             if let Some(v) = item.strip_prefix("ID=") {
                 id = Some(v.to_owned());
             } else if let Some(v) = item.strip_prefix("IDX=") {
-                idx = v.parse::<u32>().ok();
+                match v.parse::<u32>() {
+                    Ok(n) => idx = Some(n),
+                    Err(_) => bad_idx = true,
+                }
             }
         };
         for (i, ch) in inner.char_indices() {
@@ -115,8 +129,15 @@ fn parse_header_kv(line: &str) -> (Option<String>, Option<u32>) {
             }
         }
         handle(&inner[seg_start..]);
+        if bad_idx {
+            return Err("invalid IDX value in BCF header".into());
+        }
     }
-    (id, idx)
+    Ok((id, idx))
+}
+
+fn parse_header_kv(line: &str) -> (Option<String>, Option<u32>) {
+    parse_header_kv_strict(line).unwrap_or((None, None))
 }
 
 /// Read a BCF typed-value header byte: returns `(type_id, count, bytes_consumed)`.
@@ -463,6 +484,8 @@ impl BcfDataset {
 
         let mut contigs = Vec::new();
         let mut contig_lookup = HashMap::new();
+        let mut used_rids: HashMap<usize, String> = HashMap::new();
+        let mut next_rid = 0usize;
         let mut samples = Vec::new();
         let mut filter_ids = HashMap::new();
         // BCF v2.2 shares a single deduplicated BCF_DT_ID dictionary across FILTER/INFO/FORMAT,
@@ -493,11 +516,46 @@ impl BcfDataset {
 
         for line in header_str.lines() {
             if let Some(rest) = line.strip_prefix("##contig=") {
-                let (id, _) = parse_header_kv(rest);
+                let (id, explicit) = parse_header_kv_strict(rest)?;
                 if let Some(name) = id {
-                    let cid = contigs.len();
-                    contig_lookup.insert(name.clone(), cid);
-                    contigs.push(name);
+                    let rid = match explicit {
+                        Some(idx) => {
+                            if idx > i32::MAX as u32 {
+                                return Err(format!(
+                                    "BCF contig IDX {idx} exceeds i32::MAX for '{name}'"
+                                )
+                                .into());
+                            }
+                            idx as usize
+                        }
+                        None => next_rid,
+                    };
+                    let is_new = match contig_lookup.entry(name.clone()) {
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert(rid);
+                            true
+                        }
+                        std::collections::hash_map::Entry::Occupied(e) => {
+                            if *e.get() != rid {
+                                return Err(
+                                    format!("conflicting BCF IDX for contig '{name}'").into()
+                                );
+                            }
+                            false
+                        }
+                    };
+                    if let Some(prev_name) = used_rids.insert(rid, name.clone())
+                        && prev_name != name
+                    {
+                        return Err(format!(
+                            "duplicate BCF contig IDX {rid} for '{prev_name}' and '{name}'"
+                        )
+                        .into());
+                    }
+                    next_rid = next_rid.max(rid.saturating_add(1));
+                    if is_new {
+                        contigs.push(name);
+                    }
                 }
             } else if let Some(rest) = line.strip_prefix("##FILTER=") {
                 let (id, explicit) = parse_header_kv(rest);
@@ -617,17 +675,10 @@ impl BcfDataset {
         let mut prev_kept = 0u64;
 
         loop {
-            let l_shared = match read_u32(&mut reader) {
-                Ok(v) => v as usize,
-                Err(e) => {
-                    if e.downcast_ref::<std::io::Error>()
-                        .is_some_and(|io| io.kind() == std::io::ErrorKind::UnexpectedEof)
-                    {
-                        break;
-                    }
-                    return Err(e);
-                }
+            let Some(l_shared_u32) = read_u32_opt(&mut reader)? else {
+                break;
             };
+            let l_shared = l_shared_u32 as usize;
             let l_indiv = read_u32(&mut reader)? as usize;
             shared.resize(l_shared, 0);
             indiv.resize(l_indiv, 0);
@@ -856,15 +907,18 @@ impl BcfDataset {
                 let mut site_het = 0u64;
                 let mut site_hr = 0u64;
                 let mut site_ha = 0u64;
+                let mut site_diploid = true;
                 for (out_s, &src_s) in selected.iter().enumerate() {
                     let call = &calls[src_s * ploidy..(src_s + 1) * ploidy];
                     let mut first = None;
                     let mut het = false;
                     let mut missing = false;
+                    let mut eff_ploidy = 0usize;
                     for &a in call {
                         if a == -2 {
                             continue;
                         }
+                        eff_ploidy += 1;
                         if a < 0 {
                             missing = true;
                         } else if (a as usize) < n_alleles {
@@ -881,6 +935,9 @@ impl BcfDataset {
                     if missing || first.is_none() {
                         acc.samples.n_missing[out_s] += 1;
                     } else {
+                        if eff_ploidy != 2 {
+                            site_diploid = false;
+                        }
                         acc.samples.n_called[out_s] += 1;
                         site_called += 1;
                         if het {
@@ -905,6 +962,7 @@ impl BcfDataset {
                     site_het,
                     site_hr,
                     site_ha,
+                    site_diploid,
                 );
                 n_records += 1;
                 Ok(())

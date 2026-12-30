@@ -612,9 +612,57 @@ impl ReadableStorageTraits for CloudStore {
             }
         }
 
+        let fetch_cached_range = |rel: &str,
+                                  header: String,
+                                  expected_len: Option<u64>,
+                                  is_coalesced: bool,
+                                  buf: &mut Vec<u8>|
+         -> Result<Option<u16>, StorageError> {
+            if let Some(dc) = &self.disk_cache {
+                let ck = self.cache_key(rel, Some(&header));
+                if dc.read(&ck, buf) {
+                    if !is_coalesced
+                        && let Some(want) = expected_len
+                        && (buf.len() as u64) != want
+                    {
+                        return Err(StorageError::from(
+                            "cached cloud partial range length mismatch",
+                        ));
+                    }
+                    return Ok(Some(206));
+                }
+                let Some(c) = self.fetch_into(rel, Some(header), buf)? else {
+                    return Ok(None);
+                };
+                if c == 206 {
+                    if !is_coalesced
+                        && let Some(want) = expected_len
+                        && (buf.len() as u64) != want
+                    {
+                        return Err(StorageError::from("cloud partial range length mismatch"));
+                    }
+                    dc.write(&ck, buf);
+                }
+                Ok(Some(c))
+            } else {
+                let Some(c) = self.fetch_into(rel, Some(header), buf)? else {
+                    return Ok(None);
+                };
+                if c == 206
+                    && !is_coalesced
+                    && let Some(want) = expected_len
+                    && (buf.len() as u64) != want
+                {
+                    return Err(StorageError::from("cloud partial range length mismatch"));
+                }
+                Ok(Some(c))
+            }
+        };
+
         // Fast path for a single bounded/unbounded range.
         if resolved.len() == 1 {
             let (_, start, end) = resolved[0];
+            let expected_len = end.map(|e| e.saturating_sub(start));
             let header = match end {
                 Some(e) if e > start => format!("bytes={start}-{}", e - 1),
                 Some(_) => {
@@ -623,29 +671,16 @@ impl ReadableStorageTraits for CloudStore {
                 None => format!("bytes={start}-"),
             };
             let mut buf = Vec::new();
-            let code = if let Some(dc) = &self.disk_cache {
-                let ck = self.cache_key(rel, Some(&header));
-                if dc.read(&ck, &mut buf) {
-                    206
-                } else {
-                    let Some(c) = self.fetch_into(rel, Some(header), &mut buf)? else {
-                        return Ok(None);
-                    };
-                    if c == 206 {
-                        dc.write(&ck, &buf);
-                    }
-                    c
-                }
-            } else {
-                let Some(c) = self.fetch_into(rel, Some(header), &mut buf)? else {
-                    return Ok(None);
-                };
-                c
+            let Some(code) = fetch_cached_range(rel, header, expected_len, false, &mut buf)? else {
+                return Ok(None);
             };
             let slice = if code == 200 {
                 let s = start as usize;
-                let e = end.map_or(buf.len(), |v| (v as usize).min(buf.len()));
-                if s > buf.len() || e < s {
+                let e = match end {
+                    Some(v) => v as usize,
+                    None => buf.len(),
+                };
+                if s > buf.len() || e > buf.len() || e < s {
                     return Err(StorageError::from("cloud range out of bounds"));
                 }
                 buf[s..e].to_vec()
@@ -692,25 +727,10 @@ impl ReadableStorageTraits for CloudStore {
                 Some(_) => return Ok(Some(Vec::new())),
                 None => format!("bytes={c_start}-"),
             };
+            let expected_len = c_end.map(|e| e.saturating_sub(c_start));
             let mut buf = Vec::new();
-            let code = if let Some(dc) = &self.disk_cache {
-                let ck = self.cache_key(rel, Some(&header));
-                if dc.read(&ck, &mut buf) {
-                    206
-                } else {
-                    let Some(c) = self.fetch_into(rel, Some(header), &mut buf)? else {
-                        return Ok(None);
-                    };
-                    if c == 206 {
-                        dc.write(&ck, &buf);
-                    }
-                    c
-                }
-            } else {
-                let Some(c) = self.fetch_into(rel, Some(header), &mut buf)? else {
-                    return Ok(None);
-                };
-                c
+            let Some(code) = fetch_cached_range(rel, header, expected_len, true, &mut buf)? else {
+                return Ok(None);
             };
             let base = if code == 200 { 0u64 } else { c_start };
             let mut extracted = Vec::with_capacity(items.len());

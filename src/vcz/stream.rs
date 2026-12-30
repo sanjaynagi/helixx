@@ -4,9 +4,7 @@ pub use crate::io::{DosageBlock, QcSummary, RegionQuery, SampleQc};
 use crate::io::{QcAccumulator, resolve_population_map, resolve_sample_indices};
 use crate::{
     Counts, Region, Result,
-    vcz::{
-        Block, Dataset, Filter, Options, Plan, Query, chunk, decode_blosc, grid_shape, gt_chunk,
-    },
+    vcz::{Block, Dataset, Filter, Options, Plan, Query, decode_blosc, grid_shape, gt_chunk},
 };
 use zarrs::array::data_type;
 
@@ -100,88 +98,6 @@ fn for_each_gt_tile<'a, T>(
     final_res
 }
 
-fn read_allele_pair_bytes(
-    ds: &Dataset,
-    k: u64,
-    rows: &[usize],
-    b: &mut Block,
-) -> Result<Vec<(u8, u8)>> {
-    let width = ds.alleles.shape()[1] as usize;
-    let mut out = Vec::with_capacity(rows.len());
-    if ds.allele_direct
-        && super::read_blosc_bytes(&ds.store, &ds.alleles, &[k, 0], 1, None, 64 << 20, b)?
-    {
-        let raw = &b.raw;
-        if raw.len() < 4 {
-            return Err("truncated allele chunk".into());
-        }
-        let mut cursor = 4usize;
-        let mut row_idx = 0usize;
-        for &target in rows {
-            while row_idx < target {
-                for _ in 0..width {
-                    let lb = raw
-                        .get(cursor..cursor + 4)
-                        .ok_or("invalid allele offsets")?;
-                    let len = u32::from_le_bytes(lb.try_into().unwrap()) as usize;
-                    cursor = cursor
-                        .checked_add(4)
-                        .and_then(|c| c.checked_add(len))
-                        .filter(|&e| e <= raw.len())
-                        .ok_or("invalid allele offsets")?;
-                }
-                row_idx += 1;
-            }
-            let mut ref_b = 0u8;
-            let mut alt_b = 0u8;
-            for j in 0..width {
-                let lb = raw
-                    .get(cursor..cursor + 4)
-                    .ok_or("invalid allele offsets")?;
-                let len = u32::from_le_bytes(lb.try_into().unwrap()) as usize;
-                let start = cursor + 4;
-                let end = start
-                    .checked_add(len)
-                    .filter(|&e| e <= raw.len())
-                    .ok_or("invalid allele offsets")?;
-                if j == 0 && len > 0 {
-                    ref_b = raw[start];
-                } else if j == 1 && len > 0 {
-                    alt_b = raw[start];
-                }
-                cursor = end;
-            }
-            out.push((ref_b, alt_b));
-            row_idx += 1;
-        }
-        return Ok(out);
-    }
-    let zarrs::array::ArrayBytes::Variable(values) = chunk(&ds.alleles, &[k, 0])? else {
-        return Err("expected variable length alleles".into());
-    };
-    let offsets = values.offsets();
-    for &r in rows {
-        let p0 = offsets[r * width]..offsets[r * width + 1];
-        let ref_b = values
-            .bytes()
-            .get(p0)
-            .and_then(|s| s.first().copied())
-            .unwrap_or(0);
-        let alt_b = if width >= 2 {
-            let p1 = offsets[r * width + 1]..offsets[r * width + 2];
-            values
-                .bytes()
-                .get(p1)
-                .and_then(|s| s.first().copied())
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        out.push((ref_b, alt_b));
-    }
-    Ok(out)
-}
-
 impl Dataset {
     /// Single-pass sample and variant QC scan over a VCF Zarr region (sgkit-style).
     pub fn qc_scan(&self, q: &RegionQuery<'_>, options: Options<'_>) -> Result<QcSummary> {
@@ -260,13 +176,12 @@ impl Dataset {
                 return Ok(());
             }
             let n_block_sites = b.sites.len();
-            let row_indices: Vec<usize> = b.sites.iter().map(|s| s.row).collect();
-            let base_pairs = read_allele_pair_bytes(self, k, &row_indices, &mut b)?;
             let mut site_called = vec![0u64; n_block_sites];
             let mut site_het = vec![0u64; n_block_sites];
             let mut site_hr = vec![0u64; n_block_sites];
             let mut site_ha = vec![0u64; n_block_sites];
             let mut site_ac = vec![[0u64; 4]; n_block_sites];
+            let mut site_diploid = vec![true; n_block_sites];
             let wide = *self.gt.data_type() == data_type::int16();
 
             let sites_slice = std::mem::take(&mut b.sites);
@@ -284,12 +199,17 @@ impl Dataset {
                         let mut het = false;
                         let mut missing = false;
                         let mut padded = false;
+                        let mut eff_ploidy = 0usize;
                         for &a in call {
                             match a {
                                 -2 => padded = true,
                                 _ if padded => return Err("non-trailing padding".into()),
-                                -1 => missing = true,
+                                -1 => {
+                                    eff_ploidy += 1;
+                                    missing = true;
+                                }
                                 x if (x as usize) < s.alleles => {
+                                    eff_ploidy += 1;
                                     site_ac[si][x as usize] += 1;
                                     match first {
                                         None => first = Some(x),
@@ -303,6 +223,9 @@ impl Dataset {
                         if missing || first.is_none() {
                             acc.samples.n_missing[out_s] += 1;
                         } else {
+                            if eff_ploidy != 2 {
+                                site_diploid[si] = false;
+                            }
                             acc.samples.n_called[out_s] += 1;
                             site_called[si] += 1;
                             if het {
@@ -328,17 +251,17 @@ impl Dataset {
                     return Err("duplicate or unordered retained positions".into());
                 }
                 prev_pos = s.pos;
-                let (rb, ab) = base_pairs[si];
                 acc.push_site(
                     s.pos,
                     s.alleles,
-                    rb,
-                    ab,
+                    s.ref_b,
+                    s.alt_b,
                     site_ac[si],
                     site_called[si],
                     site_het[si],
                     site_hr[si],
                     site_ha[si],
+                    site_diploid[si],
                 );
             }
             Ok(())

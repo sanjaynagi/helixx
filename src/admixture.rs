@@ -310,7 +310,6 @@ pub fn patterson_d(
         use core::arch::aarch64::*;
         let mut i = 0usize;
         while i + 2 <= n {
-            // SAFETY: `i + 2 <= n` and `Counts` is `#[repr(transparent)]` or let's read fields directly.
             let c_a0 = &aca[i];
             let c_a1 = &aca[i + 1];
             let c_b0 = &acb[i];
@@ -787,16 +786,8 @@ pub struct AdmixtureResult {
 }
 
 #[inline]
-fn next_u64(state: &mut u64) -> u64 {
-    *state = state
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(1442695040888963407);
-    *state
-}
-
-#[inline]
 fn next_uniform(state: &mut u64) -> f64 {
-    ((next_u64(state) >> 11) as f64) / ((1u64 << 53) as f64)
+    crate::lcg_next_uniform(state)
 }
 
 #[inline]

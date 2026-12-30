@@ -173,37 +173,45 @@ mod imp {
         }
     }
 
-    static CAPTURE: OnceLock<Mutex<Option<Arc<CaptureHandle>>>> = OnceLock::new();
+    type CaptureStack = (u64, Vec<(u64, Arc<CaptureHandle>)>);
+    static CAPTURE: OnceLock<Mutex<CaptureStack>> = OnceLock::new();
 
-    fn capture_slot() -> &'static Mutex<Option<Arc<CaptureHandle>>> {
-        CAPTURE.get_or_init(|| Mutex::new(None))
+    fn capture_slot() -> &'static Mutex<CaptureStack> {
+        CAPTURE.get_or_init(|| Mutex::new((0, Vec::new())))
     }
 
     /// RAII guard that routes Rust progress tasks into a `CaptureHandle` instead of `stderr`.
+    /// Uses an ID-keyed stack so overlapping/out-of-order drops never restore a stale handle.
     pub struct CaptureGuard {
-        prev: Option<Arc<CaptureHandle>>,
+        id: u64,
     }
 
     impl CaptureGuard {
         pub fn install(handle: Arc<CaptureHandle>) -> Self {
             let mut slot = capture_slot().lock().unwrap_or_else(|e| e.into_inner());
-            let prev = slot.replace(handle);
-            Self { prev }
+            slot.0 = slot.0.wrapping_add(1);
+            let id = slot.0;
+            slot.1.push((id, handle));
+            Self { id }
         }
     }
 
     impl Drop for CaptureGuard {
         fn drop(&mut self) {
             let mut slot = capture_slot().lock().unwrap_or_else(|e| e.into_inner());
-            *slot = self.prev.take();
+            if let Some(pos) = slot.1.iter().position(|(id, _)| *id == self.id) {
+                slot.1.remove(pos);
+            }
         }
     }
 
-    fn active_capture() -> Option<Arc<CaptureHandle>> {
+    pub(super) fn active_capture() -> Option<Arc<CaptureHandle>> {
         capture_slot()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .1
+            .last()
+            .map(|(_, h)| h.clone())
     }
 
     #[inline]
@@ -641,3 +649,23 @@ pub use imp::{Task, get_config, set_config};
 
 #[cfg(feature = "progress")]
 pub use imp::{CaptureGuard, CaptureHandle, Snapshot};
+
+#[cfg(all(test, feature = "progress"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_guard_handles_out_of_order_drop() {
+        let h1 = CaptureHandle::new();
+        let h2 = CaptureHandle::new();
+        let g1 = CaptureGuard::install(std::sync::Arc::clone(&h1));
+        let g2 = CaptureGuard::install(std::sync::Arc::clone(&h2));
+        // Drop g1 before g2; g2 must stay active (no stale restore).
+        drop(g1);
+        let g2_ptr = std::sync::Arc::as_ptr(&h2);
+        let active = imp::active_capture().expect("g2 should remain active");
+        assert_eq!(std::sync::Arc::as_ptr(&active), g2_ptr);
+        drop(g2);
+        assert!(imp::active_capture().is_none());
+    }
+}
