@@ -71,6 +71,7 @@
 //! filtered by `n_snps >= min_snps` and `length_cm >= min_cm`.
 //! For mutually exclusive `IBD1`-only tracks, use [`ancibd_gp_posteriors`].
 use crate::Result;
+use crate::ancibd::{SegmentRules, scan_segment_spans, validate_coords_and_map};
 
 /// Segment class returned by [`ancibd_gp_ibd2`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -352,22 +353,6 @@ pub(crate) fn stationary_prior(opts: &AncIbdDiploidOptions) -> [f64; 3] {
     }
 }
 
-fn validate_coords_and_map(positions: &[u64], map_cm: &[f64]) -> Result<()> {
-    if positions.len() != map_cm.len() {
-        return Err("positions and map_cm must have equal length".into());
-    }
-    if positions.windows(2).any(|w| w[1] < w[0]) {
-        return Err("positions must be sorted ascending".into());
-    }
-    if map_cm.iter().any(|x| !x.is_finite()) {
-        return Err("map_cm values must be finite".into());
-    }
-    if map_cm.windows(2).any(|w| w[1] < w[0]) {
-        return Err("map_cm must be non-decreasing".into());
-    }
-    Ok(())
-}
-
 fn resolve_af_from_gp(
     gp: &[f64],
     n_variants: usize,
@@ -565,13 +550,7 @@ fn forward_backward_packed(
         let p = trans[l].forward(a);
         let (e1, e2) = emit_ratios(si[l], sj[l]);
         a = [p[0], p[1] * e1, p[2] * e2];
-        let mx = a[0].max(a[1]).max(a[2]);
-        if !(1e-100..=1e100).contains(&mx) && mx > 0.0 {
-            let inv = 1.0 / mx;
-            a[0] *= inv;
-            a[1] *= inv;
-            a[2] *= inv;
-        }
+        crate::ancibd::rescale3(&mut a);
         alpha[l] = a;
     }
 
@@ -591,13 +570,7 @@ fn forward_backward_packed(
             let (e1, e2) = emit_ratios(si[l], sj[l]);
             let be = [b[0], b[1] * e1, b[2] * e2];
             b = trans[l].backward(be);
-            let mx = b[0].max(b[1]).max(b[2]);
-            if !(1e-100..=1e100).contains(&mx) && mx > 0.0 {
-                let inv = 1.0 / mx;
-                b[0] *= inv;
-                b[1] *= inv;
-                b[2] *= inv;
-            }
+            crate::ancibd::rescale3(&mut b);
         }
     }
 }
@@ -639,13 +612,7 @@ fn forward_backward_hits(
         let (e1, e2) = emit_ratios(si[l], sj[l]);
         emit[l] = (e1, e2);
         a = [p[0], p[1] * e1, p[2] * e2];
-        let mx = a[0].max(a[1]).max(a[2]);
-        if !(1e-100..=1e100).contains(&mx) && mx > 0.0 {
-            let inv = 1.0 / mx;
-            a[0] *= inv;
-            a[1] *= inv;
-            a[2] *= inv;
-        }
+        crate::ancibd::rescale3(&mut a);
         alpha[l] = a;
     }
 
@@ -671,14 +638,16 @@ fn forward_backward_hits(
             let (e1, e2) = emit[l];
             let be = [b[0], b[1] * e1, b[2] * e2];
             b = trans[l].backward(be);
-            let mx = b[0].max(b[1]).max(b[2]);
-            if !(1e-100..=1e100).contains(&mx) && mx > 0.0 {
-                let inv = 1.0 / mx;
-                b[0] *= inv;
-                b[1] *= inv;
-                b[2] *= inv;
-            }
+            crate::ancibd::rescale3(&mut b);
         }
+    }
+}
+
+fn segment_rules(opts: &AncIbdDiploidOptions) -> SegmentRules {
+    SegmentRules {
+        max_gap_cm: opts.max_gap_cm,
+        min_cm: opts.min_cm,
+        min_snps: opts.min_snps,
     }
 }
 
@@ -693,70 +662,40 @@ fn call_segments_from_post(
     opts: &AncIbdDiploidOptions,
     out: &mut Vec<AncIbdDiploidSegment>,
 ) {
-    let mut cur_s: Option<usize> = None;
-    let mut cur_e = 0usize;
-    for (l, &p) in post.iter().enumerate() {
-        if p >= opts.post_thresh {
-            if let Some(s) = cur_s {
-                if l == cur_e + 1 || map_cm[l] - map_cm[cur_e] <= opts.max_gap_cm {
-                    cur_e = l;
-                } else {
-                    emit_segment(kind, i, j, s, cur_e, post, positions, map_cm, opts, out);
-                    cur_s = Some(l);
-                    cur_e = l;
+    scan_segment_spans(
+        post.iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, p)| p >= opts.post_thresh),
+        map_cm,
+        segment_rules(opts),
+        false,
+        |sp| {
+            let mut max_p = 0.0f64;
+            let mut sum_p = 0.0f64;
+            for &p in &post[sp.start_idx..=sp.end_idx] {
+                if p > max_p {
+                    max_p = p;
                 }
-            } else {
-                cur_s = Some(l);
-                cur_e = l;
+                sum_p += p;
             }
-        }
-    }
-    if let Some(s) = cur_s {
-        emit_segment(kind, i, j, s, cur_e, post, positions, map_cm, opts, out);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_segment(
-    kind: AncIbdDiploidKind,
-    i: usize,
-    j: usize,
-    s: usize,
-    e: usize,
-    post: &[f64],
-    positions: &[u64],
-    map_cm: &[f64],
-    opts: &AncIbdDiploidOptions,
-    out: &mut Vec<AncIbdDiploidSegment>,
-) {
-    let n_snps = e - s + 1;
-    let len_cm = map_cm[e] - map_cm[s];
-    if n_snps < opts.min_snps || len_cm < opts.min_cm {
-        return;
-    }
-    let mut max_p = 0.0f64;
-    let mut sum_p = 0.0f64;
-    for &p in &post[s..=e] {
-        if p > max_p {
-            max_p = p;
-        }
-        sum_p += p;
-    }
-    out.push(AncIbdDiploidSegment {
-        kind,
-        sample_a: i,
-        sample_b: j,
-        start_idx: s,
-        end_idx: e,
-        start_pos: positions[s],
-        end_pos: positions[e],
-        start_cm: map_cm[s],
-        end_cm: map_cm[e],
-        length_cm: len_cm,
-        n_snps,
-        max_post: max_p,
-        mean_post: sum_p / (n_snps as f64),
-    });
+            out.push(AncIbdDiploidSegment {
+                kind,
+                sample_a: i,
+                sample_b: j,
+                start_idx: sp.start_idx,
+                end_idx: sp.end_idx,
+                start_pos: positions[sp.start_idx],
+                end_pos: positions[sp.end_idx],
+                start_cm: map_cm[sp.start_idx],
+                end_cm: map_cm[sp.end_idx],
+                length_cm: sp.length_cm,
+                n_snps: sp.n_snps,
+                max_post: max_p,
+                mean_post: sum_p / (sp.n_snps as f64),
+            });
+        },
+    );
 }
 
 /// Returns `true` if any qualifying merged segment contained an internal gap,
@@ -772,81 +711,34 @@ fn call_segments_from_hits(
     opts: &AncIbdDiploidOptions,
     out: &mut Vec<AncIbdDiploidSegment>,
 ) -> bool {
-    if hits_desc.is_empty() {
-        return false;
-    }
     let start_len = out.len();
-    let mut iter = hits_desc.iter().rev();
-    let &(first_l, first_p) = iter.next().unwrap();
-    let mut cur_s = first_l;
-    let mut cur_e = first_l;
-    let mut max_p = first_p;
-    let mut sum_p = first_p;
-    let mut hit_count = 1usize;
-
-    for &(l, p) in iter {
-        if l == cur_e + 1 || map_cm[l] - map_cm[cur_e] <= opts.max_gap_cm {
-            cur_e = l;
-            if p > max_p {
-                max_p = p;
-            }
-            sum_p += p;
-            hit_count += 1;
-        } else {
-            let n_snps = cur_e - cur_s + 1;
-            let len_cm = map_cm[cur_e] - map_cm[cur_s];
-            if n_snps >= opts.min_snps && len_cm >= opts.min_cm {
-                if hit_count != n_snps {
-                    out.truncate(start_len);
-                    return true;
-                }
-                out.push(AncIbdDiploidSegment {
-                    kind,
-                    sample_a: i,
-                    sample_b: j,
-                    start_idx: cur_s,
-                    end_idx: cur_e,
-                    start_pos: positions[cur_s],
-                    end_pos: positions[cur_e],
-                    start_cm: map_cm[cur_s],
-                    end_cm: map_cm[cur_e],
-                    length_cm: len_cm,
-                    n_snps,
-                    max_post: max_p,
-                    mean_post: sum_p / (n_snps as f64),
-                });
-            }
-            cur_s = l;
-            cur_e = l;
-            max_p = p;
-            sum_p = p;
-            hit_count = 1;
-        }
+    let needs_fallback = scan_segment_spans(
+        hits_desc.iter().rev().copied(),
+        map_cm,
+        segment_rules(opts),
+        true,
+        |sp| {
+            out.push(AncIbdDiploidSegment {
+                kind,
+                sample_a: i,
+                sample_b: j,
+                start_idx: sp.start_idx,
+                end_idx: sp.end_idx,
+                start_pos: positions[sp.start_idx],
+                end_pos: positions[sp.end_idx],
+                start_cm: map_cm[sp.start_idx],
+                end_cm: map_cm[sp.end_idx],
+                length_cm: sp.length_cm,
+                n_snps: sp.n_snps,
+                max_post: sp.max_post,
+                mean_post: sp.mean_post,
+            });
+        },
+    );
+    if needs_fallback {
+        out.truncate(start_len);
     }
-    let n_snps = cur_e - cur_s + 1;
-    let len_cm = map_cm[cur_e] - map_cm[cur_s];
-    if n_snps >= opts.min_snps && len_cm >= opts.min_cm {
-        if hit_count != n_snps {
-            out.truncate(start_len);
-            return true;
-        }
-        out.push(AncIbdDiploidSegment {
-            kind,
-            sample_a: i,
-            sample_b: j,
-            start_idx: cur_s,
-            end_idx: cur_e,
-            start_pos: positions[cur_s],
-            end_pos: positions[cur_e],
-            start_cm: map_cm[cur_s],
-            end_cm: map_cm[cur_e],
-            length_cm: len_cm,
-            n_snps,
-            max_post: max_p,
-            mean_post: sum_p / (n_snps as f64),
-        });
-    }
-    false
+    needs_fallback
 }
 
 /// Compute per-variant `[P(IBD0), P(IBD1), P(IBD2)]` posteriors for sample pair `(i, j)`

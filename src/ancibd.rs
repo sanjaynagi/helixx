@@ -257,7 +257,66 @@ impl SymTransition {
     }
 }
 
-fn validate_coords_and_map(positions: &[u64], map_cm: &[f64]) -> Result<()> {
+pub(crate) const RESCALE_LO: f64 = 1e-100;
+pub(crate) const RESCALE_HI: f64 = 1e100;
+
+#[inline(always)]
+fn rescale5(cur: &mut [f64; 5], fallback: [f64; 5]) {
+    let s = cur[0] + cur[1] + cur[2] + cur[3] + cur[4];
+    if !(RESCALE_LO..=RESCALE_HI).contains(&s) {
+        if s > 0.0 && s.is_finite() {
+            let inv = 1.0 / s;
+            for x in cur {
+                *x *= inv;
+            }
+        } else {
+            *cur = fallback;
+        }
+    }
+}
+
+#[inline(always)]
+fn rescale5x2(cur: &mut [[f64; 2]; 5], fallback: [f64; 5]) {
+    let s0 = cur[0][0] + cur[1][0] + cur[2][0] + cur[3][0] + cur[4][0];
+    let s1 = cur[0][1] + cur[1][1] + cur[2][1] + cur[3][1] + cur[4][1];
+    if !(RESCALE_LO..=RESCALE_HI).contains(&s0) {
+        if s0 > 0.0 && s0.is_finite() {
+            let inv = 1.0 / s0;
+            for x in cur.iter_mut() {
+                x[0] *= inv;
+            }
+        } else {
+            for (k, x) in cur.iter_mut().enumerate() {
+                x[0] = fallback[k];
+            }
+        }
+    }
+    if !(RESCALE_LO..=RESCALE_HI).contains(&s1) {
+        if s1 > 0.0 && s1.is_finite() {
+            let inv = 1.0 / s1;
+            for x in cur.iter_mut() {
+                x[1] *= inv;
+            }
+        } else {
+            for (k, x) in cur.iter_mut().enumerate() {
+                x[1] = fallback[k];
+            }
+        }
+    }
+}
+
+#[inline(always)]
+pub(crate) fn rescale3(v: &mut [f64; 3]) {
+    let mx = v[0].max(v[1]).max(v[2]);
+    if !(RESCALE_LO..=RESCALE_HI).contains(&mx) && mx > 0.0 {
+        let inv = 1.0 / mx;
+        v[0] *= inv;
+        v[1] *= inv;
+        v[2] *= inv;
+    }
+}
+
+pub(crate) fn validate_coords_and_map(positions: &[u64], map_cm: &[f64]) -> Result<()> {
     if positions.len() != map_cm.len() {
         return Err("positions and map_cm must have equal length".into());
     }
@@ -467,6 +526,79 @@ fn pack_gp_sample_major(gp: &[f64], af: &[f64], n_samples: usize, err: f64) -> V
     packed
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct SegmentRules {
+    pub max_gap_cm: f64,
+    pub min_cm: f64,
+    pub min_snps: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SegmentSpan {
+    pub start_idx: usize,
+    pub end_idx: usize,
+    pub length_cm: f64,
+    pub n_snps: usize,
+    pub max_post: f64,
+    pub mean_post: f64,
+}
+
+/// Scan ascending `(locus_idx, post)` hits into merged segment spans.
+///
+/// Adjacent above-threshold loci (`l == cur_e + 1`) are always joined; non-adjacent runs
+/// merge when `map_cm[l] - map_cm[cur_e] <= rules.max_gap_cm`. Returns `true` if any
+/// qualifying segment contained an internal sub-threshold gap so the caller can recompute
+/// gap-spanning means from full posteriors (passing `require_contiguous = true`).
+pub(crate) fn scan_segment_spans(
+    hits: impl Iterator<Item = (usize, f64)>,
+    map_cm: &[f64],
+    rules: SegmentRules,
+    require_contiguous: bool,
+    mut emit: impl FnMut(SegmentSpan),
+) -> bool {
+    let mut cur: Option<(usize, usize, f64, f64, usize)> = None;
+    let flush =
+        |state: (usize, usize, f64, f64, usize), emit: &mut dyn FnMut(SegmentSpan)| -> bool {
+            let (s, e, max_p, sum_p, hit_count) = state;
+            let n_snps = e - s + 1;
+            let length_cm = map_cm[e] - map_cm[s];
+            if n_snps >= rules.min_snps && length_cm >= rules.min_cm {
+                if require_contiguous && hit_count != n_snps {
+                    return true;
+                }
+                emit(SegmentSpan {
+                    start_idx: s,
+                    end_idx: e,
+                    length_cm,
+                    n_snps,
+                    max_post: max_p,
+                    mean_post: sum_p / n_snps as f64,
+                });
+            }
+            false
+        };
+    for (l, p) in hits {
+        match cur {
+            Some((s, e, max_p, sum_p, hit_count))
+                if l == e + 1 || map_cm[l] - map_cm[e] <= rules.max_gap_cm =>
+            {
+                cur = Some((s, l, max_p.max(p), sum_p + p, hit_count + 1));
+            }
+            Some(prev) => {
+                if flush(prev, &mut emit) {
+                    return true;
+                }
+                cur = Some((l, l, p, p, 1));
+            }
+            None => cur = Some((l, l, p, p, 1)),
+        }
+    }
+    if let Some(prev) = cur {
+        return flush(prev, &mut emit);
+    }
+    false
+}
+
 /// Call IBD segments from `(locus_idx, post)` hits collected in descending locus order.
 /// Returns `true` if any qualifying merged segment contained an internal gap (so caller
 /// should recompute exact full posteriors for that rare pair to match `call_segments` bit-for-bit).
@@ -479,79 +611,33 @@ fn call_segments_from_hits(
     opts: &AncIbdOptions,
     out: &mut Vec<AncIbdSegment>,
 ) -> bool {
-    if hits_desc.is_empty() {
-        return false;
-    }
     let start_len = out.len();
-    let mut iter = hits_desc.iter().rev();
-    let &(first_l, first_p) = iter.next().unwrap();
-    let mut cur_s = first_l;
-    let mut cur_e = first_l;
-    let mut max_p = first_p;
-    let mut sum_p = first_p;
-    let mut hit_count = 1usize;
-
-    for &(l, p) in iter {
-        if l == cur_e + 1 || map_cm[l] - map_cm[cur_e] <= opts.max_gap_cm {
-            cur_e = l;
-            if p > max_p {
-                max_p = p;
-            }
-            sum_p += p;
-            hit_count += 1;
-        } else {
-            let n_snps = cur_e - cur_s + 1;
-            let len_cm = map_cm[cur_e] - map_cm[cur_s];
-            if n_snps >= opts.min_snps && len_cm >= opts.min_cm {
-                if hit_count != n_snps {
-                    out.truncate(start_len);
-                    return true;
-                }
-                out.push(AncIbdSegment {
-                    sample_a: i,
-                    sample_b: j,
-                    start_idx: cur_s,
-                    end_idx: cur_e,
-                    start_pos: positions[cur_s],
-                    end_pos: positions[cur_e],
-                    start_cm: map_cm[cur_s],
-                    end_cm: map_cm[cur_e],
-                    length_cm: len_cm,
-                    n_snps,
-                    max_post: max_p,
-                    mean_post: sum_p / n_snps as f64,
-                });
-            }
-            cur_s = l;
-            cur_e = l;
-            max_p = p;
-            sum_p = p;
-            hit_count = 1;
-        }
-    }
-    let n_snps = cur_e - cur_s + 1;
-    let len_cm = map_cm[cur_e] - map_cm[cur_s];
-    if n_snps >= opts.min_snps && len_cm >= opts.min_cm {
-        if hit_count != n_snps {
-            out.truncate(start_len);
-            return true;
-        }
-        out.push(AncIbdSegment {
-            sample_a: i,
-            sample_b: j,
-            start_idx: cur_s,
-            end_idx: cur_e,
-            start_pos: positions[cur_s],
-            end_pos: positions[cur_e],
-            start_cm: map_cm[cur_s],
-            end_cm: map_cm[cur_e],
-            length_cm: len_cm,
-            n_snps,
-            max_post: max_p,
-            mean_post: sum_p / n_snps as f64,
+    let rules = SegmentRules {
+        max_gap_cm: opts.max_gap_cm,
+        min_cm: opts.min_cm,
+        min_snps: opts.min_snps,
+    };
+    let needs_fallback =
+        scan_segment_spans(hits_desc.iter().rev().copied(), map_cm, rules, true, |sp| {
+            out.push(AncIbdSegment {
+                sample_a: i,
+                sample_b: j,
+                start_idx: sp.start_idx,
+                end_idx: sp.end_idx,
+                start_pos: positions[sp.start_idx],
+                end_pos: positions[sp.end_idx],
+                start_cm: map_cm[sp.start_idx],
+                end_cm: map_cm[sp.end_idx],
+                length_cm: sp.length_cm,
+                n_snps: sp.n_snps,
+                max_post: sp.max_post,
+                mean_post: sp.mean_post,
+            });
         });
+    if needs_fallback {
+        out.truncate(start_len);
     }
-    false
+    needs_fallback
 }
 
 fn call_segments(
@@ -563,66 +649,44 @@ fn call_segments(
     opts: &AncIbdOptions,
     out: &mut Vec<AncIbdSegment>,
 ) {
-    let m = post.len();
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    let mut start: Option<usize> = None;
-    for (l, &p) in post.iter().enumerate() {
-        if p >= opts.post_thresh {
-            if start.is_none() {
-                start = Some(l);
+    let rules = SegmentRules {
+        max_gap_cm: opts.max_gap_cm,
+        min_cm: opts.min_cm,
+        min_snps: opts.min_snps,
+    };
+    scan_segment_spans(
+        post.iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, p)| p >= opts.post_thresh),
+        map_cm,
+        rules,
+        false,
+        |sp| {
+            let mut max_p = 0.0f64;
+            let mut sum_p = 0.0f64;
+            for &p in &post[sp.start_idx..=sp.end_idx] {
+                if p > max_p {
+                    max_p = p;
+                }
+                sum_p += p;
             }
-        } else if let Some(s) = start.take() {
-            runs.push((s, l - 1));
-        }
-    }
-    if let Some(s) = start {
-        runs.push((s, m - 1));
-    }
-    if runs.is_empty() {
-        return;
-    }
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
-    let (mut cur_s, mut cur_e) = runs[0];
-    for &(s, e) in &runs[1..] {
-        if map_cm[s] - map_cm[cur_e] <= opts.max_gap_cm {
-            cur_e = e;
-        } else {
-            merged.push((cur_s, cur_e));
-            cur_s = s;
-            cur_e = e;
-        }
-    }
-    merged.push((cur_s, cur_e));
-
-    for (s, e) in merged {
-        let n_snps = e - s + 1;
-        let len_cm = map_cm[e] - map_cm[s];
-        if n_snps < opts.min_snps || len_cm < opts.min_cm {
-            continue;
-        }
-        let mut max_p = 0.0f64;
-        let mut sum_p = 0.0f64;
-        for &p in &post[s..=e] {
-            if p > max_p {
-                max_p = p;
-            }
-            sum_p += p;
-        }
-        out.push(AncIbdSegment {
-            sample_a: i,
-            sample_b: j,
-            start_idx: s,
-            end_idx: e,
-            start_pos: positions[s],
-            end_pos: positions[e],
-            start_cm: map_cm[s],
-            end_cm: map_cm[e],
-            length_cm: len_cm,
-            n_snps,
-            max_post: max_p,
-            mean_post: sum_p / n_snps as f64,
-        });
-    }
+            out.push(AncIbdSegment {
+                sample_a: i,
+                sample_b: j,
+                start_idx: sp.start_idx,
+                end_idx: sp.end_idx,
+                start_pos: positions[sp.start_idx],
+                end_pos: positions[sp.end_idx],
+                start_cm: map_cm[sp.start_idx],
+                end_cm: map_cm[sp.end_idx],
+                length_cm: sp.length_cm,
+                n_snps: sp.n_snps,
+                max_post: max_p,
+                mean_post: sum_p / sp.n_snps as f64,
+            });
+        },
+    );
 }
 
 /// Full-posterior Forward–Backward over pre-packed sample-major unphased diploid `GP`
@@ -654,17 +718,7 @@ fn forward_backward_gp_packed(
         cur[2] *= er;
         cur[3] *= er;
         cur[4] *= er;
-        let s = cur[0] + cur[1] + cur[2] + cur[3] + cur[4];
-        if !(1e-100..=1e100).contains(&s) {
-            if s > 0.0 && s.is_finite() {
-                let inv = 1.0 / s;
-                for x in &mut cur {
-                    *x *= inv;
-                }
-            } else {
-                cur = prior;
-            }
-        }
+        rescale5(&mut cur, prior);
         alpha[0] = cur;
     }
     for l in 1..m {
@@ -676,17 +730,7 @@ fn forward_backward_gp_packed(
         cur[2] *= er;
         cur[3] *= er;
         cur[4] *= er;
-        let s = cur[0] + cur[1] + cur[2] + cur[3] + cur[4];
-        if !(1e-100..=1e100).contains(&s) {
-            if s > 0.0 && s.is_finite() {
-                let inv = 1.0 / s;
-                for x in &mut cur {
-                    *x *= inv;
-                }
-            } else {
-                cur = prior;
-            }
-        }
+        rescale5(&mut cur, prior);
         alpha[l] = cur;
     }
 
@@ -708,20 +752,8 @@ fn forward_backward_gp_packed(
             er * beta[4],
         ];
         let mut next_b = trans[l].backward(eb);
-        let s = next_b[0] + next_b[1] + next_b[2] + next_b[3] + next_b[4];
-        if !(1e-100..=1e100).contains(&s) {
-            if s > 0.0 && s.is_finite() {
-                let inv = 1.0 / s;
-                for x in &mut next_b {
-                    *x *= inv;
-                }
-                beta = next_b;
-            } else {
-                beta = [1.0; 5];
-            }
-        } else {
-            beta = next_b;
-        }
+        rescale5(&mut next_b, [1.0; 5]);
+        beta = next_b;
     }
     let a = alpha[0];
     let g0 = a[0] * beta[0];
@@ -758,17 +790,7 @@ fn forward_backward_hap_packed(
         cur[2] *= u00 * v10 + u01 * v11;
         cur[3] *= u10 * v00 + u11 * v01;
         cur[4] *= u10 * v10 + u11 * v11;
-        let s = cur[0] + cur[1] + cur[2] + cur[3] + cur[4];
-        if !(1e-100..=1e100).contains(&s) {
-            if s > 0.0 && s.is_finite() {
-                let inv = 1.0 / s;
-                for x in &mut cur {
-                    *x *= inv;
-                }
-            } else {
-                cur = prior;
-            }
-        }
+        rescale5(&mut cur, prior);
         alpha[0] = cur;
     }
     for l in 1..m {
@@ -779,17 +801,7 @@ fn forward_backward_hap_packed(
         cur[2] *= u00 * v10 + u01 * v11;
         cur[3] *= u10 * v00 + u11 * v01;
         cur[4] *= u10 * v10 + u11 * v11;
-        let s = cur[0] + cur[1] + cur[2] + cur[3] + cur[4];
-        if !(1e-100..=1e100).contains(&s) {
-            if s > 0.0 && s.is_finite() {
-                let inv = 1.0 / s;
-                for x in &mut cur {
-                    *x *= inv;
-                }
-            } else {
-                cur = prior;
-            }
-        }
+        rescale5(&mut cur, prior);
         alpha[l] = cur;
     }
 
@@ -814,20 +826,8 @@ fn forward_backward_hap_packed(
             e4 * beta[4],
         ];
         let mut next_b = trans[l].backward(eb);
-        let s = next_b[0] + next_b[1] + next_b[2] + next_b[3] + next_b[4];
-        if !(1e-100..=1e100).contains(&s) {
-            if s > 0.0 && s.is_finite() {
-                let inv = 1.0 / s;
-                for x in &mut next_b {
-                    *x *= inv;
-                }
-                beta = next_b;
-            } else {
-                beta = [1.0; 5];
-            }
-        } else {
-            beta = next_b;
-        }
+        rescale5(&mut next_b, [1.0; 5]);
+        beta = next_b;
     }
     let a = alpha[0];
     let g0 = a[0] * beta[0];
@@ -892,32 +892,7 @@ fn forward_backward_hap_hits_x2(
         cur[2][1] *= e2_1;
         cur[3][1] *= e3_1;
         cur[4][1] *= e4_1;
-        let s0 = cur[0][0] + cur[1][0] + cur[2][0] + cur[3][0] + cur[4][0];
-        let s1 = cur[0][1] + cur[1][1] + cur[2][1] + cur[3][1] + cur[4][1];
-        if !(1e-100..=1e100).contains(&s0) {
-            if s0 > 0.0 && s0.is_finite() {
-                let inv = 1.0 / s0;
-                for x in &mut cur {
-                    x[0] *= inv;
-                }
-            } else {
-                for (k, x) in cur.iter_mut().enumerate() {
-                    x[0] = prior[k];
-                }
-            }
-        }
-        if !(1e-100..=1e100).contains(&s1) {
-            if s1 > 0.0 && s1.is_finite() {
-                let inv = 1.0 / s1;
-                for x in &mut cur {
-                    x[1] *= inv;
-                }
-            } else {
-                for (k, x) in cur.iter_mut().enumerate() {
-                    x[1] = prior[k];
-                }
-            }
-        }
+        rescale5x2(&mut cur, prior);
         alpha_x2[0] = cur;
     }
     for l in 1..m {
@@ -942,32 +917,7 @@ fn forward_backward_hap_hits_x2(
         cur[2][1] *= e2_1;
         cur[3][1] *= e3_1;
         cur[4][1] *= e4_1;
-        let s0 = cur[0][0] + cur[1][0] + cur[2][0] + cur[3][0] + cur[4][0];
-        let s1 = cur[0][1] + cur[1][1] + cur[2][1] + cur[3][1] + cur[4][1];
-        if !(1e-100..=1e100).contains(&s0) {
-            if s0 > 0.0 && s0.is_finite() {
-                let inv = 1.0 / s0;
-                for x in &mut cur {
-                    x[0] *= inv;
-                }
-            } else {
-                for (k, x) in cur.iter_mut().enumerate() {
-                    x[0] = prior[k];
-                }
-            }
-        }
-        if !(1e-100..=1e100).contains(&s1) {
-            if s1 > 0.0 && s1.is_finite() {
-                let inv = 1.0 / s1;
-                for x in &mut cur {
-                    x[1] *= inv;
-                }
-            } else {
-                for (k, x) in cur.iter_mut().enumerate() {
-                    x[1] = prior[k];
-                }
-            }
-        }
+        rescale5x2(&mut cur, prior);
         alpha_x2[l] = cur;
     }
 
@@ -1009,32 +959,7 @@ fn forward_backward_hap_hits_x2(
             [em[3][0] * beta[4][0], em[3][1] * beta[4][1]],
         ];
         let mut next_b = trans[l].backward_x2(eb);
-        let s0 = next_b[0][0] + next_b[1][0] + next_b[2][0] + next_b[3][0] + next_b[4][0];
-        let s1 = next_b[0][1] + next_b[1][1] + next_b[2][1] + next_b[3][1] + next_b[4][1];
-        if !(1e-100..=1e100).contains(&s0) {
-            if s0 > 0.0 && s0.is_finite() {
-                let inv = 1.0 / s0;
-                for x in &mut next_b {
-                    x[0] *= inv;
-                }
-            } else {
-                for x in &mut next_b {
-                    x[0] = 1.0;
-                }
-            }
-        }
-        if !(1e-100..=1e100).contains(&s1) {
-            if s1 > 0.0 && s1.is_finite() {
-                let inv = 1.0 / s1;
-                for x in &mut next_b {
-                    x[1] *= inv;
-                }
-            } else {
-                for x in &mut next_b {
-                    x[1] = 1.0;
-                }
-            }
-        }
+        rescale5x2(&mut next_b, [1.0; 5]);
         beta = next_b;
     }
     let a = alpha_x2[0];
@@ -1104,32 +1029,7 @@ fn forward_backward_gp_hits_x2(
             x[0] *= er0;
             x[1] *= er1;
         }
-        let s0 = cur[0][0] + cur[1][0] + cur[2][0] + cur[3][0] + cur[4][0];
-        let s1 = cur[0][1] + cur[1][1] + cur[2][1] + cur[3][1] + cur[4][1];
-        if !(1e-100..=1e100).contains(&s0) {
-            if s0 > 0.0 && s0.is_finite() {
-                let inv = 1.0 / s0;
-                for x in &mut cur {
-                    x[0] *= inv;
-                }
-            } else {
-                for (k, x) in cur.iter_mut().enumerate() {
-                    x[0] = prior[k];
-                }
-            }
-        }
-        if !(1e-100..=1e100).contains(&s1) {
-            if s1 > 0.0 && s1.is_finite() {
-                let inv = 1.0 / s1;
-                for x in &mut cur {
-                    x[1] *= inv;
-                }
-            } else {
-                for (k, x) in cur.iter_mut().enumerate() {
-                    x[1] = prior[k];
-                }
-            }
-        }
+        rescale5x2(&mut cur, prior);
         alpha_x2[0] = cur;
     }
     for l in 1..m {
@@ -1144,32 +1044,7 @@ fn forward_backward_gp_hits_x2(
             x[0] *= er0;
             x[1] *= er1;
         }
-        let s0 = cur[0][0] + cur[1][0] + cur[2][0] + cur[3][0] + cur[4][0];
-        let s1 = cur[0][1] + cur[1][1] + cur[2][1] + cur[3][1] + cur[4][1];
-        if !(1e-100..=1e100).contains(&s0) {
-            if s0 > 0.0 && s0.is_finite() {
-                let inv = 1.0 / s0;
-                for x in &mut cur {
-                    x[0] *= inv;
-                }
-            } else {
-                for (k, x) in cur.iter_mut().enumerate() {
-                    x[0] = prior[k];
-                }
-            }
-        }
-        if !(1e-100..=1e100).contains(&s1) {
-            if s1 > 0.0 && s1.is_finite() {
-                let inv = 1.0 / s1;
-                for x in &mut cur {
-                    x[1] *= inv;
-                }
-            } else {
-                for (k, x) in cur.iter_mut().enumerate() {
-                    x[1] = prior[k];
-                }
-            }
-        }
+        rescale5x2(&mut cur, prior);
         alpha_x2[l] = cur;
     }
 
@@ -1211,32 +1086,7 @@ fn forward_backward_gp_hits_x2(
             [er0 * beta[4][0], er1 * beta[4][1]],
         ];
         let mut next_b = trans[l].backward_x2(eb);
-        let s0 = next_b[0][0] + next_b[1][0] + next_b[2][0] + next_b[3][0] + next_b[4][0];
-        let s1 = next_b[0][1] + next_b[1][1] + next_b[2][1] + next_b[3][1] + next_b[4][1];
-        if !(1e-100..=1e100).contains(&s0) {
-            if s0 > 0.0 && s0.is_finite() {
-                let inv = 1.0 / s0;
-                for x in &mut next_b {
-                    x[0] *= inv;
-                }
-            } else {
-                for x in &mut next_b {
-                    x[0] = 1.0;
-                }
-            }
-        }
-        if !(1e-100..=1e100).contains(&s1) {
-            if s1 > 0.0 && s1.is_finite() {
-                let inv = 1.0 / s1;
-                for x in &mut next_b {
-                    x[1] *= inv;
-                }
-            } else {
-                for x in &mut next_b {
-                    x[1] = 1.0;
-                }
-            }
-        }
+        rescale5x2(&mut next_b, [1.0; 5]);
         beta = next_b;
     }
     let a = alpha_x2[0];
@@ -1299,17 +1149,7 @@ fn forward_backward_hap_hits(
         cur[2] *= e2;
         cur[3] *= e3;
         cur[4] *= e4;
-        let s = cur[0] + cur[1] + cur[2] + cur[3] + cur[4];
-        if !(1e-100..=1e100).contains(&s) {
-            if s > 0.0 && s.is_finite() {
-                let inv = 1.0 / s;
-                for x in &mut cur {
-                    *x *= inv;
-                }
-            } else {
-                cur = prior;
-            }
-        }
+        rescale5(&mut cur, prior);
         alpha[0] = cur;
     }
     for l in 1..m {
@@ -1325,18 +1165,7 @@ fn forward_backward_hap_hits(
         cur[2] *= e2;
         cur[3] *= e3;
         cur[4] *= e4;
-        let s = cur[0] + cur[1] + cur[2] + cur[3] + cur[4];
-        // Conditional rescaling avoids ~99% of FP divisions while staying far from overflow.
-        if !(1e-100..=1e100).contains(&s) {
-            if s > 0.0 && s.is_finite() {
-                let inv = 1.0 / s;
-                for x in &mut cur {
-                    *x *= inv;
-                }
-            } else {
-                cur = prior;
-            }
-        }
+        rescale5(&mut cur, prior);
         alpha[l] = cur;
     }
 
@@ -1365,20 +1194,8 @@ fn forward_backward_hap_hits(
             e4 * beta[4],
         ];
         let mut next_b = trans[l].backward(eb);
-        let s = next_b[0] + next_b[1] + next_b[2] + next_b[3] + next_b[4];
-        if !(1e-100..=1e100).contains(&s) {
-            if s > 0.0 && s.is_finite() {
-                let inv = 1.0 / s;
-                for x in &mut next_b {
-                    *x *= inv;
-                }
-                beta = next_b;
-            } else {
-                beta = [1.0; 5];
-            }
-        } else {
-            beta = next_b;
-        }
+        rescale5(&mut next_b, [1.0; 5]);
+        beta = next_b;
     }
     let a = alpha[0];
     let g0 = a[0] * beta[0];
@@ -1424,17 +1241,7 @@ fn forward_backward_gp_hits(
         cur[2] *= er;
         cur[3] *= er;
         cur[4] *= er;
-        let s = cur[0] + cur[1] + cur[2] + cur[3] + cur[4];
-        if !(1e-100..=1e100).contains(&s) {
-            if s > 0.0 && s.is_finite() {
-                let inv = 1.0 / s;
-                for x in &mut cur {
-                    *x *= inv;
-                }
-            } else {
-                cur = prior;
-            }
-        }
+        rescale5(&mut cur, prior);
         alpha[0] = cur;
     }
     for l in 1..m {
@@ -1447,17 +1254,7 @@ fn forward_backward_gp_hits(
         cur[2] *= er;
         cur[3] *= er;
         cur[4] *= er;
-        let s = cur[0] + cur[1] + cur[2] + cur[3] + cur[4];
-        if !(1e-100..=1e100).contains(&s) {
-            if s > 0.0 && s.is_finite() {
-                let inv = 1.0 / s;
-                for x in &mut cur {
-                    *x *= inv;
-                }
-            } else {
-                cur = prior;
-            }
-        }
+        rescale5(&mut cur, prior);
         alpha[l] = cur;
     }
 
@@ -1484,20 +1281,8 @@ fn forward_backward_gp_hits(
             er * beta[4],
         ];
         let mut next_b = trans[l].backward(eb);
-        let s = next_b[0] + next_b[1] + next_b[2] + next_b[3] + next_b[4];
-        if !(1e-100..=1e100).contains(&s) {
-            if s > 0.0 && s.is_finite() {
-                let inv = 1.0 / s;
-                for x in &mut next_b {
-                    *x *= inv;
-                }
-                beta = next_b;
-            } else {
-                beta = [1.0; 5];
-            }
-        } else {
-            beta = next_b;
-        }
+        rescale5(&mut next_b, [1.0; 5]);
+        beta = next_b;
     }
     let a = alpha[0];
     let g0 = a[0] * beta[0];

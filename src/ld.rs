@@ -1862,6 +1862,26 @@ unsafe fn sxy_2word_popcnt(a: &[[u64; 2]], b: &[[u64; 2]]) -> i64 {
 
 /// Pairwise Rogers & Huff `r` in condensed upper-triangle order (`i < j`).
 /// Dosages are `0, 1, 2` with negative values treated as missing.
+fn collect_rows<T: Send>(
+    n_rows: usize,
+    capacity: usize,
+    parallel: bool,
+    row_fn: impl Fn(usize) -> Vec<T> + Sync + Send,
+) -> Vec<T> {
+    #[cfg(feature = "parallel")]
+    if parallel {
+        use rayon::prelude::*;
+        let rows: Vec<Vec<T>> = (0..n_rows).into_par_iter().map(row_fn).collect();
+        return rows.into_iter().flatten().collect();
+    }
+    let _ = parallel;
+    let mut out = Vec::with_capacity(capacity);
+    for i in 0..n_rows {
+        out.extend(row_fn(i));
+    }
+    out
+}
+
 pub fn rogers_huff_r(dosages: &[i8], n_variants: usize, n_samples: usize) -> Result<Vec<f64>> {
     validate_dosages(dosages, n_variants, n_samples)?;
     let pairs = n_variants.saturating_mul(n_variants.saturating_sub(1)) / 2;
@@ -1939,17 +1959,12 @@ pub fn rogers_huff_r(dosages: &[i8], n_variants: usize, n_samples: usize) -> Res
             }
             row
         };
-        #[cfg(feature = "parallel")]
-        if n_variants >= 128 {
-            use rayon::prelude::*;
-            let rows: Vec<Vec<f64>> = (0..n_variants - 1).into_par_iter().map(row_fn).collect();
-            return Ok(rows.into_iter().flatten().collect());
-        }
-        let mut out = Vec::with_capacity(pairs);
-        for i in 0..n_variants - 1 {
-            out.extend(row_fn(i));
-        }
-        return Ok(out);
+        return Ok(collect_rows(
+            n_variants - 1,
+            pairs,
+            n_variants >= 128,
+            row_fn,
+        ));
     }
     // SoA diploid bitboards: complete pairs read only 2-word `[h1, h2]` with zero `valid`
     // cache pollution; missing pairs read `[h1, h2]` + `valid`.
@@ -1982,17 +1997,12 @@ pub fn rogers_huff_r(dosages: &[i8], n_variants: usize, n_samples: usize) -> Res
             }
             row
         };
-        #[cfg(feature = "parallel")]
-        if n_variants >= 128 {
-            use rayon::prelude::*;
-            let rows: Vec<Vec<f64>> = (0..n_variants - 1).into_par_iter().map(row_fn).collect();
-            return Ok(rows.into_iter().flatten().collect());
-        }
-        let mut out = Vec::with_capacity(pairs);
-        for i in 0..n_variants - 1 {
-            out.extend(row_fn(i));
-        }
-        return Ok(out);
+        return Ok(collect_rows(
+            n_variants - 1,
+            pairs,
+            n_variants >= 128,
+            row_fn,
+        ));
     }
 
     let (complete, normalized, valid_norm) =
@@ -2016,17 +2026,12 @@ pub fn rogers_huff_r(dosages: &[i8], n_variants: usize, n_samples: usize) -> Res
         }
         row
     };
-    #[cfg(feature = "parallel")]
-    if n_variants >= 128 {
-        use rayon::prelude::*;
-        let rows: Vec<Vec<f64>> = (0..n_variants - 1).into_par_iter().map(row_fn).collect();
-        return Ok(rows.into_iter().flatten().collect());
-    }
-    let mut out = Vec::with_capacity(pairs);
-    for i in 0..n_variants - 1 {
-        out.extend(row_fn(i));
-    }
-    Ok(out)
+    Ok(collect_rows(
+        n_variants - 1,
+        pairs,
+        n_variants >= 128,
+        row_fn,
+    ))
 }
 
 /// Cross-matrix Rogers & Huff `r` of shape `(n_a, n_b)` in row-major order.
@@ -2933,17 +2938,12 @@ pub fn phased_ld_matrix(
         pb.inc((n_variants - 1 - i) as u64);
         row
     };
-    #[cfg(feature = "parallel")]
-    if n_variants >= 128 {
-        use rayon::prelude::*;
-        let rows: Vec<Vec<PhasedLd>> = (0..n_variants - 1).into_par_iter().map(row_fn).collect();
-        return Ok(rows.into_iter().flatten().collect());
-    }
-    let mut out = Vec::with_capacity(pairs);
-    for i in 0..n_variants - 1 {
-        out.extend(row_fn(i));
-    }
-    Ok(out)
+    Ok(collect_rows(
+        n_variants - 1,
+        pairs,
+        n_variants >= 128,
+        row_fn,
+    ))
 }
 
 /// Compute exact phased haplotype LD for all variant pairs `(i, j)` with
@@ -2982,17 +2982,7 @@ pub fn phased_bounded_ld(
         pb.inc(1);
         local
     };
-    #[cfg(feature = "parallel")]
-    if n_variants >= 256 {
-        use rayon::prelude::*;
-        let rows: Vec<Vec<PhasedLdPair>> = (0..n_variants).into_par_iter().map(row_fn).collect();
-        return Ok(rows.into_iter().flatten().collect());
-    }
-    let mut out = Vec::new();
-    for i in 0..n_variants {
-        out.extend(row_fn(i));
-    }
-    Ok(out)
+    Ok(collect_rows(n_variants, 0, n_variants >= 256, row_fn))
 }
 
 /// Stream phased haplotype LD decay statistics directly into fixed `bin_size`-bp

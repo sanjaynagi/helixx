@@ -847,6 +847,58 @@ pub fn garud_h(haplotypes: &[i8], n_variants: usize, n_haplotypes: usize) -> Res
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn windowed_identity<T: Send>(
+    data: &[i8],
+    n_variants: usize,
+    n_cols: usize,
+    size: usize,
+    step: usize,
+    label: &'static str,
+    err_missing: &'static str,
+    convert: impl Fn((f64, f64, f64, f64)) -> T + Sync,
+) -> Result<Vec<T>> {
+    validate_matrix(data, n_variants, n_cols)?;
+    if size == 0 || step == 0 {
+        return Err("window size and step must be positive".into());
+    }
+    if n_variants < size {
+        if data.iter().any(|&v| v < 0) {
+            return Err(err_missing.into());
+        }
+        return Ok(Vec::new());
+    }
+    let t = transpose_checked(data, n_variants, n_cols).ok_or(err_missing)?;
+    let n_win = (n_variants - size) / step + 1;
+    let pb = crate::progress::Task::bar(n_win as u64, label, "windows");
+    #[cfg(feature = "parallel")]
+    if n_win >= 16 {
+        use rayon::prelude::*;
+        let out: Vec<T> = (0..n_win)
+            .into_par_iter()
+            .map_init(
+                || FxMap::with_capacity_and_hasher(n_cols, Default::default()),
+                |counts, wi| {
+                    let start = wi * step;
+                    let stats = identity_stats(&t, n_variants, n_cols, start, start + size, counts);
+                    pb.inc(1);
+                    convert(stats)
+                },
+            )
+            .collect();
+        return Ok(out);
+    }
+    let mut out = Vec::with_capacity(n_win);
+    let mut counts = FxMap::with_capacity_and_hasher(n_cols, Default::default());
+    for wi in 0..n_win {
+        let start = wi * step;
+        let stats = identity_stats(&t, n_variants, n_cols, start, start + size, &mut counts);
+        pb.inc(1);
+        out.push(convert(stats));
+    }
+    Ok(out)
+}
+
 /// Moving-window Garud's H statistics. Transposes once and reuses contiguous column slices.
 pub fn windowed_garud_h(
     haplotypes: &[i8],
@@ -855,64 +907,21 @@ pub fn windowed_garud_h(
     size: usize,
     step: usize,
 ) -> Result<Vec<Garud>> {
-    validate_matrix(haplotypes, n_variants, n_haplotypes)?;
-    if size == 0 || step == 0 {
-        return Err("window size and step must be positive".into());
-    }
-    if n_variants < size {
-        if haplotypes.iter().any(|&v| v < 0) {
-            return Err("missing calls are not supported by garud_h".into());
-        }
-        return Ok(Vec::new());
-    }
-    let t = transpose_checked(haplotypes, n_variants, n_haplotypes)
-        .ok_or("missing calls are not supported by garud_h")?;
-    let n_win = (n_variants - size) / step + 1;
-    let pb = crate::progress::Task::bar(n_win as u64, "windowed_garud_h", "windows");
-    #[cfg(feature = "parallel")]
-    if n_win >= 16 {
-        use rayon::prelude::*;
-        let out: Vec<Garud> = (0..n_win)
-            .into_par_iter()
-            .map_init(
-                || FxMap::with_capacity_and_hasher(n_haplotypes, Default::default()),
-                |counts, wi| {
-                    let start = wi * step;
-                    let (h1, h12, h123, h2_h1) =
-                        identity_stats(&t, n_variants, n_haplotypes, start, start + size, counts);
-                    pb.inc(1);
-                    Garud {
-                        h1,
-                        h12,
-                        h123,
-                        h2_h1,
-                    }
-                },
-            )
-            .collect();
-        return Ok(out);
-    }
-    let mut out = Vec::with_capacity(n_win);
-    let mut counts = FxMap::with_capacity_and_hasher(n_haplotypes, Default::default());
-    for wi in 0..n_win {
-        let start = wi * step;
-        let (h1, h12, h123, h2_h1) = identity_stats(
-            &t,
-            n_variants,
-            n_haplotypes,
-            start,
-            start + size,
-            &mut counts,
-        );
-        pb.inc(1);
-        out.push(Garud {
+    windowed_identity(
+        haplotypes,
+        n_variants,
+        n_haplotypes,
+        size,
+        step,
+        "windowed_garud_h",
+        "missing calls are not supported by garud_h",
+        |(h1, h12, h123, h2_h1)| Garud {
             h1,
             h12,
             h123,
             h2_h1,
-        });
-    }
-    Ok(out)
+        },
+    )
 }
 
 /// Garud's G (Harris, Garud & DeGiorgio 2018) over an unphased multilocus genotype dosage
@@ -932,6 +941,18 @@ pub fn garud_g(dosages: &[i8], n_variants: usize, n_samples: usize) -> Result<Ga
     })
 }
 
+#[cfg(feature = "parallel")]
+#[inline]
+fn join2<A: Send, B: Send>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B + Send) -> (A, B) {
+    rayon::join(a, b)
+}
+
+#[cfg(not(feature = "parallel"))]
+#[inline]
+fn join2<A, B>(a: impl FnOnce() -> A, b: impl FnOnce() -> B) -> (A, B) {
+    (a(), b())
+}
+
 /// Moving-window Garud's G statistics over an unphased multilocus genotype dosage matrix.
 pub fn windowed_garud_g(
     dosages: &[i8],
@@ -940,58 +961,21 @@ pub fn windowed_garud_g(
     size: usize,
     step: usize,
 ) -> Result<Vec<GarudG>> {
-    validate_matrix(dosages, n_variants, n_samples)?;
-    if size == 0 || step == 0 {
-        return Err("window size and step must be positive".into());
-    }
-    if n_variants < size {
-        if dosages.iter().any(|&v| v < 0) {
-            return Err("missing calls are not supported by garud_g".into());
-        }
-        return Ok(Vec::new());
-    }
-    let t = transpose_checked(dosages, n_variants, n_samples)
-        .ok_or("missing calls are not supported by garud_g")?;
-    let n_win = (n_variants - size) / step + 1;
-    let pb = crate::progress::Task::bar(n_win as u64, "windowed_garud_g", "windows");
-    #[cfg(feature = "parallel")]
-    if n_win >= 16 {
-        use rayon::prelude::*;
-        let out: Vec<GarudG> = (0..n_win)
-            .into_par_iter()
-            .map_init(
-                || FxMap::with_capacity_and_hasher(n_samples, Default::default()),
-                |counts, wi| {
-                    let start = wi * step;
-                    let (g1, g12, g123, g2_g1) =
-                        identity_stats(&t, n_variants, n_samples, start, start + size, counts);
-                    pb.inc(1);
-                    GarudG {
-                        g1,
-                        g12,
-                        g123,
-                        g2_g1,
-                    }
-                },
-            )
-            .collect();
-        return Ok(out);
-    }
-    let mut out = Vec::with_capacity(n_win);
-    let mut counts = FxMap::with_capacity_and_hasher(n_samples, Default::default());
-    for wi in 0..n_win {
-        let start = wi * step;
-        let (g1, g12, g123, g2_g1) =
-            identity_stats(&t, n_variants, n_samples, start, start + size, &mut counts);
-        pb.inc(1);
-        out.push(GarudG {
+    windowed_identity(
+        dosages,
+        n_variants,
+        n_samples,
+        size,
+        step,
+        "windowed_garud_g",
+        "missing calls are not supported by garud_g",
+        |(g1, g12, g123, g2_g1)| GarudG {
             g1,
             g12,
             g123,
             g2_g1,
-        });
-    }
-    Ok(out)
+        },
+    )
 }
 
 #[inline]
@@ -1620,28 +1604,19 @@ pub fn xpehh(
             }
         };
 
-    #[cfg(feature = "parallel")]
-    let ((ihh1_fwd, ihh1_rev), (ihh2_fwd, ihh2_rev)) = rayon::join(
+    let ((ihh1_fwd, ihh1_rev), (ihh2_fwd, ihh2_rev)) = join2(
         || {
-            rayon::join(
+            join2(
                 || run_one(h1, p1.as_ref(), n_h1, true),
                 || run_one(h1, p1.as_ref(), n_h1, false),
             )
         },
         || {
-            rayon::join(
+            join2(
                 || run_one(h2, p2.as_ref(), n_h2, true),
                 || run_one(h2, p2.as_ref(), n_h2, false),
             )
         },
-    );
-
-    #[cfg(not(feature = "parallel"))]
-    let (ihh1_fwd, ihh1_rev, ihh2_fwd, ihh2_rev) = (
-        run_one(h1, p1.as_ref(), n_h1, true),
-        run_one(h1, p1.as_ref(), n_h1, false),
-        run_one(h2, p2.as_ref(), n_h2, true),
-        run_one(h2, p2.as_ref(), n_h2, false),
     );
 
     let mut scores = Vec::with_capacity(n_variants);
@@ -2412,8 +2387,7 @@ pub fn ihs(
     let gaps = compute_ihh_gaps(positions, options)?;
     let _pb = crate::progress::Task::spinner("ihs", "sites");
 
-    #[cfg(feature = "parallel")]
-    let ((f0, f1), (b0, b1)) = rayon::join(
+    let ((f0, f1), (b0, b1)) = join2(
         || {
             ihh01_scan_bitset(
                 &packed,
@@ -2437,27 +2411,6 @@ pub fn ihs(
             )
         },
     );
-    #[cfg(not(feature = "parallel"))]
-    let ((f0, f1), (b0, b1)) = (
-        ihh01_scan_bitset(
-            &packed,
-            words,
-            n_variants,
-            n_haplotypes,
-            &gaps,
-            true,
-            options,
-        ),
-        ihh01_scan_bitset(
-            &packed,
-            words,
-            n_variants,
-            n_haplotypes,
-            &gaps,
-            false,
-            options,
-        ),
-    );
 
     let mut out = Vec::with_capacity(n_variants);
     for i in 0..n_variants {
@@ -2480,15 +2433,9 @@ pub fn nsl(haplotypes: &[i8], n_variants: usize, n_haplotypes: usize) -> Result<
         .ok_or("nsl supports binary (0/1) haplotypes without missing calls")?;
     let _pb = crate::progress::Task::spinner("nsl", "sites");
 
-    #[cfg(feature = "parallel")]
-    let ((f0, f1), (b0, b1)) = rayon::join(
+    let ((f0, f1), (b0, b1)) = join2(
         || sl01_scan_bitset(&packed, words, n_variants, n_haplotypes, true),
         || sl01_scan_bitset(&packed, words, n_variants, n_haplotypes, false),
-    );
-    #[cfg(not(feature = "parallel"))]
-    let ((f0, f1), (b0, b1)) = (
-        sl01_scan_bitset(&packed, words, n_variants, n_haplotypes, true),
-        sl01_scan_bitset(&packed, words, n_variants, n_haplotypes, false),
     );
 
     Ok((0..n_variants)
@@ -2512,27 +2459,19 @@ pub fn xpnsl(
         .ok_or("xpnsl supports binary (0/1) haplotypes without missing calls")?;
     let _pb = crate::progress::Task::spinner("xpnsl", "sites");
 
-    #[cfg(feature = "parallel")]
-    let ((f1, b1), (f2, b2)) = rayon::join(
+    let ((f1, b1), (f2, b2)) = join2(
         || {
-            rayon::join(
+            join2(
                 || sl_scan_bitset(&p1, w1, n_variants, n_h1, true),
                 || sl_scan_bitset(&p1, w1, n_variants, n_h1, false),
             )
         },
         || {
-            rayon::join(
+            join2(
                 || sl_scan_bitset(&p2, w2, n_variants, n_h2, true),
                 || sl_scan_bitset(&p2, w2, n_variants, n_h2, false),
             )
         },
-    );
-    #[cfg(not(feature = "parallel"))]
-    let (f1, b1, f2, b2) = (
-        sl_scan_bitset(&p1, w1, n_variants, n_h1, true),
-        sl_scan_bitset(&p1, w1, n_variants, n_h1, false),
-        sl_scan_bitset(&p2, w2, n_variants, n_h2, true),
-        sl_scan_bitset(&p2, w2, n_variants, n_h2, false),
     );
 
     Ok((0..n_variants)
