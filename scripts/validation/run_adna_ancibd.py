@@ -41,7 +41,7 @@ def main() -> int:
     # Add 0.1% genotyping error
     err = rng.random((nv, 4)) < 0.001
     haps = np.where(err, 1.0 - haps, haps)
-    hap_probs = np.ascontiguousarray(haps.reshape(nv, 2, 2))
+    hap_probs = np.ascontiguousarray(haps)
     segs = helixx.ancibd_hap(hap_probs, pos, map_cm, af=af, min_cm=8.0, min_snps=200)
     post = helixx.ancibd_hap_posteriors(hap_probs, pos, map_cm, 0, 1, af=af)
     hit = any(s["start_cm"] <= 12.0 and s["end_cm"] >= 22.0 for s in segs)

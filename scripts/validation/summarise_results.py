@@ -28,6 +28,8 @@ def main() -> int:
     grand_pass = 0
     for fp in files:
         data = json.loads(fp.read_text())
+        if "summary" not in data or "checks" not in data:
+            continue
         s = data["summary"]
         grand_total += s["total"]
         grand_pass += s["passed"]

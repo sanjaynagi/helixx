@@ -113,7 +113,7 @@ write_json(out, commandArgs(trailingOnly = TRUE)[1], auto_unbox = TRUE, digits =
                 # R Z is (n_samples, n_variants); helixx expects (n_variants, n_samples)
                 z_mat = np.ascontiguousarray(np.array(sk["Z"], dtype=np.int8).T)
                 x_mat = np.ascontiguousarray(np.array(sk["X"], dtype=np.float64))
-                y_vec = np.ascontiguousarray(np.array(sk["y"], dtype=np.float64))
+                y_vec = np.ascontiguousarray(np.array(sk["y"], dtype=np.float64).ravel())
                 # Use maf_max=0.5 so all SKAT.example variants retained identically to R SKAT
                 hs = helixx.skat_test(z_mat, y_vec, covars=x_mat, maf_max=0.5)
                 hb = helixx.burden_test(z_mat, y_vec, covars=x_mat, maf_max=0.5)

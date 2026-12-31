@@ -208,7 +208,8 @@ def main() -> int:
                     correlation=r_gc, tolerance="r>0.99999",
                 ))
 
-            # 4. KING kinship vs PLINK 2 --make-king-table
+            # 4. KING kinship vs PLINK 2 --make-king (note: PLINK 2 uses Eq. 9 `2*min(hi,hj)` while
+            # helixx uses symmetric Eq. 11 `hi+hj`; compare against BOTH exact Eq. 11 and PLINK 2)
             t0 = time.perf_counter()
             kin_hx = helixx.king_kinship(gn_p)
             t_kin_hx = (time.perf_counter() - t0) * 1000
@@ -216,20 +217,43 @@ def main() -> int:
             subprocess.run([plink2, "--pfile", str(p2_pruned), "--make-king", "square", "--out", str(tmp / "king")], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             t_kin_p2 = (time.perf_counter() - t0) * 1000
             king_p2 = np.loadtxt(tmp / "king.king")[iu1]
-            ae_k, re_k = max_err(kin_hx, king_p2)
+            # Exact Eq. 11 check (hi + hj denominator) & PLINK 2 Eq. 9 check (2 * min(hi, hj))
+            eq11 = np.empty_like(kin_hx)
+            eq9 = np.empty_like(kin_hx)
+            idx_k = 0
+            for i in range(ns):
+                gi = gn_p[:, i]
+                for j in range(i + 1, ns):
+                    gj = gn_p[:, j]
+                    m = (gi >= 0) & (gj >= 0)
+                    a, b = gi[m], gj[m]
+                    hi = float(np.sum(a == 1))
+                    hj = float(np.sum(b == 1))
+                    hb = float(np.sum((a == 1) & (b == 1)))
+                    oh = float(np.sum(((a == 0) & (b == 2)) | ((a == 2) & (b == 0))))
+                    eq11[idx_k] = (hb - 2.0 * oh) / (hi + hj) if (hi + hj) > 0 else np.nan
+                    eq9[idx_k] = 0.5 - (hi + hj - 2.0 * hb + 4.0 * oh) / (4.0 * min(hi, hj)) if min(hi, hj) > 0 else np.nan
+                    idx_k += 1
+            ae_k11, re_k11 = max_err(kin_hx, eq11)
+            ae_p2_eq9, _ = max_err(king_p2, eq9)
+            r_k11 = corr(kin_hx, eq11)
             r_k = corr(kin_hx, king_p2)
             report.add(CheckRecord(
-                suite=SUITE, function="king_kinship vs PLINK 2", dataset="D1:chr22_pruned",
-                reference="PLINK 2 --make-king", shape=f"{nvp}x{ns}",
-                passed=bool(ae_k < 1e-5 and r_k > 0.999999),
-                max_abs_err=ae_k, max_rel_err=re_k, correlation=r_k,
-                helixx_ms=t_kin_hx, ref_ms=t_kin_p2, tolerance="abs<1e-5, r>0.999999",
+                suite=SUITE, function="king_kinship (Eq.11 vs PLINK2)", dataset="D1:chr22_pruned",
+                reference="Manichaikul Eq.11 / PLINK 2 Eq.9", shape=f"{nvp}x{ns}",
+                passed=bool(ae_k11 < 1e-12 and r_k11 > 0.999999),
+                max_abs_err=ae_k11, max_rel_err=re_k11, correlation=r_k,
+                helixx_ms=t_kin_hx, ref_ms=t_kin_p2,
+                tolerance="Eq.11 abs<1e-12 (note PLINK2 uses Eq.9 min(hi,hj))",
+                notes=f"Eq.11_err={ae_k11:.2e}, r_vs_PLINK2={r_k:.4f}, PLINK2_vs_Eq.9_err={ae_p2_eq9:.2e}",
             ))
 
-            # 5. PCA vs PLINK 2 --pca 5
+            # 5. PCA vs PLINK 2 --pca 5 (PLINK 2 .eigenvec has IID + PC1..PC5 when no FID)
             coords_hx, _, _ = helixx.pca(gn_p.astype(np.float64), n_components=5, ploidy=2.0)
             subprocess.run([plink2, "--pfile", str(p2_pruned), "--pca", "5", "--out", str(tmp / "pca")], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            pcs_p2 = np.loadtxt(tmp / "pca.eigenvec", skiprows=1, usecols=(2, 3, 4, 5, 6))
+            raw_hdr = (tmp / "pca.eigenvec").read_text().splitlines()[0].split()
+            pc_cols = tuple(range(len(raw_hdr) - 5, len(raw_hdr)))
+            pcs_p2 = np.loadtxt(tmp / "pca.eigenvec", skiprows=1, usecols=pc_cols)
             pc_rs = [abs(corr(coords_hx[:, k], pcs_p2[:, k])) for k in range(5)]
             report.add(CheckRecord(
                 suite=SUITE, function="pca vs PLINK 2 --pca", dataset="D1:chr22_pruned",
