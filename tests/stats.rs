@@ -257,6 +257,20 @@ fn xpehh_stops_at_exact_min_ehh_boundary() -> Result<()> {
 }
 
 #[test]
+fn hwe_exact_test_matches_shifted_mode_at_mid() {
+    // Regression test: for (499, 250, 251), mid rounds to 499 while the true mode is 501
+    // (p[501] = 1.001996 > p[499] = 1.0), so obs_hets == mid must NOT shortcut to 1.0.
+    let p = helixx::diversity::hwe_exact_test(499, 250, 251);
+    assert!(
+        (p - 0.9496192093037757).abs() < 1e-12,
+        "expected 0.9496192093037757, got {p}"
+    );
+    // Also check large-N biobank counts don't allocate or overflow.
+    let p_1m = helixx::diversity::hwe_exact_test(500_000 - 200, 250_100, 250_100);
+    assert!(p_1m > 0.0 && p_1m < 1.0, "unexpected 1M HWE p={p_1m}");
+}
+
+#[test]
 fn pca_exact_and_randomized() -> Result<()> {
     // 6 variants x 5 samples (both branches: n_samples <= n_variants and transposed)
     let gn = vec![

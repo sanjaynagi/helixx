@@ -1744,6 +1744,9 @@ pub fn inbreeding_coefficient(
 
 /// Exact diploid biallelic Hardy-Weinberg Equilibrium p-value (Wigginton, Cutler & Abecasis 2005).
 /// Returns `1.0` when all individuals are monomorphic or total sample count is zero.
+///
+/// Uses O(1) memory (zero heap allocation) and mathematically bounded tail truncation
+/// for biobank-scale cohorts (N >= 1,000,000).
 pub fn hwe_exact_test(obs_hets: u64, obs_hom1: u64, obs_hom2: u64) -> f64 {
     let (obs_homr, obs_homc) = if obs_hom1 > obs_hom2 {
         (obs_hom2, obs_hom1)
@@ -1755,45 +1758,95 @@ pub fn hwe_exact_test(obs_hets: u64, obs_hom1: u64, obs_hom2: u64) -> f64 {
     if genotypes == 0 || rare_copies == 0 || rare_copies == 2 * genotypes {
         return 1.0;
     }
-    let mut probs = vec![0.0f64; (rare_copies + 1) as usize];
     // Midpoint with same parity as rare_copies
     let mut mid = ((rare_copies as f64 * (2 * genotypes - rare_copies) as f64)
         / (2 * genotypes) as f64) as u64;
     if (mid & 1) != (rare_copies & 1) {
         mid += 1;
     }
-    let mut curr_hets = mid;
-    let mut curr_homr = (rare_copies - mid) / 2;
-    let mut curr_homc = genotypes - curr_hets - curr_homr;
-    probs[mid as usize] = 1.0;
+    if mid > rare_copies {
+        mid = mid.saturating_sub(2);
+    }
+
+    let mid_homr = (rare_copies - mid) / 2;
+    let mid_homc = genotypes - mid - mid_homr;
+
+    // Pass 1: compute relative probability at `obs_hets` by walking directly from `mid`.
+    let mut p_obs = 1.0f64;
+    if obs_hets < mid {
+        let mut ch = mid;
+        let mut chr = mid_homr;
+        let mut chc = mid_homc;
+        while ch > obs_hets {
+            p_obs *= (ch as f64 * (ch - 1) as f64) / (4.0 * (chr + 1) as f64 * (chc + 1) as f64);
+            ch -= 2;
+            chr += 1;
+            chc += 1;
+            if p_obs == 0.0 {
+                return 0.0;
+            }
+        }
+    } else {
+        let mut ch = mid;
+        let mut chr = mid_homr;
+        let mut chc = mid_homc;
+        while ch < obs_hets {
+            p_obs *= (4.0 * chr as f64 * chc as f64) / ((ch + 2) as f64 * (ch + 1) as f64);
+            ch += 2;
+            chr -= 1;
+            chc -= 1;
+            if p_obs == 0.0 {
+                return 0.0;
+            }
+        }
+    }
+    let target = p_obs * (1.0 + 1e-10);
     let mut sum = 1.0f64;
+    let mut p_sum = if 1.0 <= target { 1.0 } else { 0.0 };
 
-    // Walk down from midpoint
-    while curr_hets >= 2 {
-        let p = probs[curr_hets as usize] * (curr_hets * (curr_hets - 1)) as f64
-            / (4 * (curr_homr + 1) * (curr_homc + 1)) as f64;
-        probs[(curr_hets - 2) as usize] = p;
-        sum += p;
-        curr_hets -= 2;
-        curr_homr += 1;
-        curr_homc += 1;
+    // Pass 2: walk down from `mid`, stopping once the entire remaining tail bound is < 1e-16 * sum.
+    {
+        let mut p = 1.0f64;
+        let mut ch = mid;
+        let mut chr = mid_homr;
+        let mut chc = mid_homc;
+        while ch >= 2 {
+            p *= (ch as f64 * (ch - 1) as f64) / (4.0 * (chr + 1) as f64 * (chc + 1) as f64);
+            ch -= 2;
+            chr += 1;
+            chc += 1;
+            sum += p;
+            if p <= target {
+                p_sum += p;
+                let rem = (ch / 2) as f64;
+                if p == 0.0 || p * rem <= 1e-16 * sum {
+                    break;
+                }
+            }
+        }
     }
 
-    // Walk up from midpoint
-    curr_hets = mid;
-    curr_homr = (rare_copies - mid) / 2;
-    curr_homc = genotypes - curr_hets - curr_homr;
-    while curr_hets + 2 <= rare_copies {
-        let p = probs[curr_hets as usize] * (4 * curr_homr * curr_homc) as f64
-            / ((curr_hets + 2) * (curr_hets + 1)) as f64;
-        probs[(curr_hets + 2) as usize] = p;
-        sum += p;
-        curr_hets += 2;
-        curr_homr -= 1;
-        curr_homc -= 1;
+    // Pass 3: walk up from `mid`, with the same rigorous tail bound.
+    {
+        let mut p = 1.0f64;
+        let mut ch = mid;
+        let mut chr = mid_homr;
+        let mut chc = mid_homc;
+        while ch + 2 <= rare_copies {
+            p *= (4.0 * chr as f64 * chc as f64) / ((ch + 2) as f64 * (ch + 1) as f64);
+            ch += 2;
+            chr -= 1;
+            chc -= 1;
+            sum += p;
+            if p <= target {
+                p_sum += p;
+                let rem = ((rare_copies - ch) / 2) as f64;
+                if p == 0.0 || p * rem <= 1e-16 * sum {
+                    break;
+                }
+            }
+        }
     }
 
-    let target = probs[obs_hets as usize] * (1.0 + 1e-10);
-    let p_sum: f64 = probs.iter().filter(|&&p| p <= target).sum();
     (p_sum / sum).min(1.0)
 }

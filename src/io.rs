@@ -452,6 +452,39 @@ impl QcAccumulator {
         site_ha: u64,
         site_diploid: bool,
     ) {
+        let hwe = if n_alleles == 2 && site_diploid && ac[0] + ac[1] > 0 {
+            hwe_exact_test(site_het, site_hr, site_ha)
+        } else {
+            f64::NAN
+        };
+        self.push_site_with_hwe(
+            pos,
+            n_alleles,
+            ref_b,
+            alt_b,
+            ac,
+            site_called,
+            site_het,
+            site_hr,
+            site_ha,
+            hwe,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push_site_with_hwe(
+        &mut self,
+        pos: u64,
+        n_alleles: usize,
+        ref_b: u8,
+        alt_b: u8,
+        ac: [u64; 4],
+        site_called: u64,
+        site_het: u64,
+        site_hr: u64,
+        site_ha: u64,
+        hwe: f64,
+    ) {
         let an: u64 = ac.iter().sum();
         self.max_an = self.max_an.max(an);
         self.positions.push(pos);
@@ -468,11 +501,7 @@ impl QcAccumulator {
             let minor = ac[0].min(ac[1]);
             self.maf.push(minor as f64 / an as f64);
             self.ac2_all.push([ac[0], ac[1]]);
-            self.hwe_p.push(if site_diploid {
-                hwe_exact_test(site_het, site_hr, site_ha)
-            } else {
-                f64::NAN
-            });
+            self.hwe_p.push(hwe);
             if is_transition(ref_b, alt_b) {
                 self.transitions += 1;
             } else if ref_b != 0 && alt_b != 0 && ref_b != alt_b {

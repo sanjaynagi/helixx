@@ -32,7 +32,7 @@ from .helixx import (
 try:
     __version__ = _pkg_version("helixx")
 except PackageNotFoundError:  # pragma: no cover
-    __version__ = "0.1.1"
+    __version__ = "0.1.2"
 
 
 def _detect_format(path: str) -> str:

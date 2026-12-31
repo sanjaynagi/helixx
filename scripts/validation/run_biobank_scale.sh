@@ -76,7 +76,7 @@ results = []
 m_total = 20_000
 win_snps = 1_000
 
-for n in (2_500, 25_000, 100_000, 500_000):
+for n in (2_500, 25_000, 100_000, 500_000, 1_000_000):
     print(f"\n=== N={n:,} samples x M={m_total:,} SNPs ({n*m_total:,} genotypes) ===", flush=True)
     prefix = bb / f"dummy_{n}"
     # Generate synthetic cohort with plink2 --dummy (missing_ct=0, uniform random SNPs)

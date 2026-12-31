@@ -564,8 +564,240 @@ impl PlinkDataset {
     pub fn qc_scan(&self, q: &RegionQuery<'_>, options: PlinkOptions<'_>) -> Result<QcSummary> {
         let selected = resolve_sample_indices(&self.samples, q.samples)?;
         let (indices, masked) = self.select_variants(q.contig, q.region, options.callable)?;
+        let n_sites = indices.len();
         let sample_ids: Vec<String> = selected.iter().map(|&i| self.samples[i].clone()).collect();
         let mut acc = QcAccumulator::new(sample_ids);
+
+        // Fast path: all samples in order, read packed `.bed` bytes directly in L2-resident
+        // sample strips with Rayon parallelism across strips and batched parallel HWE.
+        if q.samples.is_none() && !self.samples.is_empty() && n_sites > 0 {
+            let n_samp = self.samples.len();
+            let count_a1 = matches!(options.order, PlinkOrder::CountA1);
+            let mut s_hr = vec![0u32; n_samp];
+            let mut s_het = vec![0u32; n_samp];
+            let mut s_ha = vec![0u32; n_samp];
+
+            // Cap batch buffer around ~16 MB even at N = 1,000,000 samples.
+            let target_buf = 16 * 1024 * 1024;
+            let batch_size = (target_buf / self.bytes_per_snp.max(1)).clamp(1, 64);
+            let mut batch_buf = vec![0u8; batch_size * self.bytes_per_snp];
+            let mut file = BufReader::new(File::open(&self.bed_path)?);
+            let mut next_idx = usize::MAX;
+            let bps = self.bytes_per_snp;
+
+            // Byte-aligned sample strip size (~16,384 samples -> 192 KB of u32 counters in L2).
+            let strip_bytes = 4096usize.min(bps.max(1));
+            let n_strips = bps.div_ceil(strip_bytes);
+            let mut strip_site = vec![[0u64; 3]; n_strips * batch_size];
+            let mut hwe_batch = vec![0.0f64; batch_size];
+
+            let mut offset_idx = 0usize;
+            while offset_idx < n_sites {
+                let b_len = (n_sites - offset_idx).min(batch_size);
+                for (bi, &idx) in indices[offset_idx..offset_idx + b_len].iter().enumerate() {
+                    if idx != next_idx {
+                        let off = 3u64 + (idx as u64) * (bps as u64);
+                        file.seek(SeekFrom::Start(off))?;
+                    }
+                    file.read_exact(&mut batch_buf[bi * bps..(bi + 1) * bps])?;
+                    next_idx = idx + 1;
+                }
+
+                let active_buf = &batch_buf[..b_len * bps];
+                let process_strip =
+                    |strip_i: usize,
+                     hr_s: &mut [u32],
+                     het_s: &mut [u32],
+                     ha_s: &mut [u32],
+                     site_out: &mut [[u64; 3]]| {
+                        let b0 = strip_i * strip_bytes;
+                        let b1 = (b0 + strip_bytes).min(bps);
+                        let s0 = b0 * 4;
+                        let full_end = ((b1 * 4).min(n_samp)) - s0;
+                        let full_bytes_strip = full_end / 4;
+                        let tail = full_end % 4;
+                        for (bi, out) in site_out.iter_mut().take(b_len).enumerate() {
+                            let row = &active_buf[bi * bps + b0..bi * bps + b1];
+                            let mut c_hr = 0u64;
+                            let mut c_het = 0u64;
+                            let mut c_ha = 0u64;
+                            for (k, &byte) in row[..full_bytes_strip].iter().enumerate() {
+                                let base = k * 4;
+                                for lane in 0..4 {
+                                    let code = (byte >> (lane * 2)) & 3;
+                                    let (is_r, is_h, is_a) = if count_a1 {
+                                        (
+                                            u32::from(code == 3),
+                                            u32::from(code == 2),
+                                            u32::from(code == 0),
+                                        )
+                                    } else {
+                                        (
+                                            u32::from(code == 0),
+                                            u32::from(code == 2),
+                                            u32::from(code == 3),
+                                        )
+                                    };
+                                    hr_s[base + lane] += is_r;
+                                    het_s[base + lane] += is_h;
+                                    ha_s[base + lane] += is_a;
+                                    c_hr += is_r as u64;
+                                    c_het += is_h as u64;
+                                    c_ha += is_a as u64;
+                                }
+                            }
+                            if tail > 0 {
+                                let byte = row[full_bytes_strip];
+                                let base = full_bytes_strip * 4;
+                                for lane in 0..tail {
+                                    let code = (byte >> (lane * 2)) & 3;
+                                    let (is_r, is_h, is_a) = if count_a1 {
+                                        (
+                                            u32::from(code == 3),
+                                            u32::from(code == 2),
+                                            u32::from(code == 0),
+                                        )
+                                    } else {
+                                        (
+                                            u32::from(code == 0),
+                                            u32::from(code == 2),
+                                            u32::from(code == 3),
+                                        )
+                                    };
+                                    hr_s[base + lane] += is_r;
+                                    het_s[base + lane] += is_h;
+                                    ha_s[base + lane] += is_a;
+                                    c_hr += is_r as u64;
+                                    c_het += is_h as u64;
+                                    c_ha += is_a as u64;
+                                }
+                            }
+                            *out = [c_hr, c_het, c_ha];
+                        }
+                    };
+
+                #[cfg_attr(not(feature = "parallel"), allow(unused_mut))]
+                let mut ran_par = false;
+                #[cfg(feature = "parallel")]
+                if n_strips >= 2 {
+                    use rayon::prelude::*;
+                    let s_len = strip_bytes * 4;
+                    s_hr.par_chunks_mut(s_len)
+                        .zip(s_het.par_chunks_mut(s_len))
+                        .zip(s_ha.par_chunks_mut(s_len))
+                        .zip(strip_site.par_chunks_mut(batch_size))
+                        .enumerate()
+                        .for_each(|(si, (((hr_s, het_s), ha_s), out_s))| {
+                            process_strip(si, hr_s, het_s, ha_s, out_s);
+                        });
+                    ran_par = true;
+                }
+                if !ran_par {
+                    for si in 0..n_strips {
+                        let s0 = si * strip_bytes * 4;
+                        let s1 = (s0 + strip_bytes * 4).min(n_samp);
+                        process_strip(
+                            si,
+                            &mut s_hr[s0..s1],
+                            &mut s_het[s0..s1],
+                            &mut s_ha[s0..s1],
+                            &mut strip_site[si * batch_size..(si + 1) * batch_size],
+                        );
+                    }
+                }
+
+                // Reduce per-strip site totals and compute exact HWE in parallel across the batch.
+                let mut site_totals = [[0u64; 3]; 64];
+                for st in strip_site.chunks_exact(batch_size) {
+                    for bi in 0..b_len {
+                        site_totals[bi][0] += st[bi][0];
+                        site_totals[bi][1] += st[bi][1];
+                        site_totals[bi][2] += st[bi][2];
+                    }
+                }
+                #[cfg(feature = "parallel")]
+                if b_len >= 4 {
+                    use rayon::prelude::*;
+                    hwe_batch[..b_len]
+                        .par_iter_mut()
+                        .zip(site_totals[..b_len].par_iter())
+                        .for_each(|(out, &[hr, het, ha])| {
+                            let called = hr + het + ha;
+                            *out = if called > 0 {
+                                crate::diversity::hwe_exact_test(het, hr, ha)
+                            } else {
+                                f64::NAN
+                            };
+                        });
+                } else {
+                    for bi in 0..b_len {
+                        let [hr, het, ha] = site_totals[bi];
+                        let called = hr + het + ha;
+                        hwe_batch[bi] = if called > 0 {
+                            crate::diversity::hwe_exact_test(het, hr, ha)
+                        } else {
+                            f64::NAN
+                        };
+                    }
+                }
+                #[cfg(not(feature = "parallel"))]
+                for bi in 0..b_len {
+                    let [hr, het, ha] = site_totals[bi];
+                    let called = hr + het + ha;
+                    hwe_batch[bi] = if called > 0 {
+                        crate::diversity::hwe_exact_test(het, hr, ha)
+                    } else {
+                        f64::NAN
+                    };
+                }
+
+                for bi in 0..b_len {
+                    let idx = indices[offset_idx + bi];
+                    let [hr, het, ha] = site_totals[bi];
+                    let called = hr + het + ha;
+                    let ac = [2 * hr + het, 2 * ha + het, 0, 0];
+                    let (rb, ab) = (
+                        first_base(&self.allele2[idx]),
+                        first_base(&self.allele1[idx]),
+                    );
+                    acc.push_site_with_hwe(
+                        self.positions[idx],
+                        2,
+                        rb,
+                        ab,
+                        ac,
+                        called,
+                        het,
+                        hr,
+                        ha,
+                        hwe_batch[bi],
+                    );
+                }
+                offset_idx += b_len;
+            }
+
+            let n_sites_u64 = n_sites as u64;
+            for i in 0..n_samp {
+                let hr = s_hr[i] as u64;
+                let het = s_het[i] as u64;
+                let ha = s_ha[i] as u64;
+                let called = hr + het + ha;
+                acc.samples.n_hom_ref[i] = hr;
+                acc.samples.n_het[i] = het;
+                acc.samples.n_hom_alt[i] = ha;
+                acc.samples.n_called[i] = called;
+                acc.samples.n_missing[i] = n_sites_u64 - called;
+            }
+
+            return acc.finish(
+                q.region.start,
+                q.region.end,
+                options.callable,
+                0,
+                masked,
+                n_sites,
+            );
+        }
 
         self.stream_rows(&indices, options.order, |idx, row| {
             let mut ac = [0u64; 4];
@@ -621,7 +853,6 @@ impl PlinkDataset {
             Ok(())
         })?;
 
-        let n_sites = indices.len();
         acc.finish(
             q.region.start,
             q.region.end,
