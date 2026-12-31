@@ -7,7 +7,7 @@ use flate2::read::MultiGzDecoder;
 use std::{
     collections::HashMap,
     fs::File,
-    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    io::{BufReader, Read},
     path::Path,
 };
 
@@ -252,7 +252,9 @@ impl RegionIndex {
 
 /// Seek a BGZF file to virtual offset `voff` and return a buffered decompressor starting
 /// at the exact uncompressed byte offset inside that BGZF member.
+#[cfg(not(feature = "parallel"))]
 pub(crate) fn open_bgzf_at(path: &Path, voff: u64) -> Result<BufReader<MultiGzDecoder<File>>> {
+    use std::io::{BufRead, Seek, SeekFrom};
     let coffset = voff >> 16;
     let uoffset = (voff & 0xffff) as usize;
     let mut f = File::open(path)?;

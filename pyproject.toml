@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "helixx"
-version = "0.1.3"
+version = "0.1.4"
 description = "Ultrafast population & statistical genetics in Rust with zero-copy NumPy bindings"
 readme = "README.md"
 license = { file = "LICENSE" }

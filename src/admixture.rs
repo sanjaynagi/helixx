@@ -218,23 +218,50 @@ fn ll_factor(g_raw: i8, p: f64, r: f64) -> f64 {
     if g_raw >= 0 { f1 * f2 } else { 1.0 }
 }
 
-struct AdmixScratch {
-    q_soa: Vec<f64>,
+struct WorkerScratch {
     qa_soa: Vec<f64>,
     u_buf: Vec<f64>,
     w_buf: Vec<f64>,
+}
+
+impl WorkerScratch {
+    fn new(stride: usize, k: usize) -> Self {
+        Self {
+            qa_soa: vec![0.0; k * stride],
+            u_buf: vec![0.0; stride],
+            w_buf: vec![0.0; stride],
+        }
+    }
+}
+
+struct AdmixScratch {
+    q_soa: Vec<f64>,
+    workers: Vec<WorkerScratch>,
     ns_pad: usize,
+    #[cfg(feature = "parallel")]
+    chunk_v: usize,
 }
 
 impl AdmixScratch {
-    fn new(ns: usize, k: usize) -> Self {
+    fn new(nv: usize, ns: usize, k: usize) -> Self {
         let ns_pad = (ns + 7) & !7;
+        // Keep the original chunk boundaries and reduction tree for reproducible SQUAREM steps.
+        #[cfg(feature = "parallel")]
+        let chunk_v = if nv > 64 {
+            nv.div_ceil(rayon::current_num_threads()).max(64)
+        } else {
+            nv
+        };
+        #[cfg(not(feature = "parallel"))]
+        let chunk_v = nv;
         Self {
             q_soa: vec![0.0; k * ns_pad],
-            qa_soa: vec![0.0; k * ns_pad],
-            u_buf: vec![0.0; ns_pad],
-            w_buf: vec![0.0; ns_pad],
+            workers: (0..nv.div_ceil(chunk_v))
+                .map(|_| WorkerScratch::new(ns_pad, k))
+                .collect(),
             ns_pad,
+            #[cfg(feature = "parallel")]
+            chunk_v,
         }
     }
 
@@ -903,6 +930,228 @@ fn em_neon_3p_k<const K: usize, const WITH_LL: bool>(
     ll
 }
 
+/// Four samples per vector. Keep the scalar worker's even/odd reduction chains
+/// and separate multiply/add rounding: reassociation or FMA can change SQUAREM acceptance.
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use super::{ADMIX_EPS, clamp_f};
+    use std::arch::x86_64::*;
+
+    pub(super) struct Panel<'a> {
+        pub dosages: &'a [i8],
+        pub ns: usize,
+        pub f: &'a [f64],
+        pub q: &'a [f64],
+        pub stride: usize,
+    }
+
+    #[derive(Default)]
+    pub(super) struct Output<'a> {
+        pub qa: &'a mut [f64],
+        pub f: &'a mut [f64],
+        pub u: &'a mut [f64],
+        pub w: &'a mut [f64],
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn add_pairs(sum: __m128d, x: __m256d) -> __m128d {
+        _mm_add_pd(
+            _mm_add_pd(sum, _mm256_castpd256_pd128(x)),
+            _mm256_extractf128_pd::<1>(x),
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn update(
+        q: __m256d,
+        qa: __m256d,
+        fc: __m256d,
+        u: __m256d,
+        w: __m256d,
+        su: &mut __m128d,
+        sw: &mut __m128d,
+    ) -> __m256d {
+        *su = add_pairs(*su, _mm256_mul_pd(q, u));
+        *sw = add_pairs(*sw, _mm256_mul_pd(q, w));
+        let rf = _mm256_sub_pd(_mm256_set1_pd(1.0), fc);
+        _mm256_add_pd(
+            qa,
+            _mm256_add_pd(_mm256_mul_pd(fc, u), _mm256_mul_pd(rf, w)),
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn rescale(prod: &mut __m128d, ll: &mut f64) {
+        if _mm_movemask_pd(_mm_cmplt_pd(*prod, _mm_set1_pd(1e-130))) != 0 {
+            let mut lo = _mm_cvtsd_f64(*prod);
+            let mut hi = _mm_cvtsd_f64(_mm_unpackhi_pd(*prod, *prod));
+            if lo < 1e-130 {
+                *ll += lo.ln();
+                lo = 1.0;
+            }
+            if hi < 1e-130 {
+                *ll += hi.ln();
+                hi = 1.0;
+            }
+            *prod = _mm_set_pd(hi, lo);
+        }
+    }
+
+    // SAFETY: called only after runtime AVX2 detection. Q and the worker buffers
+    // are padded to a multiple of eight samples; dosage rows are never padded.
+    #[target_feature(enable = "avx2")]
+    pub(super) fn run<const EM: bool, const WITH_LL: bool>(
+        k: usize,
+        panel: Panel<'_>,
+        out: Output<'_>,
+    ) -> f64 {
+        match k {
+            2 => kernel::<2, EM, WITH_LL>(panel, out),
+            3 => kernel::<3, EM, WITH_LL>(panel, out),
+            4 => kernel::<4, EM, WITH_LL>(panel, out),
+            5 => kernel::<5, EM, WITH_LL>(panel, out),
+            6 => kernel::<6, EM, WITH_LL>(panel, out),
+            7 => kernel::<7, EM, WITH_LL>(panel, out),
+            8 => kernel::<8, EM, WITH_LL>(panel, out),
+            _ => unreachable!(),
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    fn kernel<const K: usize, const EM: bool, const WITH_LL: bool>(
+        panel: Panel<'_>,
+        out: Output<'_>,
+    ) -> f64 {
+        let Panel {
+            dosages,
+            ns,
+            f,
+            q,
+            stride,
+        } = panel;
+        let n = ns.next_multiple_of(4);
+        assert!(stride >= n && q.len() / K >= stride);
+        if EM {
+            assert!(out.qa.len() / K >= stride);
+            if K > 4 {
+                assert!(out.u.len() >= n && out.w.len() >= n);
+            }
+        }
+        let zero = _mm256_setzero_pd();
+        let one = _mm256_set1_pd(1.0);
+        let two = _mm256_set1_pd(2.0);
+        let mut ll = 0.0;
+        let mut prod = _mm_set1_pd(1.0);
+
+        for (v, row) in dosages.chunks_exact(ns).enumerate() {
+            let fr = &f[v * K..(v + 1) * K];
+            let fc: [_; K] = std::array::from_fn(|c| _mm256_set1_pd(fr[c]));
+            let mut su = [_mm_setzero_pd(); K];
+            let mut sw = [_mm_setzero_pd(); K];
+            // Pad only the final partial vector with missing dosages.
+            let (groups, tail) = row.as_chunks::<4>();
+            let mut last = [-1; 4];
+            last[..tail.len()].copy_from_slice(tail);
+            for i in (0..n).step_by(4) {
+                let group = groups.get(i / 4).unwrap_or(&last);
+                let bytes = i32::from_ne_bytes(group.map(|g| g as u8));
+                let g = _mm256_cvtepi32_pd(_mm_cvtepi8_epi32(_mm_cvtsi32_si128(bytes)));
+                let valid = _mm256_cmp_pd::<_CMP_GE_OQ>(g, zero);
+                // SAFETY: c < K and i + 4 <= n <= stride, checked above.
+                let qc: [_; K] = std::array::from_fn(|c| unsafe {
+                    _mm256_loadu_pd(q.as_ptr().add(c * stride + i))
+                });
+                let mut p = _mm256_mul_pd(qc[0], fc[0]);
+                for c in 1..K {
+                    p = _mm256_add_pd(p, _mm256_mul_pd(qc[c], fc[c]));
+                }
+                let p = _mm256_min_pd(
+                    _mm256_max_pd(p, _mm256_set1_pd(ADMIX_EPS)),
+                    _mm256_set1_pd(1.0 - ADMIX_EPS),
+                );
+                let r = _mm256_sub_pd(one, p);
+                if WITH_LL {
+                    let a = _mm256_blendv_pd(r, p, _mm256_cmp_pd::<_CMP_GT_OQ>(g, zero));
+                    let b = _mm256_blendv_pd(r, p, _mm256_cmp_pd::<_CMP_EQ_OQ>(g, two));
+                    let x = _mm256_blendv_pd(one, _mm256_mul_pd(a, b), valid);
+                    prod = _mm_mul_pd(prod, _mm256_castpd256_pd128(x));
+                    prod = _mm_mul_pd(prod, _mm256_extractf128_pd::<1>(x));
+                    if (i + 4) % 32 == 0 || i + 4 == n {
+                        rescale(&mut prod, &mut ll);
+                    }
+                }
+                if EM {
+                    let u = _mm256_div_pd(_mm256_and_pd(valid, g), p);
+                    let w = _mm256_div_pd(_mm256_and_pd(valid, _mm256_sub_pd(two, g)), r);
+                    if K <= 4 {
+                        for c in 0..K {
+                            // SAFETY: qa has K padded rows, each at least i + 4 long.
+                            unsafe {
+                                let dst = out.qa.as_mut_ptr().add(c * stride + i);
+                                let qa = update(
+                                    qc[c],
+                                    _mm256_loadu_pd(dst),
+                                    fc[c],
+                                    u,
+                                    w,
+                                    &mut su[c],
+                                    &mut sw[c],
+                                );
+                                _mm256_storeu_pd(dst, qa);
+                            }
+                        }
+                    } else {
+                        // SAFETY: both temporary buffers have at least n entries.
+                        unsafe {
+                            _mm256_storeu_pd(out.u.as_mut_ptr().add(i), u);
+                            _mm256_storeu_pd(out.w.as_mut_ptr().add(i), w);
+                        }
+                    }
+                }
+            }
+            if EM {
+                for c in 0..K {
+                    // For larger K, accumulate one ancestry at a time to avoid
+                    // spilling two running sums per component in the hot loop.
+                    if K > 4 {
+                        for i in (0..n).step_by(4) {
+                            let off = c * stride + i;
+                            // SAFETY: i + 4 <= n and off + 4 <= K * stride.
+                            unsafe {
+                                let dst = out.qa.as_mut_ptr().add(off);
+                                let qa = update(
+                                    _mm256_loadu_pd(q.as_ptr().add(off)),
+                                    _mm256_loadu_pd(dst),
+                                    fc[c],
+                                    _mm256_loadu_pd(out.u.as_ptr().add(i)),
+                                    _mm256_loadu_pd(out.w.as_ptr().add(i)),
+                                    &mut su[c],
+                                    &mut sw[c],
+                                );
+                                _mm256_storeu_pd(dst, qa);
+                            }
+                        }
+                    }
+                    let sums = _mm_hadd_pd(su[c], sw[c]);
+                    let num = fr[c] * _mm_cvtsd_f64(sums);
+                    let den = num + (1.0 - fr[c]) * _mm_cvtsd_f64(_mm_unpackhi_pd(sums, sums));
+                    out.f[v * K + c] = if den > 0.0 { clamp_f(num / den) } else { fr[c] };
+                }
+            }
+        }
+        if WITH_LL {
+            let a = _mm_cvtsd_f64(prod).ln();
+            let b = _mm_cvtsd_f64(_mm_unpackhi_pd(prod, prod)).ln();
+            // Match the distinct final additions in em_worker_safe and eval_ll_safe_range.
+            ll = if EM { ll + (a + b) } else { ll + a + b };
+        }
+        ll
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn em_worker_dispatch<const WITH_LL: bool>(
     dosages: &[i8],
@@ -918,6 +1167,29 @@ fn em_worker_dispatch<const WITH_LL: bool>(
     u_buf: &mut [f64],
     w_buf: &mut [f64],
 ) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    if (2..=8).contains(&k) && is_x86_feature_detected!("avx2") {
+        let panel = avx2::Panel {
+            dosages: &dosages[v0 * ns..v1 * ns],
+            ns,
+            f: &f[v0 * k..v1 * k],
+            q: q_soa,
+            stride,
+        };
+        // SAFETY: AVX2 was detected above.
+        return unsafe {
+            avx2::run::<true, WITH_LL>(
+                k,
+                panel,
+                avx2::Output {
+                    qa: qa_soa,
+                    f: f_out,
+                    u: u_buf,
+                    w: w_buf,
+                },
+            )
+        };
+    }
     #[cfg(target_arch = "aarch64")]
     {
         macro_rules! d1 {
@@ -967,74 +1239,52 @@ fn em_step_into<const WITH_LL: bool>(
 ) -> f64 {
     sc.transpose_q(q, n_samples, k);
     let stride = sc.ns_pad;
+    debug_assert_eq!(f_out.len(), n_variants * k);
+
+    let q_soa = &sc.q_soa;
+    let run = |v_start: usize, f_chunk: &mut [f64], worker: &mut WorkerScratch| {
+        worker.qa_soa.fill(0.0);
+        em_worker_dispatch::<WITH_LL>(
+            dosages,
+            v_start,
+            v_start + f_chunk.len() / k,
+            n_samples,
+            k,
+            f,
+            q_soa,
+            stride,
+            &mut worker.qa_soa,
+            f_chunk,
+            &mut worker.u_buf,
+            &mut worker.w_buf,
+        )
+    };
 
     #[cfg(feature = "parallel")]
-    if n_variants >= 64 {
+    if sc.workers.len() > 1 {
         use rayon::prelude::*;
-        let q_soa = &sc.q_soa;
-        let n_threads = rayon::current_num_threads().max(1);
-        let chunk_v = n_variants.div_ceil(n_threads).max(64);
+        let chunk_v = sc.chunk_v;
         let (qa_tot, ll_tot) = f_out
             .par_chunks_mut(chunk_v * k)
+            .zip(sc.workers.par_iter_mut())
             .enumerate()
-            .fold(
-                || {
-                    (
-                        vec![0.0f64; k * stride],
-                        vec![0.0f64; stride],
-                        vec![0.0f64; stride],
-                        0.0f64,
-                    )
-                },
-                |(mut qa_acc, mut u_loc, mut w_loc, mut ll_acc), (ci, f_chunk)| {
-                    let v_start = ci * chunk_v;
-                    let v_end = v_start + f_chunk.len() / k;
-                    ll_acc += em_worker_dispatch::<WITH_LL>(
-                        dosages,
-                        v_start,
-                        v_end,
-                        n_samples,
-                        k,
-                        f,
-                        q_soa,
-                        stride,
-                        &mut qa_acc,
-                        f_chunk,
-                        &mut u_loc,
-                        &mut w_loc,
-                    );
-                    (qa_acc, u_loc, w_loc, ll_acc)
-                },
-            )
-            .map(|(qa, _, _, ll)| (qa, ll))
-            .reduce(
-                || (vec![0.0f64; k * stride], 0.0f64),
-                |(mut qa, la), (qb, lb)| {
-                    for (dst, src) in qa.iter_mut().zip(qb) {
-                        *dst += src;
-                    }
-                    (qa, la + lb)
-                },
-            );
-        normalize_q_from_soa(q, &qa_tot, stride, n_samples, k, q_out);
+            .map(|(ci, (f_chunk, worker))| {
+                let ll = run(ci * chunk_v, f_chunk, worker);
+                (&mut worker.qa_soa, ll)
+            })
+            .reduce_with(|(qa, la), (qb, lb)| {
+                for (dst, src) in qa.iter_mut().zip(qb) {
+                    *dst += *src;
+                }
+                (qa, la + lb)
+            })
+            .unwrap();
+        normalize_q_from_soa(q, qa_tot, stride, n_samples, k, q_out);
         return ll_tot;
     }
-    sc.qa_soa.fill(0.0);
-    let ll = em_worker_dispatch::<WITH_LL>(
-        dosages,
-        0,
-        n_variants,
-        n_samples,
-        k,
-        f,
-        &sc.q_soa,
-        stride,
-        &mut sc.qa_soa,
-        f_out,
-        &mut sc.u_buf,
-        &mut sc.w_buf,
-    );
-    normalize_q_from_soa(q, &sc.qa_soa, stride, n_samples, k, q_out);
+    let worker = &mut sc.workers[0];
+    let ll = run(0, f_out, worker);
+    normalize_q_from_soa(q, &worker.qa_soa, stride, n_samples, k, q_out);
     ll
 }
 
@@ -1183,6 +1433,18 @@ fn eval_ll_range(
     q_soa: &[f64],
     stride: usize,
 ) -> f64 {
+    #[cfg(target_arch = "x86_64")]
+    if (2..=8).contains(&k) && is_x86_feature_detected!("avx2") {
+        let panel = avx2::Panel {
+            dosages: &dosages[v0 * ns..v1 * ns],
+            ns,
+            f: &f[v0 * k..v1 * k],
+            q: q_soa,
+            stride,
+        };
+        // SAFETY: AVX2 was detected above.
+        return unsafe { avx2::run::<false, true>(k, panel, avx2::Output::default()) };
+    }
     #[cfg(target_arch = "aarch64")]
     {
         match k {
@@ -1216,10 +1478,9 @@ fn eval_ll(
     let stride = sc.ns_pad;
     let q_soa = &sc.q_soa;
     #[cfg(feature = "parallel")]
-    if n_variants >= 64 {
+    if sc.workers.len() > 1 {
         use rayon::prelude::*;
-        let n_threads = rayon::current_num_threads().max(1);
-        let chunk = n_variants.div_ceil(n_threads).max(64);
+        let chunk = sc.chunk_v;
         return (0..n_variants.div_ceil(chunk))
             .into_par_iter()
             .map(|c| {
@@ -1276,7 +1537,7 @@ pub fn admixture_em(
         *x = clamp_f(next_uniform(&mut seed));
     }
 
-    let mut sc = AdmixScratch::new(n_samples, k);
+    let mut sc = AdmixScratch::new(n_variants, n_samples, k);
     if options.max_iter == 0 {
         let ll0 = eval_ll(dosages, n_variants, n_samples, k, &q, &f, &mut sc);
         return Ok(AdmixtureResult {
@@ -1414,4 +1675,71 @@ pub fn admixture_em(
         iterations: iters,
         converged,
     })
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn avx2_matches_scalar_workers() {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let nv = 37;
+        let mut seed = 19;
+        for k in 2..=8 {
+            for ns in [1, 2, 3, 4, 31, 32, 33, 63, 64, 65, 310] {
+                let mut g: Vec<_> = (0..nv * ns)
+                    .map(|_| [-128, -1, 0, 1, 2][(next_uniform(&mut seed) * 5.0) as usize])
+                    .collect();
+                g[ns..2 * ns].fill(-1);
+                g[2 * ns..3 * ns].fill(2);
+                let mut q: Vec<_> = (0..ns * k).map(|_| next_uniform(&mut seed)).collect();
+                project_simplex_rows(&mut q, k);
+                let mut f: Vec<_> = (0..nv * k)
+                    .map(|_| clamp_f(next_uniform(&mut seed)))
+                    .collect();
+                f[2 * k..3 * k].fill(ADMIX_EPS);
+                let mut sc = AdmixScratch::new(nv, ns, k);
+                sc.transpose_q(&q, ns, k);
+                let stride = sc.ns_pad;
+                let qs = &sc.q_soa;
+                // Use a nonzero variant offset, like a Rayon chunk after the first.
+                let expected = eval_ll_safe_range(&g, 1, nv, ns, k, &q, &f);
+                assert_eq!(
+                    eval_ll_range(&g, 1, nv, ns, k, &q, &f, qs, stride),
+                    expected
+                );
+                let run = |simd, with_ll| {
+                    let worker = match (simd, with_ll) {
+                        (true, true) => em_worker_dispatch::<true>,
+                        (false, true) => em_worker_safe::<true>,
+                        (true, false) => em_worker_dispatch::<false>,
+                        (false, false) => em_worker_safe::<false>,
+                    };
+                    let mut w = WorkerScratch::new(stride, k);
+                    let mut out = vec![0.0; (nv - 1) * k];
+                    let ll = worker(
+                        &g,
+                        1,
+                        nv,
+                        ns,
+                        k,
+                        &f,
+                        qs,
+                        stride,
+                        &mut w.qa_soa,
+                        &mut out,
+                        &mut w.u_buf,
+                        &mut w.w_buf,
+                    );
+                    (w.qa_soa, out, ll)
+                };
+                for with_ll in [true, false] {
+                    assert_eq!(run(true, with_ll), run(false, with_ll));
+                }
+            }
+        }
+    }
 }

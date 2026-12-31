@@ -1237,53 +1237,63 @@ fn compute_ihh_gaps(positions: &[u64], options: XpehhOptions<'_>) -> Result<Vec<
     Ok(gaps)
 }
 
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn integrate_ihh_from(
-    i: usize,
+/// Each core is independent. Keep scratch local to a batch and collect in
+/// genomic order, even for scans that extend towards higher coordinates.
+fn scan_variants<S, T: Send>(
     n_variants: usize,
-    gaps: &[f64],
-    forward: bool,
-    min_ehh: f64,
-    include_edges: bool,
-    mut prev_ehh: f64,
-    mut next_ehh: impl FnMut(usize) -> f64,
-) -> Option<f64> {
-    if prev_ehh <= min_ehh {
-        return Some(0.0);
+    init: impl Fn() -> S + Send + Sync,
+    scan: impl Fn(&mut S, usize) -> T + Send + Sync,
+) -> Vec<T> {
+    #[cfg(feature = "parallel")]
+    if n_variants >= 64 {
+        use rayon::prelude::*;
+        return (0..n_variants)
+            .into_par_iter()
+            .with_min_len(32)
+            .map_init(init, scan)
+            .collect();
     }
-    let mut sum = 0.0f64;
-    let mut reached = false;
-    for k in 0..i {
-        let gap = if forward {
-            gaps[i - 1 - k]
-        } else {
-            gaps[n_variants - 1 - i + k]
-        };
-        if gap < 0.0 {
-            sum = f64::NAN;
-            reached = true;
-            break;
-        }
-        let r = if forward {
-            i - 1 - k
-        } else {
-            n_variants - 1 - i + 1 + k
-        };
-        let cur_ehh = next_ehh(r);
-        sum += 0.5 * (prev_ehh + cur_ehh) * gap;
-        prev_ehh = cur_ehh;
-        if cur_ehh <= min_ehh {
-            reached = true;
-            break;
-        }
-    }
-    (reached || include_edges).then_some(sum)
+    let mut scratch = init();
+    (0..n_variants).map(|i| scan(&mut scratch, i)).collect()
 }
 
-/// Bit-parallel `ihh_scan` for binary (0/1) haplotypes.
-/// Each row is packed into `words` `u64` words; splitting an equivalence class
-/// is just bitwise AND/ANDNOT + hardware `count_ones`.
+#[inline(always)]
+fn integrate_ihh_from(
+    core: usize,
+    gaps: &[f64],
+    forward: bool,
+    options: XpehhOptions<'_>,
+    mut prev_ehh: f64,
+    mut next_ehh: impl FnMut(usize) -> f64,
+) -> f64 {
+    if prev_ehh <= options.min_ehh {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    let mut row = core;
+    let edge = if forward { 0 } else { gaps.len() };
+    while row != edge {
+        let gap = if forward {
+            row -= 1;
+            gaps[row]
+        } else {
+            row += 1;
+            gaps[row - 1]
+        };
+        if gap < 0.0 {
+            return f64::NAN;
+        }
+        let cur_ehh = next_ehh(row);
+        sum += 0.5 * (prev_ehh + cur_ehh) * gap;
+        if cur_ehh <= options.min_ehh {
+            return sum;
+        }
+        prev_ehh = cur_ehh;
+    }
+    if options.include_edges { sum } else { f64::NAN }
+}
+
+/// Bit-parallel iHH for binary (0/1) haplotypes.
 fn ihh_scan_bitset(
     packed: &[u64],
     words: usize,
@@ -1293,47 +1303,20 @@ fn ihh_scan_bitset(
     forward: bool,
     options: XpehhOptions<'_>,
 ) -> Vec<f64> {
-    let mut out = vec![f64::NAN; n_variants];
     if n_haplotypes < 2 || n_variants == 0 {
-        return out;
+        return vec![f64::NAN; n_variants];
     }
-    let total_pairs = ((n_haplotypes as u64) * ((n_haplotypes - 1) as u64) / 2) as f64;
     let all_mask = all_hap_mask(n_haplotypes, words);
-    let init_cap = n_haplotypes.min(64).saturating_mul(words);
-    let mut groups: Vec<u64> = Vec::with_capacity(init_cap);
-    let mut next_groups: Vec<u64> = Vec::with_capacity(init_cap);
-
-    for (i, slot) in out.iter_mut().enumerate().take(n_variants) {
-        groups.clear();
-        groups.extend_from_slice(&all_mask);
-        let core_row = if forward { i } else { n_variants - 1 - i };
-        let row0 = &packed[core_row * words..(core_row + 1) * words];
-        let prev_ehh =
-            (bit_split_once(row0, &mut groups, &mut next_groups, words) as f64) / total_pairs;
-        if let Some(val) = integrate_ihh_from(
-            i,
-            n_variants,
-            gaps,
-            forward,
-            options.min_ehh,
-            options.include_edges,
-            prev_ehh,
-            |r| {
-                if groups.is_empty() {
-                    0.0
-                } else {
-                    let row = &packed[r * words..(r + 1) * words];
-                    (bit_split_once(row, &mut groups, &mut next_groups, words) as f64) / total_pairs
-                }
-            },
-        ) {
-            *slot = val;
-        }
-    }
-    if !forward {
-        out.reverse();
-    }
-    out
+    scan_variants(
+        n_variants,
+        || BitGroups::new(n_haplotypes, words),
+        |groups, core| {
+            let total_pairs = groups.reset(&all_mask, n_haplotypes);
+            let mut ehh =
+                |r: usize| groups.split(&packed[r * words..(r + 1) * words]) as f64 / total_pairs;
+            integrate_ihh_from(core, gaps, forward, options, ehh(core), ehh)
+        },
+    )
 }
 
 /// SWAR 64-bit multiply binary haplotype row packer
@@ -1516,54 +1499,32 @@ fn ihh_scan(
     n_haplotypes: usize,
     gaps: &[f64],
     forward: bool,
-    min_ehh: f64,
-    include_edges: bool,
+    options: XpehhOptions<'_>,
 ) -> Vec<f64> {
-    let mut out = vec![f64::NAN; n_variants];
     if n_haplotypes < 2 || n_variants == 0 {
-        return out;
+        return vec![f64::NAN; n_variants];
     }
     let total_pairs = ((n_haplotypes as u64) * ((n_haplotypes - 1) as u64) / 2) as f64;
-    let mut order = vec![0usize; n_haplotypes];
-    let mut groups = Vec::with_capacity(n_haplotypes);
-    let mut next_groups = Vec::with_capacity(n_haplotypes);
-
-    for (i, slot) in out.iter_mut().enumerate().take(n_variants) {
-        for (idx, o) in order.iter_mut().enumerate() {
-            *o = idx;
-        }
-        groups.clear();
-        groups.push((0usize, n_haplotypes));
-
-        let core_row = if forward { i } else { n_variants - 1 - i };
-        let row0 = &haplotypes[core_row * n_haplotypes..(core_row + 1) * n_haplotypes];
-        let prev_ehh =
-            (split_groups(row0, &mut order, &mut groups, &mut next_groups) as f64) / total_pairs;
-        if let Some(val) = integrate_ihh_from(
-            i,
-            n_variants,
-            gaps,
-            forward,
-            min_ehh,
-            include_edges,
-            prev_ehh,
-            |r| {
-                if groups.is_empty() {
-                    0.0
-                } else {
-                    let row = &haplotypes[r * n_haplotypes..(r + 1) * n_haplotypes];
-                    (split_groups(row, &mut order, &mut groups, &mut next_groups) as f64)
-                        / total_pairs
-                }
-            },
-        ) {
-            *slot = val;
-        }
-    }
-    if !forward {
-        out.reverse();
-    }
-    out
+    scan_variants(
+        n_variants,
+        || {
+            (
+                (0..n_haplotypes).collect::<Vec<_>>(),
+                Vec::with_capacity(n_haplotypes / 2),
+                Vec::with_capacity(n_haplotypes / 2),
+            )
+        },
+        |(order, groups, next_groups), core| {
+            // Splits only permute the indices, so any previous order is a valid seed.
+            groups.clear();
+            groups.push((0, n_haplotypes));
+            let mut ehh = |r: usize| {
+                let row = &haplotypes[r * n_haplotypes..(r + 1) * n_haplotypes];
+                split_groups(row, order, groups, next_groups) as f64 / total_pairs
+            };
+            integrate_ihh_from(core, gaps, forward, options, ehh(core), ehh)
+        },
+    )
 }
 
 /// Unstandardized cross-population extended haplotype homozygosity (`ln(iHH1 / iHH2)`),
@@ -1592,15 +1553,7 @@ pub fn xpehh(
             if let Some((bits, words)) = packed {
                 ihh_scan_bitset(bits, *words, n_variants, nh, &gaps, forward, options)
             } else {
-                ihh_scan(
-                    h,
-                    n_variants,
-                    nh,
-                    &gaps,
-                    forward,
-                    options.min_ehh,
-                    options.include_edges,
-                )
+                ihh_scan(h, n_variants, nh, &gaps, forward, options)
             }
         };
 
@@ -2101,178 +2054,175 @@ fn all_hap_mask(n_haplotypes: usize, words: usize) -> Vec<u64> {
     all_mask
 }
 
-/// Single-pass stack-buffered equivalence-class split for fixed word widths `W` (`<= 512` haplotypes).
-#[inline(always)]
-fn bit_split_fixed<const W: usize>(row: &[u64], src: &mut Vec<u64>, dst: &mut Vec<u64>) -> u64 {
-    dst.clear();
-    let mut pairs = 0u64;
-    let r = &row[..W];
-    for g in src.as_chunks::<W>().0 {
-        let mut a = [0u64; W];
-        let mut b = [0u64; W];
-        let mut c0 = 0u32;
-        let mut c1 = 0u32;
-        for j in 0..W {
-            let gv = g[j];
-            let rv = r[j];
-            let x = gv & !rv;
-            let y = gv & rv;
-            a[j] = x;
-            b[j] = y;
-            c0 += x.count_ones();
-            c1 += y.count_ones();
-        }
-        if c0 >= 2 {
-            let n = c0 as u64;
-            pairs += n * (n - 1) / 2;
-            dst.extend_from_slice(&a);
-        }
-        if c1 >= 2 {
-            let n = c1 as u64;
-            pairs += n * (n - 1) / 2;
-            dst.extend_from_slice(&b);
-        }
-    }
-    std::mem::swap(src, dst);
-    pairs
+/// Dense non-singleton classes. Each size has one consecutive row-width mask.
+/// Keep unchanged classes in place and update the pair count only on a split.
+struct BitGroups {
+    masks: Vec<u64>,
+    sizes: Vec<usize>,
+    pairs: u64,
 }
 
-/// Bit-parallel equivalence-class split with register-specialized paths for 1..=8 words (<=512 haplotypes).
-#[inline]
-fn bit_split_once(row: &[u64], src: &mut Vec<u64>, dst: &mut Vec<u64>, w: usize) -> u64 {
-    match w {
-        1 => return bit_split_fixed::<1>(row, src, dst),
-        2 => return bit_split_fixed::<2>(row, src, dst),
-        3 => return bit_split_fixed::<3>(row, src, dst),
-        4 => return bit_split_fixed::<4>(row, src, dst),
-        5 => return bit_split_fixed::<5>(row, src, dst),
-        6 => return bit_split_fixed::<6>(row, src, dst),
-        7 => return bit_split_fixed::<7>(row, src, dst),
-        8 => return bit_split_fixed::<8>(row, src, dst),
-        _ => {}
-    }
-    dst.clear();
-    let mut pairs = 0u64;
-    for g in src.chunks_exact(w) {
-        let mut c0 = 0u32;
-        let mut c1 = 0u32;
-        for j in 0..w {
-            let gv = g[j];
-            let rv = row[j];
-            c0 += (gv & !rv).count_ones();
-            c1 += (gv & rv).count_ones();
-        }
-        if c0 >= 2 {
-            let n = c0 as u64;
-            pairs += n * (n - 1) / 2;
-            if c1 == 0 {
-                dst.extend_from_slice(g);
-            } else {
-                for j in 0..w {
-                    dst.push(g[j] & !row[j]);
-                }
-            }
-        }
-        if c1 >= 2 {
-            let n = c1 as u64;
-            pairs += n * (n - 1) / 2;
-            if c0 == 0 {
-                dst.extend_from_slice(g);
-            } else {
-                for j in 0..w {
-                    dst.push(g[j] & row[j]);
-                }
-            }
+impl BitGroups {
+    fn new(n_haplotypes: usize, words: usize) -> Self {
+        // At most n / 2 classes can contribute pairs. Bound the initial
+        // allocation for wide panels, where that worst case is quadratic.
+        let capacity = (n_haplotypes / 2).min(256);
+        Self {
+            masks: Vec::with_capacity(capacity * words),
+            sizes: Vec::with_capacity(capacity),
+            pairs: 0,
         }
     }
-    std::mem::swap(src, dst);
-    pairs
+
+    #[inline]
+    fn reset(&mut self, seed: &[u64], count: usize) -> f64 {
+        debug_assert!(count >= 2);
+        self.masks.clear();
+        self.masks.extend_from_slice(seed);
+        self.sizes.clear();
+        self.sizes.push(count);
+        self.pairs = count as u64 * (count - 1) as u64 / 2;
+        self.pairs as f64
+    }
+
+    fn split(&mut self, row: &[u64]) -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("popcnt") {
+            // SAFETY: runtime detection above guarantees POPCNT support.
+            return unsafe { self.split_popcnt(row) };
+        }
+        self.split_row(row)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "popcnt")]
+    fn split_popcnt(&mut self, row: &[u64]) -> u64 {
+        self.split_row(row)
+    }
+
+    #[inline(always)]
+    fn split_row(&mut self, row: &[u64]) -> u64 {
+        // Constant widths let LLVM unroll the intersections and use NEON
+        // byte counts on ARM or POPCNT on x86.
+        match row.len() {
+            1 => self.split_width(row, 1),
+            2 => self.split_width(row, 2),
+            3 => self.split_width(row, 3),
+            4 => self.split_width(row, 4),
+            5 => self.split_width(row, 5),
+            6 => self.split_width(row, 6),
+            7 => self.split_width(row, 7),
+            8 => self.split_width(row, 8),
+            w => self.split_width(row, w),
+        }
+    }
+
+    #[inline(always)]
+    fn split_width(&mut self, row: &[u64], words: usize) -> u64 {
+        let row = &row[..words];
+        // Walk backwards: appended classes and the last class moved into a
+        // vacated slot have already been processed for this row.
+        for i in (0..self.sizes.len()).rev() {
+            let start = i * words;
+            let mask = &self.masks[start..start + words];
+            let mut has_zero = 0;
+            let mut has_one = 0;
+            for (&m, &r) in mask.iter().zip(row) {
+                has_zero |= m & !r;
+                has_one |= m & r;
+            }
+            if has_zero == 0 || has_one == 0 {
+                continue;
+            }
+            let ones = mask
+                .iter()
+                .zip(row)
+                .map(|(m, r)| (m & r).count_ones() as usize)
+                .sum::<usize>();
+            let zeros = self.sizes[i] - ones;
+            // C(n,2) - C(zeros,2) - C(ones,2) = zeros * ones.
+            self.pairs -= zeros as u64 * ones as u64;
+            if zeros == 1 && ones == 1 {
+                self.sizes.swap_remove(i);
+                let last = self.masks.len() - words;
+                self.masks.copy_within(last.., start);
+                self.masks.truncate(last);
+                continue;
+            }
+            if zeros >= 2 && ones >= 2 {
+                self.sizes.push(ones);
+                self.masks.extend_from_within(start..start + words);
+                let last = self.masks.len() - words;
+                for (m, r) in self.masks[last..].iter_mut().zip(row) {
+                    *m &= r;
+                }
+            }
+            self.sizes[i] = if zeros >= 2 { zeros } else { ones };
+            for (m, r) in self.masks[start..start + words].iter_mut().zip(row) {
+                *m &= if zeros >= 2 { !r } else { *r };
+            }
+        }
+        self.pairs
+    }
 }
 
-#[inline(always)]
 fn scan_allele01_bitset(
     packed: &[u64],
     words: usize,
     n_variants: usize,
     n_haplotypes: usize,
-    forward: bool,
-    mut eval: impl FnMut(usize, f64, &mut Vec<u64>, &mut Vec<u64>) -> Option<f64>,
-) -> (Vec<f64>, Vec<f64>) {
-    let mut out0 = vec![f64::NAN; n_variants];
-    let mut out1 = vec![f64::NAN; n_variants];
+    eval: impl Fn(usize, f64, &mut BitGroups) -> f64 + Send + Sync,
+) -> Vec<[f64; 2]> {
     let all_mask = all_hap_mask(n_haplotypes, words);
-    let init_cap = n_haplotypes.min(64).saturating_mul(words);
-    let mut groups: Vec<u64> = Vec::with_capacity(init_cap);
-    let mut next_groups: Vec<u64> = Vec::with_capacity(init_cap);
-    let mut seed = vec![0u64; words];
-
-    for i in 0..n_variants {
-        let core_row = if forward { i } else { n_variants - 1 - i };
-        let row0 = &packed[core_row * words..(core_row + 1) * words];
-        for allele in 0..2 {
-            let mut count = 0u32;
-            for j in 0..words {
-                let m = if allele == 0 {
-                    all_mask[j] & !row0[j]
-                } else {
-                    all_mask[j] & row0[j]
-                };
-                seed[j] = m;
-                count += m.count_ones();
-            }
-            if count < 2 {
-                continue;
-            }
-            let total_pairs = ((count as u64) * ((count - 1) as u64) / 2) as f64;
-            groups.clear();
-            groups.extend_from_slice(&seed);
-            if let Some(val) = eval(i, total_pairs, &mut groups, &mut next_groups) {
-                if allele == 0 {
-                    out0[i] = val;
-                } else {
-                    out1[i] = val;
+    scan_variants(
+        n_variants,
+        || (BitGroups::new(n_haplotypes, words), vec![0; words]),
+        |(groups, seed), core| {
+            let row = &packed[core * words..(core + 1) * words];
+            let ones = row.iter().map(|v| v.count_ones() as usize).sum::<usize>();
+            let mut out = [f64::NAN; 2];
+            let zeros = n_haplotypes - ones;
+            if zeros >= 2 {
+                for j in 0..words {
+                    seed[j] = all_mask[j] & !row[j];
                 }
+                let pairs = groups.reset(seed, zeros);
+                out[0] = eval(core, pairs, groups);
             }
-        }
-    }
-    if !forward {
-        out0.reverse();
-        out1.reverse();
-    }
-    (out0, out1)
+            if ones >= 2 {
+                let pairs = groups.reset(row, ones);
+                out[1] = eval(core, pairs, groups);
+            }
+            out
+        },
+    )
 }
 
-/// Scan mean shared-prefix length (`nSL`) over either a single allele subset or all haplotypes.
+/// Scan mean shared-prefix length (nSL) within each core allele.
 fn sl01_scan_bitset(
     packed: &[u64],
     words: usize,
     n_variants: usize,
     n_haplotypes: usize,
     forward: bool,
-) -> (Vec<f64>, Vec<f64>) {
+) -> Vec<[f64; 2]> {
     scan_allele01_bitset(
         packed,
         words,
         n_variants,
         n_haplotypes,
-        forward,
-        |i, total_pairs, groups, next_groups| {
-            // Step 0: all pairs share the core allele (ehh = 1.0)
-            let mut sum = 1.0f64;
-            for k in 0..i {
-                let r = if forward {
-                    i - 1 - k
-                } else {
-                    n_variants - 1 - i + 1 + k
-                };
-                let row = &packed[r * words..(r + 1) * words];
-                let pairs = bit_split_once(row, groups, next_groups, words);
+        |core, total_pairs, groups| {
+            let mut sum = 1.0;
+            let steps = if forward { core } else { n_variants - 1 - core };
+            for k in 1..=steps {
+                let r = if forward { core - k } else { core + k };
+                let pairs = groups.split(&packed[r * words..(r + 1) * words]);
                 if pairs == 0 {
                     break;
                 }
-                sum += (pairs as f64) / total_pairs;
+                sum += pairs as f64 / total_pairs;
             }
-            Some(sum)
+            sum
         },
     )
 }
@@ -2284,41 +2234,28 @@ fn sl_scan_bitset(
     n_haplotypes: usize,
     forward: bool,
 ) -> Vec<f64> {
-    let mut out = vec![f64::NAN; n_variants];
     if n_haplotypes < 2 {
-        return out;
+        return vec![f64::NAN; n_variants];
     }
-    let total_pairs = ((n_haplotypes as u64) * ((n_haplotypes - 1) as u64) / 2) as f64;
     let all_mask = all_hap_mask(n_haplotypes, words);
-    let init_cap = n_haplotypes.min(64).saturating_mul(words);
-    let mut groups: Vec<u64> = Vec::with_capacity(init_cap);
-    let mut next_groups: Vec<u64> = Vec::with_capacity(init_cap);
-    for (i, slot) in out.iter_mut().enumerate().take(n_variants) {
-        groups.clear();
-        groups.extend_from_slice(&all_mask);
-        let core_row = if forward { i } else { n_variants - 1 - i };
-        let row0 = &packed[core_row * words..(core_row + 1) * words];
-        let mut pairs = bit_split_once(row0, &mut groups, &mut next_groups, words);
-        let mut sum = (pairs as f64) / total_pairs;
-        for k in 0..i {
-            if pairs == 0 {
-                break;
+    scan_variants(
+        n_variants,
+        || BitGroups::new(n_haplotypes, words),
+        |groups, core| {
+            let total_pairs = groups.reset(&all_mask, n_haplotypes);
+            let steps = if forward { core } else { n_variants - 1 - core };
+            let mut sum = 0.0;
+            for k in 0..=steps {
+                let r = if forward { core - k } else { core + k };
+                let pairs = groups.split(&packed[r * words..(r + 1) * words]);
+                if pairs == 0 {
+                    break;
+                }
+                sum += pairs as f64 / total_pairs;
             }
-            let r = if forward {
-                i - 1 - k
-            } else {
-                n_variants - 1 - i + 1 + k
-            };
-            let row = &packed[r * words..(r + 1) * words];
-            pairs = bit_split_once(row, &mut groups, &mut next_groups, words);
-            sum += (pairs as f64) / total_pairs;
-        }
-        *slot = sum;
-    }
-    if !forward {
-        out.reverse();
-    }
-    out
+            sum
+        },
+    )
 }
 
 fn ihh01_scan_bitset(
@@ -2329,31 +2266,16 @@ fn ihh01_scan_bitset(
     gaps: &[f64],
     forward: bool,
     options: XpehhOptions<'_>,
-) -> (Vec<f64>, Vec<f64>) {
+) -> Vec<[f64; 2]> {
     scan_allele01_bitset(
         packed,
         words,
         n_variants,
         n_haplotypes,
-        forward,
-        |i, total_pairs, groups, next_groups| {
-            integrate_ihh_from(
-                i,
-                n_variants,
-                gaps,
-                forward,
-                options.min_ehh,
-                options.include_edges,
-                1.0,
-                |r| {
-                    if groups.is_empty() {
-                        0.0
-                    } else {
-                        let row = &packed[r * words..(r + 1) * words];
-                        (bit_split_once(row, groups, next_groups, words) as f64) / total_pairs
-                    }
-                },
-            )
+        |core, total_pairs, groups| {
+            integrate_ihh_from(core, gaps, forward, options, 1.0, |r| {
+                groups.split(&packed[r * words..(r + 1) * words]) as f64 / total_pairs
+            })
         },
     )
 }
@@ -2377,7 +2299,7 @@ pub fn ihs(
     let gaps = compute_ihh_gaps(positions, options)?;
     let _pb = crate::progress::Task::spinner("ihs", "sites");
 
-    let ((f0, f1), (b0, b1)) = join2(
+    let (f, b) = join2(
         || {
             ihh01_scan_bitset(
                 &packed,
@@ -2410,7 +2332,7 @@ pub fn ihs(
         if maf < min_maf {
             out.push(f64::NAN);
         } else {
-            out.push(((f1[i] + b1[i]) / (f0[i] + b0[i])).ln());
+            out.push(((f[i][1] + b[i][1]) / (f[i][0] + b[i][0])).ln());
         }
     }
     Ok(out)
@@ -2423,13 +2345,13 @@ pub fn nsl(haplotypes: &[i8], n_variants: usize, n_haplotypes: usize) -> Result<
         .ok_or("nsl supports binary (0/1) haplotypes without missing calls")?;
     let _pb = crate::progress::Task::spinner("nsl", "sites");
 
-    let ((f0, f1), (b0, b1)) = join2(
+    let (f, b) = join2(
         || sl01_scan_bitset(&packed, words, n_variants, n_haplotypes, true),
         || sl01_scan_bitset(&packed, words, n_variants, n_haplotypes, false),
     );
 
     Ok((0..n_variants)
-        .map(|i| ((f1[i] + b1[i]) / (f0[i] + b0[i])).ln())
+        .map(|i| ((f[i][1] + b[i][1]) / (f[i][0] + b[i][0])).ln())
         .collect())
 }
 
@@ -2467,4 +2389,51 @@ pub fn xpnsl(
     Ok((0..n_variants)
         .map(|i| ((f1[i] + b1[i]) / (f2[i] + b2[i])).ln())
         .collect())
+}
+
+#[cfg(test)]
+mod ihh_tests {
+    use super::*;
+
+    #[test]
+    fn packed_scans_match_index_partitions() {
+        let n = 83;
+        let mut gaps: Vec<_> = (1..n).map(|i| i as f64 / 7.0).collect();
+        gaps[38] = -1.0;
+        let options = XpehhOptions {
+            min_ehh: 0.0,
+            ..Default::default()
+        };
+        // Repeated bits leave classes intact. New bits split them down to
+        // singletons, including across word boundaries and the dynamic path.
+        for h in [4, 64, 65, 216, 512, 515] {
+            let panel: Vec<_> = (0..n)
+                .flat_map(|r| (0..h).map(move |i| ((i >> (r / 2 % 10)) & 1) as i8))
+                .collect();
+            let (packed, words) = pack_binary(&panel, n, h).unwrap();
+            for forward in [true, false] {
+                let expected = ihh_scan(&panel, n, h, &gaps, forward, options);
+                let actual = ihh_scan_bitset(&packed, words, n, h, &gaps, forward, options);
+                for (a, b) in actual.iter().zip(expected) {
+                    assert_eq!(a.to_bits(), b.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ihs_stops_at_exact_threshold_for_each_allele() {
+        let panel = [
+            0, 0, 0, 0, 1, 1, 1, 1, // core
+            0, 0, 0, 1, 1, 1, 1, 1, // allele 0 reaches 3/6
+            0, 0, 1, 1, 1, 1, 1, 0, // allele 1 reaches 3/6
+        ];
+        let options = XpehhOptions {
+            min_ehh: 0.5,
+            include_edges: true,
+            ..Default::default()
+        };
+        let scores = ihs(&panel, 3, 8, &[0, 10, 100], 0.05, options).unwrap();
+        assert_eq!(scores[0], (77.5_f64 / 7.5).ln());
+    }
 }

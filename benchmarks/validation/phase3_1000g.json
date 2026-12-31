@@ -7,15 +7,15 @@
     "failed": 0
   },
   "metadata": {
-    "git_sha": "32f549b",
-    "git_describe": "v0.1.1",
+    "git_sha": "cf87321",
+    "git_describe": "v0.1.3-1-gcf87321",
     "platform": "macOS-26.5.2-arm64-arm-64bit",
     "machine": "arm64",
     "python": "3.12.13",
     "cpu_count": 10,
-    "timestamp_utc": "2026-12-31T11:26:24Z",
+    "timestamp_utc": "2026-12-31T17:15:50Z",
     "packages": {
-      "helixx": "0.1.0",
+      "helixx": "0.1.3",
       "numpy": "2.1.3",
       "scipy": "1.18.1",
       "sklearn": "1.10.0",
@@ -43,7 +43,7 @@
       "metric_name": "",
       "metric_value": null,
       "tolerance": "0 mismatches",
-      "helixx_ms": 76.39312464743853,
+      "helixx_ms": 29.567833058536053,
       "ref_ms": null,
       "notes": "mismatches=0"
     },
@@ -60,8 +60,8 @@
       "metric_name": "",
       "metric_value": null,
       "tolerance": "0 mismatches",
-      "helixx_ms": 46.3109165430069,
-      "ref_ms": 3222.842208109796,
+      "helixx_ms": 17.93383341282606,
+      "ref_ms": 3350.0800002366304,
       "notes": "total_calls=16,015,584, mismatches=0"
     },
     {
@@ -77,9 +77,9 @@
       "metric_name": "",
       "metric_value": null,
       "tolerance": "bitwise exact",
-      "helixx_ms": 11733.197916299105,
-      "ref_ms": 27333.333998918533,
-      "notes": "n_snps=1,059,515, Ti/Tv=2.4112, D_span1=-1.948, vcf=27.33s, bcf=11.73s"
+      "helixx_ms": 844.9210841208696,
+      "ref_ms": 3284.406707622111,
+      "notes": "n_snps=1,059,515, Ti/Tv=2.4112, D_span1=-1.948, vcf=3.28s, bcf=0.84s"
     },
     {
       "suite": "phase3_1000g",
@@ -111,9 +111,9 @@
       "metric_name": "",
       "metric_value": null,
       "tolerance": "abs<1e-12",
-      "helixx_ms": 2484.9902084097266,
-      "ref_ms": 8161.675833165646,
-      "notes": "mean_Fst_YRI_CEU=0.1392, mean_pi_YRI=0.00099, vcf=8.16s, bcf=2.48s"
+      "helixx_ms": 542.7442071959376,
+      "ref_ms": 1536.5931671112776,
+      "notes": "mean_Fst_YRI_CEU=0.1392, mean_pi_YRI=0.00099, vcf=1.54s, bcf=0.54s"
     },
     {
       "suite": "phase3_1000g",
@@ -128,8 +128,8 @@
       "metric_name": "",
       "metric_value": null,
       "tolerance": "abs<1e-12",
-      "helixx_ms": 0.43908413499593735,
-      "ref_ms": 786.2695828080177,
+      "helixx_ms": 0.34441519528627396,
+      "ref_ms": 832.5723325833678,
       "notes": ""
     },
     {
@@ -139,8 +139,8 @@
       "reference": "sgkit 0.10.0",
       "shape": "1000x2504",
       "passed": true,
-      "max_abs_err": 1.1102230246251565e-16,
-      "max_rel_err": 1.0331675732654298e-15,
+      "max_abs_err": 3.3306690738754696e-16,
+      "max_rel_err": 3.9573553766505653e-07,
       "correlation": 1.0,
       "metric_name": "",
       "metric_value": null,
@@ -298,8 +298,8 @@
       "metric_name": "",
       "metric_value": null,
       "tolerance": "PC1-3 |r|>0.999, PC1-5 |r|>0.97 (n_iter=3)",
-      "helixx_ms": 35.13350058346987,
-      "ref_ms": 293.04295871406794,
+      "helixx_ms": 35.50412505865097,
+      "ref_ms": 316.83179177343845,
       "notes": "PC1-3_min=0.999184, PC1-5_min=0.980262, PC1_AFR-EUR=27.1, PC2_EUR-EAS=28.7"
     },
     {
@@ -366,8 +366,8 @@
       "metric_name": "",
       "metric_value": null,
       "tolerance": "abs<1e-8, r>0.999999",
-      "helixx_ms": 12.468500062823296,
-      "ref_ms": 30.715291388332844,
+      "helixx_ms": 12.492832727730274,
+      "ref_ms": 33.67383312433958,
       "notes": "cross_AFR-EUR_mean=0.00020"
     },
     {
@@ -553,8 +553,8 @@
       "metric_name": "",
       "metric_value": null,
       "tolerance": "cross-model r>=0.70, non-AFR>YRI",
-      "helixx_ms": 18.86666752398014,
-      "ref_ms": 855.4170830175281,
+      "helixx_ms": 21.130208857357502,
+      "ref_ms": 867.0734586194158,
       "notes": "mean_bp_YRI=764308, CEU=1501520, PEL=1487754; bcf_PEL=3675332"
     }
   ]

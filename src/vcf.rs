@@ -9,8 +9,9 @@ pub(crate) mod index;
 use crate::{
     Callable, Counts, Region, Result, Window,
     io::{
-        DosageBlock, Filter, QcAccumulator, QcSummary, Query, RegionQuery, detect_gzip,
-        open_maybe_gzip, resolve_population_map, resolve_sample_indices, scan_windows_via,
+        DosageBlock, Filter, QcAccumulator, QcSummary, Query, RegionQuery, SampleQc, SiteQc,
+        detect_gzip, open_maybe_gzip, resolve_population_map, resolve_sample_indices,
+        scan_windows_via,
     },
 };
 use std::{
@@ -40,6 +41,153 @@ pub struct VcfDataset {
 
 fn open_reader(path: &Path, is_gzip: bool, data_offset: u64) -> Result<Box<dyn BufRead>> {
     open_maybe_gzip(path, is_gzip, data_offset, "gzip VCF")
+}
+
+#[cfg(all(feature = "gzip", feature = "parallel"))]
+mod bgzf {
+    use flate2::bufread::{GzDecoder, MultiGzDecoder};
+    use rayon::prelude::*;
+    use std::{
+        fs::File,
+        io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
+        path::Path,
+    };
+
+    const BLOCK_SIZE: usize = 1 << 16;
+    const BLOCKS: usize = 64;
+
+    #[derive(Default)]
+    struct Block {
+        raw: Vec<u8>,
+        plain: Vec<u8>,
+    }
+
+    impl Block {
+        // Only split canonical BGZF members. Other gzip headers (including
+        // additional extra subfields) use the ordinary multi-member decoder.
+        fn load(&mut self, input: &mut impl Read) -> io::Result<bool> {
+            self.raw.resize(18, 0);
+            input.read_exact(&mut self.raw)?;
+            let size = usize::from(u16::from_le_bytes([self.raw[16], self.raw[17]])) + 1;
+            if self.raw[..4] != [31, 139, 8, 4]
+                || self.raw[10..16] != [6, 0, b'B', b'C', 2, 0]
+                || size < 28
+            {
+                return Ok(false);
+            }
+            self.raw.resize(size, 0);
+            input.read_exact(&mut self.raw[18..])?;
+            Ok(true)
+        }
+
+        fn inflate(&mut self) -> bool {
+            // Read through the trailer for CRC and ISIZE validation. Limit
+            // expansion even if the compressed payload or BSIZE is corrupt.
+            let mut decoder = GzDecoder::new(&self.raw[..]);
+            self.plain.clear();
+            self.plain.reserve_exact(BLOCK_SIZE + 1);
+            decoder
+                .by_ref()
+                .take((BLOCK_SIZE + 1) as u64)
+                .read_to_end(&mut self.plain)
+                .is_ok()
+                && self.plain.len() <= BLOCK_SIZE
+                && decoder.get_ref().is_empty()
+        }
+    }
+
+    pub(super) struct Reader {
+        input: Option<BufReader<File>>,
+        serial: Option<BufReader<MultiGzDecoder<BufReader<File>>>>,
+        blocks: Vec<Block>,
+        count: usize,
+        current: usize,
+        pos: usize,
+    }
+
+    impl Reader {
+        pub(super) fn open(path: &Path, voff: u64) -> io::Result<Self> {
+            let mut file = File::open(path)?;
+            file.seek(SeekFrom::Start(voff >> 16))?;
+            let mut reader = Self {
+                input: Some(BufReader::with_capacity(256 << 10, file)),
+                serial: None,
+                blocks: (0..BLOCKS).map(|_| Block::default()).collect(),
+                count: 0,
+                current: 0,
+                pos: 0,
+            };
+            io::copy(&mut reader.by_ref().take(voff & 0xffff), &mut io::sink())?;
+            Ok(reader)
+        }
+
+        fn refill(&mut self) -> io::Result<()> {
+            let input = self.input.as_mut().unwrap();
+            let start = input.stream_position()?;
+            self.count = 0;
+            self.current = 0;
+            for block in &mut self.blocks {
+                if input.fill_buf()?.is_empty() {
+                    break;
+                }
+                if !matches!(block.load(input), Ok(true)) {
+                    return self.replay(start);
+                }
+                self.count += 1;
+            }
+            if !self.blocks[..self.count].par_iter_mut().all(Block::inflate) {
+                return self.replay(start);
+            }
+            Ok(())
+        }
+
+        // Replay from the last delivered boundary. This also defers errors
+        // past the indexed end until a caller actually requests those bytes.
+        fn replay(&mut self, start: u64) -> io::Result<()> {
+            let mut input = self.input.take().unwrap();
+            input.seek(SeekFrom::Start(start))?;
+            self.serial = Some(BufReader::new(MultiGzDecoder::new(input)));
+            Ok(())
+        }
+    }
+
+    impl BufRead for Reader {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            while self.serial.is_none() {
+                if self.current == self.count {
+                    self.refill()?;
+                    if self.serial.is_some() {
+                        break;
+                    }
+                    if self.count == 0 {
+                        return Ok(&[]);
+                    }
+                }
+                if self.pos < self.blocks[self.current].plain.len() {
+                    return Ok(&self.blocks[self.current].plain[self.pos..]);
+                }
+                self.current += 1;
+                self.pos = 0;
+            }
+            self.serial.as_mut().unwrap().fill_buf()
+        }
+
+        fn consume(&mut self, n: usize) {
+            if let Some(serial) = &mut self.serial {
+                serial.consume(n);
+            } else {
+                self.pos += n;
+            }
+        }
+    }
+
+    impl Read for Reader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.fill_buf()?.read(buf)?;
+            self.consume(n);
+            Ok(n)
+        }
+    }
 }
 
 #[inline]
@@ -948,6 +1096,74 @@ fn parse_gt_alleles(gt: &[u8], n_alleles: usize, out: &mut Vec<i8>) -> Result<us
     }
 }
 
+struct Record {
+    pos: u64,
+    n_alleles: usize,
+    ref_b: u8,
+    alt_b: u8,
+    gt_idx: usize,
+    columns: std::ops::Range<usize>,
+}
+
+impl Record {
+    #[inline]
+    fn for_each_call(
+        &self,
+        mut rest: &[u8],
+        map: &[usize],
+        call_buf: &mut Vec<i8>,
+        mut observe: impl FnMut(usize, &[i8]) -> Result<()>,
+    ) -> Result<()> {
+        for &target in map {
+            // GT-only diploids dominate phased VCFs. A validated tab and
+            // three GT bytes let us bypass both delimiter scans and the Vec.
+            if self.gt_idx == 0
+                && let [a, b'/' | b'|', b, b'\t', tail @ ..] = rest
+                && a.wrapping_sub(b'0') < self.n_alleles as u8
+                && b.wrapping_sub(b'0') < self.n_alleles as u8
+            {
+                if target != usize::MAX {
+                    observe(target, &[(a - b'0') as i8, (b - b'0') as i8])?;
+                }
+                rest = tail;
+                continue;
+            }
+            let (field, next) = split_tab(rest);
+            if field.is_empty() && next.is_empty() {
+                return Err("VCF record has fewer sample columns than header".into());
+            }
+            if target != usize::MAX {
+                let gt = extract_gt_subfield(field, self.gt_idx);
+                parse_gt_alleles(gt, self.n_alleles, call_buf)?;
+                observe(target, call_buf)?;
+            }
+            rest = next;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Batch {
+    data: Vec<u8>,
+    records: Vec<Record>,
+}
+
+// Limit both input and decoded rows, including very short malformed records.
+// As with read_until, a single long line can exceed the input budget.
+const BATCH_BYTES: usize = 4 << 20;
+
+#[cfg(feature = "parallel")]
+fn workers(bytes_per_worker: usize) -> usize {
+    let limit = (8 << 20) / bytes_per_worker.max(1);
+    (2 * rayon::current_num_threads()).min(32).min(limit).max(1)
+}
+
+#[cfg(not(feature = "parallel"))]
+fn workers(_: usize) -> usize {
+    1
+}
+
 impl VcfDataset {
     /// Open a plain `.vcf` or gzipped/BGZF `.vcf.gz` file and parse its header.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -1042,96 +1258,200 @@ impl VcfDataset {
         }
     }
 
-    fn visit_records(
+    /// Validate positions and filters on the reader, decode independent rows in
+    /// parallel, then deliver results (including errors) in original file order.
+    fn visit_records<S: Send, T: Send + Default>(
         &self,
-        contig: &str,
-        region: Region,
-        filter: Filter,
+        q: &RegionQuery<'_>,
         options: VcfOptions<'_>,
-        mut on_site: impl FnMut(u64, usize, u8, u8, usize, &[u8]) -> Result<()>,
+        states: &mut [S],
+        row_bytes: usize,
+        decode: impl Fn(&mut S, &Record, &[u8], &mut T) -> Result<()> + Sync,
+        mut emit: impl FnMut(&Record, &T),
     ) -> Result<(usize, usize)> {
+        let RegionQuery {
+            contig,
+            region,
+            filter,
+            ..
+        } = *q;
         options.callable.validate()?;
         if region.start == 0 || region.end < region.start {
             return Err("invalid region".into());
         }
-        let mut reader = open_reader(&self.path, self.is_gzip, self.data_offset)?;
-        #[allow(unused_mut)]
-        let mut indexed = false;
         #[cfg(feature = "gzip")]
-        if let Some(ref idx_path) = self.index_path
+        let offset = if let Some(ref idx_path) = self.index_path
             && let Ok(idx) = index::RegionIndex::open(idx_path)
             && let Some(ranges) = idx.query_name(contig, region.start, region.end)
         {
-            if ranges.is_empty() {
+            let Some(&(start, _)) = ranges.first() else {
                 return Ok((0, 0));
+            };
+            Some(start)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "gzip"))]
+        let offset: Option<u64> = None;
+        let indexed = offset.is_some();
+        let mut reader: Box<dyn BufRead> = if self.is_gzip {
+            #[cfg(all(feature = "gzip", feature = "parallel"))]
+            {
+                Box::new(bgzf::Reader::open(&self.path, offset.unwrap_or_default())?)
             }
-            reader = Box::new(index::open_bgzf_at(&self.path, ranges[0].0)?);
-            indexed = true;
-        }
+            #[cfg(all(feature = "gzip", not(feature = "parallel")))]
+            {
+                match offset {
+                    Some(voff) => Box::new(index::open_bgzf_at(&self.path, voff)?),
+                    None => open_reader(&self.path, true, 0)?,
+                }
+            }
+            #[cfg(not(feature = "gzip"))]
+            {
+                unreachable!("opening a gzip VCF requires gzip support")
+            }
+        } else {
+            open_reader(&self.path, false, self.data_offset)?
+        };
         let contig_bytes = contig.as_bytes();
-        let mut line = Vec::with_capacity(8192);
+        let max_rows = (BATCH_BYTES / row_bytes.max(1)).clamp(1, 4096);
         let mut prev_pos = 0u64;
         let mut prev_kept = 0u64;
         let mut excluded = 0usize;
         let mut masked = 0usize;
 
-        loop {
-            line.clear();
-            let n = reader.read_until(b'\n', &mut line)?;
-            if n == 0 {
-                break;
-            }
-            let row = strip_eol(&line);
-            if row.is_empty() || row[0] == b'#' {
-                continue;
-            }
-            let (chrom, rest) = split_tab(row);
-            if chrom != contig_bytes {
-                if indexed && prev_pos > 0 {
-                    break;
+        let mut read_batch = |batch: &mut Batch| -> Result<bool> {
+            batch.data.clear();
+            batch.records.clear();
+            while batch.data.len() < BATCH_BYTES && batch.records.len() < max_rows {
+                let start = batch.data.len();
+                if reader.read_until(b'\n', &mut batch.data)? == 0 {
+                    return Ok(false);
                 }
-                continue;
+                let row = strip_eol(&batch.data[start..]);
+                if row.is_empty() || row[0] == b'#' {
+                    continue;
+                }
+                let (chrom, rest) = split_tab(row);
+                if chrom != contig_bytes {
+                    if indexed && prev_pos > 0 {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+                let (pos_col, rest) = split_tab(rest);
+                let pos = parse_u64_ascii(pos_col)?;
+                if pos < prev_pos {
+                    return Err(format!("unsorted positions on contig {contig}").into());
+                }
+                prev_pos = pos;
+                if indexed && pos > region.end {
+                    return Ok(false);
+                }
+                if pos < region.start || pos > region.end {
+                    continue;
+                }
+                let (_id, rest) = split_tab(rest);
+                let (ref_col, rest) = split_tab(rest);
+                let (alt_col, rest) = split_tab(rest);
+                let (_qual, rest) = split_tab(rest);
+                let (filter_col, rest) = split_tab(rest);
+                if matches!(filter, Filter::Pass) && filter_col != b"PASS" {
+                    excluded += 1;
+                    continue;
+                }
+                if !options.callable.contains(pos) {
+                    masked += 1;
+                    continue;
+                }
+                let Some((n_alleles, ref_b, alt_b)) =
+                    parse_snp_alleles(ref_col, alt_col, options.skip_non_snps)?
+                else {
+                    excluded += 1;
+                    continue;
+                };
+                if pos <= prev_kept {
+                    return Err("duplicate retained positions".into());
+                }
+                prev_kept = pos;
+                let (_info, rest) = split_tab(rest);
+                let (format_col, sample_cols) = split_tab(rest);
+                let gt_idx =
+                    find_gt_field(format_col).ok_or("VCF record is missing GT in FORMAT column")?;
+                let end = start + row.len();
+                batch.records.push(Record {
+                    pos,
+                    n_alleles,
+                    ref_b,
+                    alt_b,
+                    gt_idx,
+                    columns: end - sample_cols.len()..end,
+                });
             }
-            let (pos_col, rest) = split_tab(rest);
-            let pos = parse_u64_ascii(pos_col)?;
-            if pos < prev_pos {
-                return Err(format!("unsorted positions on contig {contig}").into());
+            Ok(true)
+        };
+
+        let mut batch = Batch::default();
+        let mut more = read_batch(&mut batch);
+        #[cfg(feature = "parallel")]
+        let mut next = Batch::default();
+        let mut results = Vec::new();
+        loop {
+            // Keep reusable output slots. Check any read error only after the
+            // already accepted prefix, so an earlier malformed GT wins.
+            results.resize_with(batch.records.len(), || (T::default(), Ok(())));
+            let mut process = || {
+                let stride = batch.records.len().div_ceil(states.len()).max(1);
+                #[cfg(feature = "parallel")]
+                let chunks = {
+                    use rayon::prelude::*;
+                    states
+                        .par_iter_mut()
+                        .zip(batch.records.par_chunks(stride))
+                        .zip(results.par_chunks_mut(stride))
+                };
+                #[cfg(not(feature = "parallel"))]
+                let chunks = states
+                    .iter_mut()
+                    .zip(batch.records.chunks(stride))
+                    .zip(results.chunks_mut(stride));
+                #[cfg(feature = "parallel")]
+                use rayon::iter::ParallelIterator;
+                chunks.for_each(|((state, records), slots)| {
+                    for (r, (output, status)) in records.iter().zip(slots) {
+                        *status = decode(state, r, &batch.data[r.columns.clone()], output);
+                    }
+                });
+            };
+            #[cfg(feature = "parallel")]
+            let pending = if matches!(more, Ok(true)) {
+                // The reader and non-Send callbacks stay on the calling thread.
+                rayon::in_place_scope(|scope| {
+                    scope.spawn(|_| process());
+                    read_batch(&mut next)
+                })
+            } else {
+                process();
+                Ok(false)
+            };
+            #[cfg(not(feature = "parallel"))]
+            process();
+            for (r, (output, status)) in batch.records.iter().zip(&mut results) {
+                std::mem::replace(status, Ok(()))?;
+                emit(r, output);
             }
-            prev_pos = pos;
-            if indexed && pos > region.end {
+            if !more? {
                 break;
             }
-            if pos < region.start || pos > region.end {
-                continue;
+            #[cfg(feature = "parallel")]
+            {
+                std::mem::swap(&mut batch, &mut next);
+                more = pending;
             }
-            let (_id, rest) = split_tab(rest);
-            let (ref_col, rest) = split_tab(rest);
-            let (alt_col, rest) = split_tab(rest);
-            let (_qual, rest) = split_tab(rest);
-            let (filter_col, rest) = split_tab(rest);
-            if matches!(filter, Filter::Pass) && filter_col != b"PASS" {
-                excluded += 1;
-                continue;
+            #[cfg(not(feature = "parallel"))]
+            {
+                more = read_batch(&mut batch);
             }
-            if !options.callable.contains(pos) {
-                masked += 1;
-                continue;
-            }
-            let Some((n_alleles, ref_b, alt_b)) =
-                parse_snp_alleles(ref_col, alt_col, options.skip_non_snps)?
-            else {
-                excluded += 1;
-                continue;
-            };
-            if pos <= prev_kept {
-                return Err("duplicate retained positions".into());
-            }
-            prev_kept = pos;
-            let (_info, rest) = split_tab(rest);
-            let (format_col, sample_cols) = split_tab(rest);
-            let gt_idx =
-                find_gt_field(format_col).ok_or("VCF record is missing GT in FORMAT column")?;
-            on_site(pos, n_alleles, ref_b, alt_b, gt_idx, sample_cols)?;
         }
 
         Ok((excluded, masked))
@@ -1156,43 +1476,36 @@ impl VcfDataset {
 
         let all_identity = q.samples.is_none();
         self.visit_records(
-            q.contig,
-            q.region,
-            q.filter,
+            q,
             options,
-            |pos, _n_alleles, _rb, _ab, gt_idx, sample_cols| {
-                let base = dosages.len();
-                dosages.resize(base + n_sel, -1);
+            &mut vec![(); workers(0)],
+            n_sel,
+            |_, r, sample_cols, row: &mut Vec<i8>| {
+                let gt_idx = r.gt_idx;
+                row.resize(n_sel, -1);
                 let mut rest = sample_cols;
                 let mut s_idx = 0usize;
                 // Fast NEON/AVX2 tab-bitmap path for the dominant `GT`-only diploid VCF layout.
                 if all_identity && gt_idx == 0 {
                     #[cfg(target_arch = "aarch64")]
                     {
-                        parse_dosages_indexed(sample_cols, &mut dosages[base..base + n_sel])?;
-                        positions.push(pos);
-                        return Ok(());
+                        return parse_dosages_indexed(sample_cols, row);
                     }
                     #[cfg(target_arch = "x86_64")]
                     {
                         if std::arch::is_x86_feature_detected!("avx2") {
                             // SAFETY: runtime-verified `avx2` support above.
                             unsafe {
-                                parse_dosages_indexed_avx2(
-                                    sample_cols,
-                                    &mut dosages[base..base + n_sel],
-                                )?;
+                                return parse_dosages_indexed_avx2(sample_cols, row);
                             }
-                            positions.push(pos);
-                            return Ok(());
                         }
-                        let (k, used) = scalar_gt4(sample_cols, &mut dosages[base..base + n_sel]);
+                        let (k, used) = scalar_gt4(sample_cols, row);
                         s_idx = k;
                         rest = &sample_cols[used..];
                     }
                     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
                     {
-                        let (k, used) = scalar_gt4(sample_cols, &mut dosages[base..base + n_sel]);
+                        let (k, used) = scalar_gt4(sample_cols, row);
                         s_idx = k;
                         rest = &sample_cols[used..];
                     }
@@ -1205,13 +1518,16 @@ impl VcfDataset {
                     let out_s = map[s_idx];
                     if out_s != usize::MAX {
                         let gt = extract_gt_subfield(field, gt_idx);
-                        dosages[base + out_s] = parse_gt_dosage(gt)?;
+                        row[out_s] = parse_gt_dosage(gt)?;
                     }
                     rest = next;
                     s_idx += 1;
                 }
-                positions.push(pos);
                 Ok(())
+            },
+            |r, row| {
+                positions.push(r.pos);
+                dosages.extend_from_slice(row);
             },
         )?;
 
@@ -1235,37 +1551,58 @@ impl VcfDataset {
             map[src_s] = out_s;
         }
         let mut acc = QcAccumulator::new(sample_ids);
-        let mut call_buf = Vec::with_capacity(4);
         let mut n_records = 0usize;
-
+        let n = selected.len();
+        let mut states = (0..workers(5 * size_of::<u64>() * n))
+            .map(|_| (SampleQc::new(n), Vec::with_capacity(4)))
+            .collect::<Vec<_>>();
         let (excluded, masked) = self.visit_records(
-            q.contig,
-            q.region,
-            q.filter,
+            q,
             options,
-            |pos, n_alleles, rb, ab, gt_idx, sample_cols| {
-                let mut qc = crate::io::SiteQc::default();
-                let mut rest = sample_cols;
-                let mut s_idx = 0usize;
-                while s_idx < n_all {
-                    let (field, next) = split_tab(rest);
-                    if field.is_empty() && next.is_empty() {
-                        return Err("VCF record has fewer sample columns than header".into());
-                    }
-                    let out_s = map[s_idx];
-                    if out_s != usize::MAX {
-                        let gt = extract_gt_subfield(field, gt_idx);
-                        parse_gt_alleles(gt, n_alleles, &mut call_buf)?;
-                        qc.observe::<false>(&call_buf, n_alleles, &mut acc.samples, out_s)?;
-                    }
-                    rest = next;
-                    s_idx += 1;
-                }
-                acc.push_qc_site(pos, n_alleles, rb, ab, qc);
-                n_records += 1;
+            &mut states,
+            size_of::<SiteQc>(),
+            |(samples, call_buf), r, sample_cols, output: &mut (SiteQc, f64)| {
+                let mut qc = SiteQc::default();
+                r.for_each_call(sample_cols, &map, call_buf, |out_s, call| {
+                    qc.observe::<false>(call, r.n_alleles, samples, out_s)
+                })?;
+                let hwe = if r.n_alleles == 2 && qc.diploid && qc.ac[0] + qc.ac[1] > 0 {
+                    crate::diversity::hwe_exact_test(qc.het, qc.hom_ref, qc.hom_alt)
+                } else {
+                    f64::NAN
+                };
+                *output = (qc, hwe);
                 Ok(())
             },
+            |r, (qc, hwe)| {
+                acc.push_site_with_hwe(
+                    r.pos,
+                    r.n_alleles,
+                    r.ref_b,
+                    r.alt_b,
+                    qc.ac,
+                    qc.called,
+                    qc.het,
+                    qc.hom_ref,
+                    qc.hom_alt,
+                    *hwe,
+                );
+                n_records += 1;
+            },
         )?;
+        for (part, _) in states {
+            for (dst, src) in [
+                (&mut acc.samples.n_called, part.n_called),
+                (&mut acc.samples.n_missing, part.n_missing),
+                (&mut acc.samples.n_het, part.n_het),
+                (&mut acc.samples.n_hom_ref, part.n_hom_ref),
+                (&mut acc.samples.n_hom_alt, part.n_hom_alt),
+            ] {
+                for (total, count) in dst.iter_mut().zip(src) {
+                    *total += count;
+                }
+            }
+        }
 
         acc.finish(
             q.region.start,
@@ -1288,38 +1625,29 @@ impl VcfDataset {
         mut emit: impl FnMut(u64, &[Counts]),
     ) -> Result<usize> {
         let pop_map = resolve_population_map(&self.samples, populations)?;
-        let n_all = self.samples.len();
         let n_pops = populations.len();
-        let mut counts = vec![Counts::default(); n_pops];
-        let mut call_buf = Vec::with_capacity(4);
         let mut emitted = 0usize;
-
-        self.visit_records(
+        let q = RegionQuery {
             contig,
             region,
             filter,
+            samples: None,
+        };
+        self.visit_records(
+            &q,
             options,
-            |pos, n_alleles, _rb, _ab, gt_idx, sample_cols| {
-                counts.fill(Counts::default());
-                let mut rest = sample_cols;
-                let mut s_idx = 0usize;
-                while s_idx < n_all {
-                    let (field, next) = split_tab(rest);
-                    if field.is_empty() && next.is_empty() {
-                        return Err("VCF record has fewer sample columns than header".into());
-                    }
-                    let p_idx = pop_map[s_idx];
-                    if p_idx != usize::MAX {
-                        let gt = extract_gt_subfield(field, gt_idx);
-                        let ploidy = parse_gt_alleles(gt, n_alleles, &mut call_buf)?;
-                        counts[p_idx].add_scalar(&call_buf, ploidy, n_alleles)?;
-                    }
-                    rest = next;
-                    s_idx += 1;
-                }
-                emit(pos, &counts);
+            &mut vec![Vec::new(); workers(0)],
+            size_of::<Counts>() * n_pops,
+            |call_buf, r, sample_cols, counts: &mut Vec<Counts>| {
+                counts.clear();
+                counts.resize(n_pops, Counts::default());
+                r.for_each_call(sample_cols, &pop_map, call_buf, |p_idx, call| {
+                    counts[p_idx].add_scalar(call, call.len(), r.n_alleles)
+                })
+            },
+            |r, counts| {
+                emit(r.pos, counts);
                 emitted += 1;
-                Ok(())
             },
         )?;
 
@@ -1355,6 +1683,127 @@ impl VcfDataset {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordered_batches_preserve_errors_and_callback_prefix() -> Result<()> {
+        use std::fmt::Write;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("ordered.vcf");
+        let mut rows =
+            String::from("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ta\tb\n");
+        for pos in 1..=4096 {
+            writeln!(rows, "1\t{pos}\t.\tA\tG\t.\tPASS\t.\tGT\t0|1\t1/1")?;
+        }
+        let region = Region {
+            start: 1,
+            end: 5000,
+            width: 100,
+        };
+        for (suffix, expected) in [
+            (
+                "1\t4096\t.\tA\tC\t.\tPASS\t.\tGT\t0/1\t0/1",
+                "duplicate retained positions",
+            ),
+            (
+                "1\t4095\t.\tA\tC\t.\tLOW\t.\tGT\t0/1\t0/1",
+                "unsorted positions on contig 1",
+            ),
+            (
+                "1\t4097\t.\tA\tAA\t.\tPASS\t.\tGT\t0/1\t0/1",
+                "expected biallelic/multiallelic uppercase A/C/G/T SNP",
+            ),
+            (
+                "1\t4097\t.\tA\tC\t.\tPASS\t.\tGT\t0/2\t0/1\n1\t1",
+                "VCF allele index out of range",
+            ),
+        ] {
+            std::fs::write(&path, format!("{rows}{suffix}"))?;
+            let mut seen = 0;
+            let err = VcfDataset::open(&path)?
+                .multi_pop_counts(
+                    "1",
+                    region,
+                    &[&["a"], &["b"]],
+                    Filter::Pass,
+                    VcfOptions::default(),
+                    |pos, counts| {
+                        seen += 1;
+                        assert_eq!(pos, seen);
+                        assert_eq!(counts[0].alleles, [1, 1, 0, 0]);
+                        assert_eq!(counts[1].alleles, [0, 2, 0, 0]);
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(seen, 4096);
+            assert_eq!(err.to_string(), expected);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "gzip")]
+    #[test]
+    fn bgzf_split_rows_and_sample_counters() -> Result<()> {
+        use flate2::{Compression, GzBuilder};
+        use std::io::Write;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("split.vcf.gz");
+        let mut data =
+            b"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ta\tb\tc\r\n".to_vec();
+        for pos in 1..=5000 {
+            write!(
+                data,
+                "1\t{pos}\t.\tA\tG,T\t.\tPASS\t.\tGT\t2|1\t0/0\t./1\r\n"
+            )?;
+        }
+        data.extend_from_slice(b"1\t5001\t.\tC\tT\t.\tPASS\t.\tDP:GT\t5:1/1\t2:0/1\t3:0/0");
+        let mut raw = Vec::new();
+        for chunk in data.chunks(1013).chain([&[][..]]) {
+            let mut enc = GzBuilder::new()
+                .extra(b"BC\x02\0\0\0".to_vec())
+                .write(Vec::new(), Compression::fast());
+            enc.write_all(chunk)?;
+            let mut member = enc.finish()?;
+            let size = (member.len() - 1) as u16;
+            member[16..18].copy_from_slice(&size.to_le_bytes());
+            raw.extend_from_slice(&member);
+        }
+        std::fs::write(&path, &raw)?;
+        let ds = VcfDataset::open(&path)?;
+        let q = RegionQuery {
+            contig: "1",
+            region: Region {
+                start: 1,
+                end: 5001,
+                width: 5001,
+            },
+            samples: Some(&["c", "a"]),
+            filter: Filter::Pass,
+        };
+        let options = VcfOptions {
+            callable: Callable::Intervals(&[(2, 5001)]),
+            ..Default::default()
+        };
+        let qc = ds.qc_scan(&q, options)?;
+        assert_eq!(qc.masked, 1);
+        assert_eq!(qc.positions, (2..=5001).collect::<Vec<_>>());
+        assert_eq!(qc.samples.n_missing, [4999, 0]);
+        assert_eq!(qc.samples.n_called, [1, 5000]);
+        assert_eq!(qc.samples.n_het, [0, 4999]);
+        assert_eq!(qc.samples.n_hom_ref, [1, 0]);
+        assert_eq!(qc.samples.n_hom_alt, [0, 1]);
+        assert!(qc.hwe_p[..4999].iter().all(|p| p.is_nan()));
+        let dosage = ds.load_dosages(&q, options)?;
+        assert_eq!(dosage.positions, qc.positions);
+        assert!(dosage.dosages[..9998].iter().all(|&d| d == -1));
+        assert_eq!(dosage.dosages[9998..], [0, 2]);
+
+        // Damaging the final member's CRC must not be mistaken for EOF.
+        let crc = raw.len() - 8;
+        raw[crc] ^= 1;
+        std::fs::write(&path, raw)?;
+        assert!(ds.qc_scan(&q, options).is_err());
+        Ok(())
+    }
 
     fn reference_parse_dosages(sample_cols: &[u8], n_all: usize, gt_idx: usize) -> Result<Vec<i8>> {
         let mut out = vec![-1; n_all];

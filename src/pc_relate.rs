@@ -7,11 +7,9 @@
 //!
 //! Optimised execution:
 //! - Precomputes `X^T X` once and subtracts only missing samples per variant.
-//! - Stack-allocated Cholesky solver for `n_pcs + 1 <= 16`.
-//! - Reduces all continuous terms (`phi_num`, `phi_den`, `k0_den`, `k2_num`, `k2_den`) to
-//!   the evolved `4×4` dual-lane register-blocked `symmetric_gram` microkernel.
-//! - Counts `IBS0` (`0/2` or `2/0`) and joint heterozygotes (`1/1`) with 64-variant `popcnt`
-//!   bitboards (`0` branches, `0` float genotype reconstructions).
+//! - Reuses Cholesky factors for fully called variants.
+//! - Accumulates the continuous terms with blocked Gram products and counts opposite
+//!   homozygotes with bitboards. Large cohorts share one condensed accumulator.
 use crate::Result;
 
 /// Output of `pc_relate`: condensed upper-triangle (`i < j`) relatedness estimates.
@@ -37,175 +35,34 @@ fn build_row_off(n_samples: usize) -> Vec<usize> {
     row_off
 }
 
-#[cfg(not(target_arch = "aarch64"))]
-#[inline]
-fn count_opp_scalar(h0i: &[u64], h2i: &[u64], h0j: &[u64], h2j: &[u64]) -> u64 {
-    let mut n_opp = 0u64;
-    for w in 0..h0i.len() {
-        n_opp += ((h0i[w] & h2j[w]) | (h2i[w] & h0j[w])).count_ones() as u64;
-    }
-    n_opp
+#[derive(Clone, Copy)]
+struct Homozygotes<const WORDS: usize> {
+    h0: [u64; WORDS],
+    h2: [u64; WORDS],
 }
 
-#[cfg(target_arch = "aarch64")]
-#[inline]
-fn count_opp_neon(h0i: &[u64], h2i: &[u64], h0j: &[u64], h2j: &[u64]) -> u64 {
-    use core::arch::aarch64::*;
-    // OpenEvolve (autonomous codex_app_server): vld1q_u8_x4 quad-accumulator into u16
-    // (at most 1024 iterations * 16 = 16384 per lane, widened to u32 before combining pairs).
-    let len = h0i.len();
-    debug_assert!(h2i.len() >= len && h0j.len() >= len && h2j.len() >= len);
-    let mut w = 0usize;
-    let mut total = 0u64;
+impl<const WORDS: usize> Homozygotes<WORDS> {
+    const EMPTY: Self = Self {
+        h0: [0; WORDS],
+        h2: [0; WORDS],
+    };
 
-    // SAFETY: `aarch64` mandates NEON; all slices have length >= `len`. Bulk loads stay
-    // within `bulk_end = len & !7` and tail loads within `len & !1`. Batching at most 8192
-    // words (1024 iters * 16 max per lane = 16384 <= u16::MAX) prevents overflow.
-    unsafe {
-        let a = h0i.as_ptr();
-        let b = h2i.as_ptr();
-        let c = h0j.as_ptr();
-        let d = h2j.as_ptr();
+    #[inline]
+    fn set(&mut self, v: usize, g: i8) {
+        let bit = 1u64 << (v & 63);
+        self.h0[v / 64] |= bit * u64::from(g == 0);
+        self.h2[v / 64] |= bit * u64::from(g == 2);
+    }
 
-        let count = |a, b, c, d| vcntq_u8(vorrq_u8(vandq_u8(a, d), vandq_u8(b, c)));
-
-        let bulk_end = len & !7;
-        while w < bulk_end {
-            let end = w + (bulk_end - w).min(8192);
-            let mut s0 = vdupq_n_u16(0);
-            let mut s1 = s0;
-            let mut s2 = s0;
-            let mut s3 = s0;
-
-            while w < end {
-                let a = vld1q_u8_x4(a.add(w).cast());
-                let b = vld1q_u8_x4(b.add(w).cast());
-                let c = vld1q_u8_x4(c.add(w).cast());
-                let d = vld1q_u8_x4(d.add(w).cast());
-                s0 = vpadalq_u8(s0, count(a.0, b.0, c.0, d.0));
-                s1 = vpadalq_u8(s1, count(a.1, b.1, c.1, d.1));
-                s2 = vpadalq_u8(s2, count(a.2, b.2, c.2, d.2));
-                s3 = vpadalq_u8(s3, count(a.3, b.3, c.3, d.3));
-                w += 8;
-            }
-
-            let lo = vpaddlq_u16(vaddq_u16(s0, s1));
-            let hi = vpaddlq_u16(vaddq_u16(s2, s3));
-            total += u64::from(vaddvq_u32(vaddq_u32(lo, hi)));
+    // Just two or four words per pair. Fixed bounds let LLVM unroll POPCNT
+    // or vectorize the counts on NEON without a general-purpose bulk loop.
+    #[inline(always)]
+    fn opposite(&self, other: &Self) -> u64 {
+        let mut count = 0;
+        for w in 0..WORDS {
+            count += ((self.h0[w] & other.h2[w]) | (self.h2[w] & other.h0[w])).count_ones();
         }
-
-        let end = len & !1;
-        if w < end {
-            let mut tail = vdupq_n_u8(0);
-            while w < end {
-                tail = vaddq_u8(
-                    tail,
-                    count(
-                        vld1q_u8(a.add(w).cast()),
-                        vld1q_u8(b.add(w).cast()),
-                        vld1q_u8(c.add(w).cast()),
-                        vld1q_u8(d.add(w).cast()),
-                    ),
-                );
-                w += 2;
-            }
-            total += u64::from(vaddlvq_u8(tail));
-        }
-    }
-
-    while w < len {
-        total += u64::from(((h0i[w] & h2j[w]) | (h2i[w] & h0j[w])).count_ones());
-        w += 1;
-    }
-
-    total
-}
-
-/// # Safety
-/// Caller must verify `is_x86_feature_detected!("avx2")`, and `h2i`, `h0j`, `h2j` must
-/// each have length at least `h0i.len()`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn count_opp_avx2(h0i: &[u64], h2i: &[u64], h0j: &[u64], h2j: &[u64]) -> u64 {
-    use core::arch::x86_64::*;
-    let len = h0i.len();
-    let mut w = 0usize;
-    let mut total = 0u64;
-    // SAFETY: Caller verified AVX2; all slices have length `len`.
-    unsafe {
-        let low_mask = _mm256_set1_epi8(0x0f);
-        let zero = _mm256_setzero_si256();
-        let lut = _mm256_setr_epi8(
-            0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2,
-            3, 3, 4,
-        );
-        let mut acc64 = _mm256_setzero_si256();
-        while w + 4 <= len {
-            let mut acc8 = _mm256_setzero_si256();
-            // At most 30 iterations (< 31): 30 * 8 = 240 <= 255 (no u8 overflow before sad_epu8).
-            let batch_end = (w + 120).min(len & !3);
-            while w < batch_end {
-                let a0 = _mm256_loadu_si256(h0i.as_ptr().add(w) as *const __m256i);
-                let a2 = _mm256_loadu_si256(h2i.as_ptr().add(w) as *const __m256i);
-                let b0 = _mm256_loadu_si256(h0j.as_ptr().add(w) as *const __m256i);
-                let b2 = _mm256_loadu_si256(h2j.as_ptr().add(w) as *const __m256i);
-                let x = _mm256_or_si256(_mm256_and_si256(a0, b2), _mm256_and_si256(a2, b0));
-                let lo = _mm256_and_si256(x, low_mask);
-                let hi = _mm256_and_si256(_mm256_srli_epi16(x, 4), low_mask);
-                let cnt =
-                    _mm256_add_epi8(_mm256_shuffle_epi8(lut, lo), _mm256_shuffle_epi8(lut, hi));
-                acc8 = _mm256_add_epi8(acc8, cnt);
-                w += 4;
-            }
-            acc64 = _mm256_add_epi64(acc64, _mm256_sad_epu8(acc8, zero));
-        }
-        let mut lanes = [0u64; 4];
-        _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, acc64);
-        total += lanes[0] + lanes[1] + lanes[2] + lanes[3];
-    }
-    while w < len {
-        total += ((h0i[w] & h2j[w]) | (h2i[w] & h0j[w])).count_ones() as u64;
-        w += 1;
-    }
-    total
-}
-
-/// # Safety
-/// Caller must verify `is_x86_feature_detected!("popcnt")`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "popcnt")]
-unsafe fn count_opp_popcnt(h0i: &[u64], h2i: &[u64], h0j: &[u64], h2j: &[u64]) -> u64 {
-    count_opp_scalar(h0i, h2i, h0j, h2j)
-}
-
-#[inline]
-fn count_opp(
-    h0i: &[u64],
-    h2i: &[u64],
-    h0j: &[u64],
-    h2j: &[u64],
-    _use_avx2: bool,
-    _use_popcnt: bool,
-) -> u64 {
-    #[cfg(target_arch = "aarch64")]
-    {
-        count_opp_neon(h0i, h2i, h0j, h2j)
-    }
-    #[cfg(target_arch = "x86_64")]
-    {
-        if _use_avx2 {
-            // SAFETY: runtime-checked AVX2 by caller.
-            unsafe { count_opp_avx2(h0i, h2i, h0j, h2j) }
-        } else if _use_popcnt {
-            // SAFETY: runtime-checked POPCNT by caller.
-            unsafe { count_opp_popcnt(h0i, h2i, h0j, h2j) }
-        } else {
-            count_opp_scalar(h0i, h2i, h0j, h2j)
-        }
-    }
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-    {
-        count_opp_scalar(h0i, h2i, h0j, h2j)
+        u64::from(count)
     }
 }
 
@@ -339,7 +196,6 @@ struct PairAcc {
     sd_sum: Vec<f64>,
     k0_den: Vec<f64>,
     n_opp: Vec<u64>,
-    any_valid: bool,
 }
 
 impl PairAcc {
@@ -349,19 +205,10 @@ impl PairAcc {
             sd_sum: vec![0.0f64; pairs],
             k0_den: vec![0.0f64; pairs],
             n_opp: vec![0u64; pairs],
-            any_valid: false,
         }
     }
 
     fn finish(mut self) -> PcRelateResult {
-        if !self.any_valid {
-            let n = self.phi_num.len();
-            return PcRelateResult {
-                phi: vec![f64::NAN; n],
-                k0: vec![f64::NAN; n],
-                k2: vec![f64::NAN; n],
-            };
-        }
         for p in 0..self.phi_num.len() {
             let pden = 4.0 * self.sd_sum[p];
             let z0d = self.k0_den[p];
@@ -478,6 +325,54 @@ impl OlsDesign {
         })
     }
 
+    #[inline]
+    fn terms<const WORDS: usize>(
+        &self,
+        sample: usize,
+        g: i8,
+        beta: &[f64],
+        v: usize,
+        bits: &mut Homozygotes<WORDS>,
+    ) -> [f64; 4] {
+        if g < 0 {
+            return [0.0; 4];
+        }
+        let ds = &self.design[sample * self.m..(sample + 1) * self.m];
+        let mut pred = 0.0;
+        for i in 0..self.m {
+            pred += ds[i] * beta[i];
+        }
+        let mu = 0.5 * pred;
+        let eps = self.eps;
+        // Mask both continuous terms and IBS0 bits, including at the endpoints.
+        if mu <= eps || mu >= 1.0 - eps {
+            return [0.0; 4];
+        }
+        bits.set(v, g);
+        let q = 1.0 - mu;
+        [g as f64 - 2.0 * mu, (mu * q).sqrt(), mu * mu, q * q]
+    }
+
+    fn fit_chunk(
+        &self,
+        rows: &[i8],
+        sc: &mut OlsScratch,
+        coeffs: &mut [f64],
+        active: &mut [bool],
+    ) -> Result<()> {
+        for ((row, beta), keep) in rows
+            .chunks_exact(self.n_samples)
+            .zip(coeffs.chunks_exact_mut(self.m))
+            .zip(active)
+        {
+            *keep = self.fit_variant(row, sc)?;
+            if *keep {
+                beta.copy_from_slice(&sc.beta);
+            }
+        }
+        Ok(())
+    }
+
     fn fit_variant(&self, row: &[i8], sc: &mut OlsScratch) -> Result<bool> {
         let m = self.m;
         sc.atb.fill(0.0);
@@ -530,8 +425,7 @@ struct VariantTile {
     sd: Vec<f64>,
     m2: Vec<f64>,
     q2: Vec<f64>,
-    h0: Vec<u64>,
-    h2: Vec<u64>,
+    bits: Vec<Homozygotes<V_TILE_WORDS>>,
     n_samples: usize,
     lv: usize,
 }
@@ -543,8 +437,7 @@ impl VariantTile {
             sd: vec![0.0f64; n_samples * V_TILE],
             m2: vec![0.0f64; n_samples * V_TILE],
             q2: vec![0.0f64; n_samples * V_TILE],
-            h0: vec![0u64; n_samples * V_TILE_WORDS],
-            h2: vec![0u64; n_samples * V_TILE_WORDS],
+            bits: vec![Homozygotes::EMPTY; n_samples],
             n_samples,
             lv: 0,
         }
@@ -552,46 +445,15 @@ impl VariantTile {
 
     fn reset(&mut self) {
         self.lv = 0;
-        self.h0.fill(0);
-        self.h2.fill(0);
+        self.bits.fill(Homozygotes::EMPTY);
     }
 
     fn push(&mut self, row: &[i8], beta: &[f64], ols: &OlsDesign) {
         let lv = self.lv;
-        let m = ols.m;
-        let eps = ols.eps;
-        let wi = lv >> 6;
-        let bit = 1u64 << (lv & 63);
         for (s, &g) in row.iter().enumerate() {
             let dst = s * V_TILE + lv;
-            if g < 0 {
-                self.z[dst] = 0.0;
-                self.sd[dst] = 0.0;
-                self.m2[dst] = 0.0;
-                self.q2[dst] = 0.0;
-                continue;
-            }
-            let ds = &ols.design[s * m..(s + 1) * m];
-            let mut pred = 0.0f64;
-            for i in 0..m {
-                pred += ds[i] * beta[i];
-            }
-            let mu = 0.5 * pred;
-            if mu <= eps || mu >= 1.0 - eps {
-                self.z[dst] = 0.0;
-                self.sd[dst] = 0.0;
-                self.m2[dst] = 0.0;
-                self.q2[dst] = 0.0;
-                continue;
-            }
-            let q = 1.0 - mu;
-            self.z[dst] = g as f64 - 2.0 * mu;
-            self.sd[dst] = (mu * q).sqrt();
-            self.m2[dst] = mu * mu;
-            self.q2[dst] = q * q;
-            let b_idx = s * V_TILE_WORDS + wi;
-            self.h0[b_idx] |= bit * u64::from(g == 0);
-            self.h2[b_idx] |= bit * u64::from(g == 2);
+            [self.z[dst], self.sd[dst], self.m2[dst], self.q2[dst]] =
+                ols.terms(s, g, beta, lv, &mut self.bits[s]);
         }
         self.lv += 1;
     }
@@ -606,8 +468,6 @@ impl VariantTile {
         k0_den: &mut [f64],
         n_opp: &mut [u64],
         use_avx2: bool,
-        use_avx2_popcnt: bool,
-        use_popcnt: bool,
     ) {
         let lv = self.lv;
         if lv == 0 || rows.is_empty() {
@@ -647,27 +507,296 @@ impl VariantTile {
         );
         let base_off = row_off[rows.start];
         for i in rows {
-            let h0i = &self.h0[i * V_TILE_WORDS..(i + 1) * V_TILE_WORDS];
-            let h2i = &self.h2[i * V_TILE_WORDS..(i + 1) * V_TILE_WORDS];
             let base = row_off[i] - base_off;
-            for (off, j) in ((i + 1)..n).enumerate() {
-                let h0j = &self.h0[j * V_TILE_WORDS..(j + 1) * V_TILE_WORDS];
-                let h2j = &self.h2[j * V_TILE_WORDS..(j + 1) * V_TILE_WORDS];
-                n_opp[base + off] += count_opp(h0i, h2i, h0j, h2j, use_avx2_popcnt, use_popcnt);
+            for (dst, other) in n_opp[base..].iter_mut().zip(&self.bits[i + 1..]) {
+                *dst += self.bits[i].opposite(other);
             }
         }
     }
 }
 
-#[cfg(feature = "parallel")]
-fn split_bands<'a, T>(mut slice: &'a mut [T], lengths: &[usize]) -> Vec<&'a mut [T]> {
-    let mut out = Vec::with_capacity(lengths.len());
-    for &len in lengths {
-        let (head, tail) = slice.split_at_mut(len);
-        out.push(head);
-        slice = tail;
+// K-major panels allow a contiguous load of eight samples per variant.
+// At 256 variants each input panel is 16 KiB, reusable across a row band.
+const STREAM_TILE: usize = 256;
+const WIDTH: usize = 8;
+type Panel = [[f64; WIDTH]; STREAM_TILE];
+type Block = [[f64; WIDTH]; WIDTH];
+
+#[derive(Clone)]
+struct SampleBlock {
+    z: Panel,
+    sd: Panel,
+    m2: Panel,
+    q2: Panel,
+    bits: [Homozygotes<{ STREAM_TILE / 64 }>; WIDTH],
+}
+
+impl SampleBlock {
+    const EMPTY: Self = Self {
+        z: [[0.; WIDTH]; STREAM_TILE],
+        sd: [[0.; WIDTH]; STREAM_TILE],
+        m2: [[0.; WIDTH]; STREAM_TILE],
+        q2: [[0.; WIDTH]; STREAM_TILE],
+        bits: [Homozygotes::EMPTY; WIDTH],
+    };
+
+    fn pack(&mut self, start: usize, variants: &[(&[i8], &[f64])], ols: &OlsDesign) {
+        self.bits.fill(Homozygotes::EMPTY);
+        let len = WIDTH.min(ols.n_samples - start);
+        for (v, &(row, beta)) in variants.iter().enumerate() {
+            for i in 0..len {
+                [self.z[v][i], self.sd[v][i], self.m2[v][i], self.q2[v][i]] =
+                    ols.terms(start + i, row[start + i], beta, v, &mut self.bits[i]);
+            }
+        }
+    }
+}
+
+// Each lane accumulates a different output column, avoiding horizontal sums.
+#[inline]
+fn product(a: &Panel, b: &Panel, len: usize) -> Block {
+    let mut out = [[0.; WIDTH]; WIDTH];
+    for base in [0, 4] {
+        let rows = &mut out[base..base + 4];
+        for (x, y) in a[..len].iter().zip(b) {
+            for (i, row) in rows.iter_mut().enumerate() {
+                for j in 0..WIDTH {
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        row[j] = x[base + i].mul_add(y[j], row[j]);
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        row[j] += x[base + i] * y[j];
+                    }
+                }
+            }
+        }
     }
     out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn product_avx2(a: &Panel, b: &Panel, len: usize) -> Block {
+    use std::arch::x86_64::*;
+    let mut out = [[0.; WIDTH]; WIDTH];
+    // Two 4x8 products keep eight independent accumulators in YMM registers.
+    for base in [0, 4] {
+        let mut sums = [[_mm256_setzero_pd(); 2]; 4];
+        for (x, y) in a[..len].iter().zip(b) {
+            // SAFETY: each row contains two consecutive groups of four doubles.
+            let (lo, hi) = unsafe {
+                (
+                    _mm256_loadu_pd(y.as_ptr()),
+                    _mm256_loadu_pd(y[4..].as_ptr()),
+                )
+            };
+            for (i, row) in sums.iter_mut().enumerate() {
+                let val = _mm256_set1_pd(x[base + i]);
+                row[0] = _mm256_fmadd_pd(val, lo, row[0]);
+                row[1] = _mm256_fmadd_pd(val, hi, row[1]);
+            }
+        }
+        for (i, row) in sums.iter().enumerate() {
+            let dst = &mut out[base + i];
+            // SAFETY: the stores cover disjoint halves of this eight-double row.
+            unsafe {
+                _mm256_storeu_pd(dst.as_mut_ptr(), row[0]);
+                _mm256_storeu_pd(dst[4..].as_mut_ptr(), row[1]);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn product_avx512(a: &Panel, b: &Panel, len: usize) -> Block {
+    use std::arch::x86_64::*;
+    let mut sums = [_mm512_setzero_pd(); WIDTH];
+    for (x, y) in a[..len].iter().zip(b) {
+        // SAFETY: a panel row contains eight doubles and needs no alignment.
+        let cols = unsafe { _mm512_loadu_pd(y.as_ptr()) };
+        for i in 0..WIDTH {
+            sums[i] = _mm512_fmadd_pd(_mm512_set1_pd(x[i]), cols, sums[i]);
+        }
+    }
+    let mut out = [[0.; WIDTH]; WIDTH];
+    for (row, sum) in out.iter_mut().zip(sums) {
+        // SAFETY: the destination row contains eight doubles.
+        unsafe { _mm512_storeu_pd(row.as_mut_ptr(), sum) };
+    }
+    out
+}
+
+struct Band<'a> {
+    rows: std::ops::Range<usize>,
+    phi_num: &'a mut [f64],
+    sd_sum: &'a mut [f64],
+    k0_den: &'a mut [f64],
+    n_opp: &'a mut [u64],
+}
+
+// Split once at panel boundaries, using cumulative condensed offsets as the
+// work measure. Later bands need more rows to cover the same number of pairs.
+fn split_bands<'a>(acc: &'a mut PairAcc, row_off: &[usize], count: usize) -> Vec<Band<'a>> {
+    let pairs = acc.phi_num.len();
+    let mut phi_num = acc.phi_num.as_mut_slice();
+    let mut sd_sum = acc.sd_sum.as_mut_slice();
+    let mut k0_den = acc.k0_den.as_mut_slice();
+    let mut n_opp = acc.n_opp.as_mut_slice();
+    let mut bands = Vec::new();
+    let mut start = 0;
+    let target = pairs.div_ceil(count);
+    for end in (WIDTH..row_off.len()).step_by(WIDTH).chain([row_off.len()]) {
+        let off = row_off.get(end).copied().unwrap_or(pairs);
+        if end < row_off.len() && off < (bands.len() + 1) * target {
+            continue;
+        }
+        let len = off - row_off[start];
+        bands.push(Band {
+            rows: start..end,
+            phi_num: phi_num.split_off_mut(..len).unwrap(),
+            sd_sum: sd_sum.split_off_mut(..len).unwrap(),
+            k0_den: k0_den.split_off_mut(..len).unwrap(),
+            n_opp: n_opp.split_off_mut(..len).unwrap(),
+        });
+        start = end;
+    }
+    bands
+}
+
+impl Band<'_> {
+    #[inline(always)]
+    fn flush_band(
+        &mut self,
+        blocks: &[SampleBlock],
+        row_off: &[usize],
+        len: usize,
+        mul: impl Fn(&Panel, &Panel, usize) -> Block,
+    ) {
+        let n = row_off.len() + 1;
+        let base = row_off[self.rows.start];
+        for i in self.rows.clone().step_by(WIDTH) {
+            let a = &blocks[i / WIDTH];
+            for j in (i..n).step_by(WIDTH) {
+                let b = &blocks[j / WIDTH];
+                let z = mul(&a.z, &b.z, len);
+                let sd = mul(&a.sd, &b.sd, len);
+                let mq = mul(&a.m2, &b.q2, len);
+                let qm = mul(&a.q2, &b.m2, len);
+                for r in 0..WIDTH.min(self.rows.end - i) {
+                    let first = (i + r + 1).saturating_sub(j);
+                    for c in first..WIDTH.min(n - j) {
+                        let p = row_off[i + r] - base + (j + c - i - r - 1);
+                        self.phi_num[p] += z[r][c];
+                        self.sd_sum[p] += sd[r][c];
+                        self.k0_den[p] += mq[r][c] + qm[r][c];
+                        self.n_opp[p] += a.bits[r].opposite(&b.bits[c]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "popcnt")]
+    unsafe fn flush_popcnt(&mut self, blocks: &[SampleBlock], row_off: &[usize], len: usize) {
+        if is_x86_feature_detected!("avx512f") {
+            // SAFETY: AVX-512F was detected above.
+            self.flush_band(blocks, row_off, len, |a, b, k| unsafe {
+                product_avx512(a, b, k)
+            });
+        } else if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2 and FMA were detected above.
+            self.flush_band(blocks, row_off, len, |a, b, k| unsafe {
+                product_avx2(a, b, k)
+            });
+        } else {
+            self.flush_band(blocks, row_off, len, product);
+        }
+    }
+
+    fn flush(&mut self, blocks: &[SampleBlock], row_off: &[usize], len: usize) {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("popcnt") {
+            // SAFETY: POPCNT was detected above.
+            return unsafe { self.flush_popcnt(blocks, row_off, len) };
+        }
+        self.flush_band(blocks, row_off, len, product);
+    }
+}
+
+fn stream(
+    dosages: &[i8],
+    ols: &OlsDesign,
+    row_off: &[usize],
+    pairs: usize,
+) -> Result<PcRelateResult> {
+    #[cfg(feature = "parallel")]
+    use rayon::prelude::*;
+    #[cfg(feature = "parallel")]
+    let threads = rayon::current_num_threads();
+    #[cfg(not(feature = "parallel"))]
+    let threads = 1;
+
+    let n = ols.n_samples;
+    let mut acc = PairAcc::new(pairs);
+    let mut bands = split_bands(
+        &mut acc,
+        row_off,
+        if threads == 1 { 1 } else { threads * 8 },
+    );
+    let mut blocks = vec![SampleBlock::EMPTY; n.div_ceil(WIDTH)];
+    let mut betas = vec![0.; ols.m * STREAM_TILE];
+    let mut valid = [false; STREAM_TILE];
+    let mut scratch = (0..threads.min(STREAM_TILE).min(dosages.len() / n))
+        .map(|_| OlsScratch::new(ols.m))
+        .collect::<Vec<_>>();
+    for tile in dosages.chunks(STREAM_TILE * n) {
+        #[cfg(feature = "parallel")]
+        {
+            let chunk = (tile.len() / n).div_ceil(scratch.len());
+            (
+                tile.par_chunks(chunk * n),
+                &mut scratch,
+                betas.par_chunks_mut(chunk * ols.m),
+                valid.par_chunks_mut(chunk),
+            )
+                .into_par_iter()
+                .try_for_each(|(rows, sc, coeffs, active)| {
+                    ols.fit_chunk(rows, sc, coeffs, active)
+                })?;
+        }
+        #[cfg(not(feature = "parallel"))]
+        ols.fit_chunk(tile, &mut scratch[0], &mut betas, &mut valid)?;
+
+        // Collect references in input order even when the fits completed out of order.
+        let mut variants = Vec::with_capacity(tile.len() / n);
+        variants.extend(
+            tile.chunks_exact(n)
+                .zip(betas.chunks_exact(ols.m))
+                .zip(valid.iter())
+                .filter_map(|(v, &keep)| keep.then_some(v)),
+        );
+        if variants.is_empty() {
+            continue;
+        }
+
+        let pack = |(i, block): (usize, &mut SampleBlock)| block.pack(i * WIDTH, &variants, ols);
+        #[cfg(feature = "parallel")]
+        blocks.par_iter_mut().enumerate().for_each(pack);
+        #[cfg(not(feature = "parallel"))]
+        blocks.iter_mut().enumerate().for_each(pack);
+        let flush = |band: &mut Band<'_>| band.flush(&blocks, row_off, variants.len());
+        #[cfg(feature = "parallel")]
+        bands.par_iter_mut().for_each(flush);
+        #[cfg(not(feature = "parallel"))]
+        bands.iter_mut().for_each(flush);
+    }
+
+    Ok(acc.finish())
 }
 
 /// Compute PC-Relate ancestry-adjusted kinship (`phi`), `k0`, and `k2` in condensed
@@ -714,15 +843,6 @@ pub fn pc_relate(
     let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
     #[cfg(not(target_arch = "x86_64"))]
     let use_avx2 = false;
-    #[cfg(target_arch = "x86_64")]
-    let use_avx2_popcnt = is_x86_feature_detected!("avx2");
-    #[cfg(not(target_arch = "x86_64"))]
-    let use_avx2_popcnt = false;
-    #[cfg(target_arch = "x86_64")]
-    let use_popcnt = is_x86_feature_detected!("popcnt");
-    #[cfg(not(target_arch = "x86_64"))]
-    let use_popcnt = false;
-
     // Moderate N: variant-parallel private condensed accumulators (L2-resident tiles).
     if n_samples <= FUSED_MAX_SAMPLES {
         let run_chunk = |v_start: usize, v_end: usize| -> Result<PairAcc> {
@@ -736,7 +856,6 @@ pub fn pc_relate(
                 }
                 tile.push(row, &sc.beta, &ols);
                 if tile.lv == V_TILE {
-                    acc.any_valid = true;
                     tile.flush_band(
                         0..n_rows,
                         &row_off,
@@ -745,14 +864,11 @@ pub fn pc_relate(
                         &mut acc.k0_den,
                         &mut acc.n_opp,
                         use_avx2,
-                        use_avx2_popcnt,
-                        use_popcnt,
                     );
                     tile.reset();
                 }
             }
             if tile.lv > 0 {
-                acc.any_valid = true;
                 tile.flush_band(
                     0..n_rows,
                     &row_off,
@@ -761,8 +877,6 @@ pub fn pc_relate(
                     &mut acc.k0_den,
                     &mut acc.n_opp,
                     use_avx2,
-                    use_avx2_popcnt,
-                    use_popcnt,
                 );
             }
             Ok(acc)
@@ -784,7 +898,6 @@ pub fn pc_relate(
                 .collect::<Result<Vec<PairAcc>>>()?;
             let mut acc = partials.pop().unwrap();
             for p in partials {
-                acc.any_valid |= p.any_valid;
                 for i in 0..pairs {
                     acc.phi_num[i] += p.phi_num[i];
                     acc.sd_sum[i] += p.sd_sum[i];
@@ -801,88 +914,44 @@ pub fn pc_relate(
         return Ok(merged.finish());
     }
 
-    // Large N: single O(N²) condensed accumulator + O(128N) streaming variant tile,
-    // flushing disjoint 4-aligned row bands in parallel across Rayon threads.
-    let mut acc = PairAcc::new(pairs);
-    let mut tile = VariantTile::new(n_samples);
-    let mut sc = OlsScratch::new(ols.m);
+    stream(dosages, &ols, &row_off, pairs)
+}
 
-    #[cfg(feature = "parallel")]
-    let (bands, band_lens): (Vec<std::ops::Range<usize>>, Vec<usize>) = {
-        let n_threads = rayon::current_num_threads().max(1);
-        let step = (n_rows.div_ceil(n_threads * 2).max(4) + 3) & !3;
-        let mut bands = Vec::new();
-        let mut lens = Vec::new();
-        let mut r0 = 0usize;
-        while r0 < n_rows {
-            let r1 = (r0 + step).min(n_rows);
-            let end_off = if r1 < n_rows { row_off[r1] } else { pairs };
-            bands.push(r0..r1);
-            lens.push(end_off - row_off[r0]);
-            r0 = r1;
-        }
-        (bands, lens)
-    };
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let flush_streaming = |tile: &VariantTile, acc: &mut PairAcc| {
-        if tile.lv == 0 {
-            return;
+    #[test]
+    fn frequency_endpoints_are_masked_before_setting_bits() {
+        let ols = OlsDesign::new(&[], 2, 0, 0.125).unwrap();
+        let mut bits = Homozygotes::<1>::EMPTY;
+        for (g, beta) in [(0, 0.25), (2, 1.75)] {
+            assert_eq!(ols.terms(0, g, &[beta], 0, &mut bits), [0.; 4]);
         }
-        acc.any_valid = true;
-        #[cfg(feature = "parallel")]
-        {
-            use rayon::prelude::*;
-            let phi_bands = split_bands(&mut acc.phi_num, &band_lens);
-            let sd_bands = split_bands(&mut acc.sd_sum, &band_lens);
-            let k0_bands = split_bands(&mut acc.k0_den, &band_lens);
-            let opp_bands = split_bands(&mut acc.n_opp, &band_lens);
-            bands
-                .par_iter()
-                .zip(phi_bands)
-                .zip(sd_bands)
-                .zip(k0_bands)
-                .zip(opp_bands)
-                .for_each(|((((r, pb), sb), kb), ob)| {
-                    tile.flush_band(
-                        r.clone(),
-                        &row_off,
-                        pb,
-                        sb,
-                        kb,
-                        ob,
-                        use_avx2,
-                        use_avx2_popcnt,
-                        use_popcnt,
-                    );
-                });
-        }
-        #[cfg(not(feature = "parallel"))]
-        {
-            tile.flush_band(
-                0..n_rows,
-                &row_off,
-                &mut acc.phi_num,
-                &mut acc.sd_sum,
-                &mut acc.k0_den,
-                &mut acc.n_opp,
-                use_avx2,
-                use_avx2_popcnt,
-                use_popcnt,
-            );
-        }
-    };
+        assert_eq!(bits.h0, [0]);
+        assert_eq!(bits.h2, [0]);
+    }
 
-    for v in 0..n_variants {
-        let row = &dosages[v * n_samples..(v + 1) * n_samples];
-        if !ols.fit_variant(row, &mut sc)? {
-            continue;
-        }
-        tile.push(row, &sc.beta, &ols);
-        if tile.lv == V_TILE {
-            flush_streaming(&tile, &mut acc);
-            tile.reset();
+    #[test]
+    fn streaming_masks_and_clears_bits_across_tiles() {
+        // Repeat four sample types, ending with a partial panel. The first
+        // variant has mu=0.5. The last masks types 0 and 3 (mu=0 and 1).
+        let n = FUSED_MAX_SAMPLES + 4;
+        let pcs = [-1., 0., 0., 1.].repeat(n / 4);
+        let mut dos = vec![-1; (STREAM_TILE + 1) * n];
+        dos[..n].copy_from_slice(&[2, 0, 0, 2].repeat(n / 4));
+        dos[STREAM_TILE * n..].copy_from_slice(&[0, 0, 2, 2].repeat(n / 4));
+        let result = pc_relate(&dos, STREAM_TILE + 1, n, &pcs, 1, 0.05).unwrap();
+        let rows = build_row_off(n);
+        for (i, j, phi, k0) in [
+            (0, n - 2, -1., 8.),
+            (n - 3, n - 2, 0., 4.),
+            (n - 2, n - 1, -1., 8.),
+        ] {
+            let p = rows[i] + j - i - 1;
+            assert!((result.phi[p] - phi).abs() < 1e-12);
+            assert!((result.k0[p] - k0).abs() < 1e-12);
+            assert!((result.k2[p] - (4. * phi - 1. + k0)).abs() < 1e-12);
         }
     }
-    flush_streaming(&tile, &mut acc);
-    Ok(acc.finish())
 }
