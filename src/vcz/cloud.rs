@@ -3,7 +3,7 @@
 //! Features:
 //! - Consolidated Zarr v2 `.zmetadata` loading (single GET on open) + lazy metadata cache.
 //! - Coalesced HTTP `Range` requests (`get_partial_many`) for Zarr v3 sharded stores.
-//! - Pooled keep-alive connections across `rayon` workers via `ureq` (`native-tls`).
+//! - Pooled keep-alive connections across `rayon` workers via `ureq` (`rustls`).
 //! - Bounded retry with exponential backoff on HTTP 429/5xx and transient transport errors.
 //! - Zero-dependency pure-Rust AWS SigV4 signing (SHA-256 + HMAC-SHA256) when AWS credentials
 //!   are set; unsigned requests work for public buckets; `AWS_ENDPOINT_URL` supports R2/MinIO.
@@ -292,11 +292,7 @@ impl CloudStore {
             .max_idle_connections_per_host(32)
             .timeout_connect(Some(Duration::from_secs(10)))
             .timeout_per_read(Some(Duration::from_secs(60)))
-            .tls_config(
-                TlsConfig::builder()
-                    .provider(TlsProvider::NativeTls)
-                    .build(),
-            )
+            .tls_config(TlsConfig::builder().provider(TlsProvider::Rustls).build())
             .build();
         let agent = config.new_agent();
         let mut store = Self {
@@ -1401,5 +1397,20 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         let _ = srv.join();
+    }
+
+    #[test]
+    fn https_store_initializes_rustls_without_panicking() {
+        // Offline regression test: `ureq` is compiled with `features = ["rustls"]`
+        // (no `native-tls`). Opening an `https://` store probes `.zmetadata` and
+        // must return a normal transport error rather than panicking on missing `native-tls`.
+        let err = match CloudStore::open("https://127.0.0.1:1/store.vcz") {
+            Ok(_) => panic!("expected transport error on closed local port"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("cloud request failed") && !err.contains("native-tls"),
+            "unexpected error: {err}"
+        );
     }
 }

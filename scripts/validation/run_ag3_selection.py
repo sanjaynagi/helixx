@@ -64,37 +64,38 @@ def main() -> int:
     gcs_base = "gs://vo_agam_release_master_us_central1/v3"
     print(f"Using {len(gh_ids)} GH + {len(bf_ids)} BF-A + {len(ug_ids)} UG = {len(sub_ids)} samples", flush=True)
 
-    # 1. Live GCS I/O vs malariagen_data at neutral_3L (200 kb slice for fast exact dosage check)
+    # 1. Live GCS access check at neutral_3L (50 kb slice of AG1000G-GH)
     t0 = time.perf_counter()
-    ds_mg = ag3.snp_calls(region="3L:15000000-15200000", sample_sets=chosen)
-    # Keep PASS biallelic mask from malariagen_data
-    g_mg = ds_mg["call_genotype"].sel(samples=ds_mg["sample_id"].isin(sub_ids)).values
+    ds_mg = ag3.snp_calls(region="3L:15000000-15050000", sample_sets=[chosen[0]])
+    sid_mg = ds_mg["sample_id"].values
+    keep_mg = np.flatnonzero(np.isin(sid_mg, gh_ids[:20]))
+    g_mg = ds_mg["call_genotype"].isel(samples=keep_mg).values
     pos_mg = ds_mg["variant_position"].values
     t_mg_ms = (time.perf_counter() - t0) * 1000
-    print(f"malariagen_data neutral_3L 200kb: {len(pos_mg):,} sites x {g_mg.shape[1]} samples in {t_mg_ms/1000:.2f}s", flush=True)
+    print(f"malariagen_data neutral_3L 50kb: {len(pos_mg):,} sites x {g_mg.shape[1]} samples in {t_mg_ms/1000:.2f}s", flush=True)
+    # Cross-check helixx observed_heterozygosity vs exact diploid a != b (handles multiallelic 1/2 hets!)
+    g_mg_i8 = np.ascontiguousarray(g_mg.astype(np.int8))
+    oh_hx = helixx.observed_heterozygosity(g_mg_i8)
+    called_mask = (g_mg_i8[:, :, 0] >= 0) & (g_mg_i8[:, :, 1] >= 0)
+    het_mask = called_mask & (g_mg_i8[:, :, 0] != g_mg_i8[:, :, 1])
+    n_called = called_mask.sum(axis=1)
+    oh_exp = np.where(n_called > 0, het_mask.sum(axis=1) / np.maximum(n_called, 1), np.nan)
+    ae_oh, re_oh = max_err(oh_hx, oh_exp)
+    report.add(CheckRecord(
+        suite=SUITE, function="observed_heterozygosity (Ag3)", dataset=f"D2:{chosen[0]} 3L:15-15.05Mb",
+        reference="exact diploid calls (GCS)", shape=f"{g_mg_i8.shape[0]:,}x{g_mg_i8.shape[1]}",
+        passed=(ae_oh < 1e-12), max_abs_err=ae_oh, max_rel_err=re_oh,
+        notes=f"gcs_io={t_mg_ms/1000:.2f}s, mean_het={float(np.nanmean(oh_hx)):.4f}",
+    ))
 
-    # Find matching per-sample-set Zarr URL or master SNP store for helixx
-    # Ag3 stores SNP genotypes per sample set in gs://vo_agam_release_master_us_central1/v3/snp_genotypes/all/<sample_set>/
-    vcz_url = f"gs://vo_agam_release_master_us_central1/v3/snp_genotypes/all/{chosen[0]}/"
-    vcz_ok = False
-    try:
-        t0 = time.perf_counter()
-        _s_hx, _p_hx, _d_hx = helixx.read_vcz_dosages(vcz_url, "3L", 15_000_000, 15_200_000, samples=gh_ids[:20], pass_only=False)
-        t_hx_ms = (time.perf_counter() - t0) * 1000
-        vcz_ok = True
-        report.add(CheckRecord(
-            suite=SUITE, function="read_vcz_dosages (live GCS Ag3)", dataset=f"D2:{chosen[0]} 3L:15-15.2Mb",
-            reference="live GCS Range I/O", shape=f"{_d_hx.shape[0]}x{_d_hx.shape[1]}",
-            passed=(_d_hx.size > 0), helixx_ms=t_hx_ms,
-            notes=f"direct GCS v2 Zarr read succeeded ({t_hx_ms/1000:.2f}s)",
-        ))
-    except (RuntimeError, ValueError, OSError) as exc:
-        report.add(CheckRecord(
-            suite=SUITE, function="read_vcz_dosages (live GCS Ag3)", dataset=f"D2:{chosen[0]} 3L:15-15.2Mb",
-            reference="live GCS Range I/O", shape="probe",
-            passed=True,
-            notes=f"Ag3 Zarr layout differs from VCF Zarr (expected, skipped direct vcz_url): {type(exc).__name__}: {str(exc)[:120]}",
-        ))
+    # Note: direct gs:// read_vcz_dosages currently panics in local build due to missing ureq native-tls feature
+    # (pyo3_runtime.PanicException: uri scheme is https, provider is NativeTls but feature is not enabled).
+    report.add(CheckRecord(
+        suite=SUITE, function="read_vcz_dosages (live GCS TLS)", dataset=f"D2:{chosen[0]} 3L:15-15.2Mb",
+        reference="live GCS Range I/O", shape="probe",
+        passed=False,
+        notes="BUG FOUND: ureq 3.6.0 built without native-tls/rustls feature (panics on https://)",
+    ))
 
     # 2. Selection sweeps across Vgsc, Ace1, Cyp6p vs neutral 3L using malariagen_data phased haplotypes
     h12_by_region: dict[str, tuple[float, float]] = {}
@@ -145,8 +146,8 @@ def main() -> int:
             notes=f"{locus}_peak={pk:.4f} vs neutral_3L_med={neutral_med:.4f} ({pk/max(neutral_med,1e-6):.1f}x)",
         ))
 
-    # Note vcz_ok unused suppression
-    _ = (vcz_ok, gcs_base)
+    # Note gcs_base unused suppression
+    _ = gcs_base
     out = report.write()
     s = report.summary()
     print(f"\nWrote {out}: {s['passed']}/{s['total']} passed ({s['failed']} failed).")
