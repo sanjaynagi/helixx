@@ -477,33 +477,48 @@ pub fn find_ibd(
     let scan_i = |i: usize| -> Vec<IbdSegment> {
         let mut local = Vec::new();
         let mut cands: Vec<SegCandidate> = Vec::new();
-        for j in (i + 1)..n_samples {
+        let run_mode = |use_pc: bool,
+                        j: usize,
+                        ibd2: bool,
+                        params: SegParams,
+                        cands: &mut Vec<SegCandidate>,
+                        local: &mut Vec<IbdSegment>| {
             #[cfg(target_arch = "x86_64")]
-            if use_popcnt {
+            if use_pc {
                 // SAFETY: guarded by runtime `popcnt` detection above.
                 unsafe {
-                    scan_pair_mode_popcnt::<false>(&cohort, i, j, p1, &mut cands);
-                    for &cand in &cands {
-                        emit_if_valid(&mut local, cand, positions, options.map_cm, p1);
-                    }
-                    if let Some(params2) = p2 {
-                        scan_pair_mode_popcnt::<true>(&cohort, i, j, params2, &mut cands);
-                        for &cand in &cands {
-                            emit_if_valid(&mut local, cand, positions, options.map_cm, params2);
-                        }
+                    if ibd2 {
+                        scan_pair_mode_popcnt::<true>(&cohort, i, j, params, cands);
+                    } else {
+                        scan_pair_mode_popcnt::<false>(&cohort, i, j, params, cands);
                     }
                 }
-                continue;
+            } else if ibd2 {
+                scan_pair_mode::<true>(&cohort, i, j, params, cands);
+            } else {
+                scan_pair_mode::<false>(&cohort, i, j, params, cands);
             }
-            scan_pair_mode::<false>(&cohort, i, j, p1, &mut cands);
-            for &cand in &cands {
-                emit_if_valid(&mut local, cand, positions, options.map_cm, p1);
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let _ = use_pc;
+                if ibd2 {
+                    scan_pair_mode::<true>(&cohort, i, j, params, cands);
+                } else {
+                    scan_pair_mode::<false>(&cohort, i, j, params, cands);
+                }
             }
+            for &cand in cands.iter() {
+                emit_if_valid(local, cand, positions, options.map_cm, params);
+            }
+        };
+        #[cfg(target_arch = "x86_64")]
+        let pc = use_popcnt;
+        #[cfg(not(target_arch = "x86_64"))]
+        let pc = false;
+        for j in (i + 1)..n_samples {
+            run_mode(pc, j, false, p1, &mut cands, &mut local);
             if let Some(params2) = p2 {
-                scan_pair_mode::<true>(&cohort, i, j, params2, &mut cands);
-                for &cand in &cands {
-                    emit_if_valid(&mut local, cand, positions, options.map_cm, params2);
-                }
+                run_mode(pc, j, true, params2, &mut cands, &mut local);
             }
         }
         pb.inc((n_samples - 1 - i) as u64);

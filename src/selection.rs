@@ -1237,6 +1237,50 @@ fn compute_ihh_gaps(positions: &[u64], options: XpehhOptions<'_>) -> Result<Vec<
     Ok(gaps)
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn integrate_ihh_from(
+    i: usize,
+    n_variants: usize,
+    gaps: &[f64],
+    forward: bool,
+    min_ehh: f64,
+    include_edges: bool,
+    mut prev_ehh: f64,
+    mut next_ehh: impl FnMut(usize) -> f64,
+) -> Option<f64> {
+    if prev_ehh < min_ehh {
+        return Some(0.0);
+    }
+    let mut sum = 0.0f64;
+    let mut reached = false;
+    for k in 0..i {
+        let gap = if forward {
+            gaps[i - 1 - k]
+        } else {
+            gaps[n_variants - 1 - i + k]
+        };
+        if gap < 0.0 {
+            sum = f64::NAN;
+            reached = true;
+            break;
+        }
+        let r = if forward {
+            i - 1 - k
+        } else {
+            n_variants - 1 - i + 1 + k
+        };
+        let cur_ehh = next_ehh(r);
+        sum += 0.5 * (prev_ehh + cur_ehh) * gap;
+        prev_ehh = cur_ehh;
+        if cur_ehh < min_ehh {
+            reached = true;
+            break;
+        }
+    }
+    (reached || include_edges).then_some(sum)
+}
+
 /// Bit-parallel `ihh_scan` for binary (0/1) haplotypes.
 /// Each row is packed into `words` `u64` words; splitting an equivalence class
 /// is just bitwise AND/ANDNOT + hardware `count_ones`.
@@ -1249,15 +1293,12 @@ fn ihh_scan_bitset(
     forward: bool,
     options: XpehhOptions<'_>,
 ) -> Vec<f64> {
-    let min_ehh = options.min_ehh;
-    let include_edges = options.include_edges;
     let mut out = vec![f64::NAN; n_variants];
     if n_haplotypes < 2 || n_variants == 0 {
         return out;
     }
     let total_pairs = ((n_haplotypes as u64) * ((n_haplotypes - 1) as u64) / 2) as f64;
     let all_mask = all_hap_mask(n_haplotypes, words);
-    // Flat pool of active group bitmasks (length = n_active * words).
     let init_cap = n_haplotypes.min(64).saturating_mul(words);
     let mut groups: Vec<u64> = Vec::with_capacity(init_cap);
     let mut next_groups: Vec<u64> = Vec::with_capacity(init_cap);
@@ -1267,53 +1308,32 @@ fn ihh_scan_bitset(
         groups.extend_from_slice(&all_mask);
         let core_row = if forward { i } else { n_variants - 1 - i };
         let row0 = &packed[core_row * words..(core_row + 1) * words];
-        let mut prev_ehh =
+        let prev_ehh =
             (bit_split_once(row0, &mut groups, &mut next_groups, words) as f64) / total_pairs;
-        if prev_ehh < min_ehh {
-            *slot = 0.0;
-            continue;
-        }
-        let mut sum = 0.0f64;
-        let mut reached = false;
-        for k in 0..i {
-            let gap = if forward {
-                gaps[i - 1 - k]
-            } else {
-                gaps[n_variants - 1 - i + k]
-            };
-            if gap < 0.0 {
-                sum = f64::NAN;
-                reached = true;
-                break;
-            }
-            let r = if forward {
-                i - 1 - k
-            } else {
-                n_variants - 1 - i + 1 + k
-            };
-            let row = &packed[r * words..(r + 1) * words];
-            let cur_ehh = if groups.is_empty() {
-                0.0
-            } else {
-                (bit_split_once(row, &mut groups, &mut next_groups, words) as f64) / total_pairs
-            };
-            sum += 0.5 * (prev_ehh + cur_ehh) * gap;
-            prev_ehh = cur_ehh;
-            if cur_ehh < min_ehh {
-                reached = true;
-                break;
-            }
-        }
-        if reached || include_edges {
-            *slot = sum;
+        if let Some(val) = integrate_ihh_from(
+            i,
+            n_variants,
+            gaps,
+            forward,
+            options.min_ehh,
+            options.include_edges,
+            prev_ehh,
+            |r| {
+                if groups.is_empty() {
+                    0.0
+                } else {
+                    let row = &packed[r * words..(r + 1) * words];
+                    (bit_split_once(row, &mut groups, &mut next_groups, words) as f64) / total_pairs
+                }
+            },
+        ) {
+            *slot = val;
         }
     }
-    if forward {
-        out
-    } else {
+    if !forward {
         out.reverse();
-        out
     }
+    out
 }
 
 /// SWAR 64-bit multiply binary haplotype row packer
@@ -1508,62 +1528,42 @@ fn ihh_scan(
     let mut groups = Vec::with_capacity(n_haplotypes);
     let mut next_groups = Vec::with_capacity(n_haplotypes);
 
-    for i in 0..n_variants {
-        for (idx, slot) in order.iter_mut().enumerate() {
-            *slot = idx;
+    for (i, slot) in out.iter_mut().enumerate().take(n_variants) {
+        for (idx, o) in order.iter_mut().enumerate() {
+            *o = idx;
         }
         groups.clear();
         groups.push((0usize, n_haplotypes));
 
         let core_row = if forward { i } else { n_variants - 1 - i };
         let row0 = &haplotypes[core_row * n_haplotypes..(core_row + 1) * n_haplotypes];
-        let mut prev_ehh =
+        let prev_ehh =
             (split_groups(row0, &mut order, &mut groups, &mut next_groups) as f64) / total_pairs;
-        if prev_ehh < min_ehh {
-            out[i] = 0.0;
-            continue;
-        }
-        let mut sum = 0.0f64;
-        let mut reached = false;
-        for k in 0..i {
-            let gap = if forward {
-                gaps[i - 1 - k]
-            } else {
-                gaps[n_variants - 1 - i + k]
-            };
-            if gap < 0.0 {
-                sum = f64::NAN;
-                reached = true;
-                break;
-            }
-            let r = if forward {
-                i - 1 - k
-            } else {
-                n_variants - 1 - i + 1 + k
-            };
-            let row = &haplotypes[r * n_haplotypes..(r + 1) * n_haplotypes];
-            let cur_ehh = if groups.is_empty() {
-                0.0
-            } else {
-                (split_groups(row, &mut order, &mut groups, &mut next_groups) as f64) / total_pairs
-            };
-            sum += 0.5 * (prev_ehh + cur_ehh) * gap;
-            prev_ehh = cur_ehh;
-            if cur_ehh < min_ehh {
-                reached = true;
-                break;
-            }
-        }
-        if reached || include_edges {
-            out[i] = sum;
+        if let Some(val) = integrate_ihh_from(
+            i,
+            n_variants,
+            gaps,
+            forward,
+            min_ehh,
+            include_edges,
+            prev_ehh,
+            |r| {
+                if groups.is_empty() {
+                    0.0
+                } else {
+                    let row = &haplotypes[r * n_haplotypes..(r + 1) * n_haplotypes];
+                    (split_groups(row, &mut order, &mut groups, &mut next_groups) as f64)
+                        / total_pairs
+                }
+            },
+        ) {
+            *slot = val;
         }
     }
-    if forward {
-        out
-    } else {
+    if !forward {
         out.reverse();
-        out
     }
+    out
 }
 
 /// Unstandardized cross-population extended haplotype homozygosity (`ln(iHH1 / iHH2)`),
@@ -1628,6 +1628,34 @@ pub fn xpehh(
     Ok(scores)
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn window_haplotype_diversity<'a>(
+    t: &'a [u8],
+    n_variants: usize,
+    n_haplotypes: usize,
+    start: usize,
+    size: usize,
+    scale: f64,
+    inv_nf: f64,
+    counts: &mut FxMap<&'a [u8], u64>,
+) -> f64 {
+    counts.clear();
+    for c in 0..n_haplotypes {
+        *counts
+            .entry(&t[c * n_variants + start..c * n_variants + start + size])
+            .or_insert(0) += 1;
+    }
+    let h1: f64 = counts
+        .values()
+        .map(|&v| {
+            let f = (v as f64) * inv_nf;
+            f * f
+        })
+        .sum();
+    scale * (1.0 - h1)
+}
+
 /// Unbiased haplotype diversity `(n / (n - 1)) * (1 - sum f_i^2)` (Nei & Tajima 1981),
 /// matching `scikit-allel.haplotype_diversity`.
 pub fn haplotype_diversity(
@@ -1642,20 +1670,17 @@ pub fn haplotype_diversity(
     let t = transpose(haplotypes, n_variants, n_haplotypes);
     let mut counts: FxMap<&[u8], u64> =
         FxMap::with_capacity_and_hasher(n_haplotypes, Default::default());
-    for c in 0..n_haplotypes {
-        *counts
-            .entry(&t[c * n_variants..(c + 1) * n_variants])
-            .or_insert(0) += 1;
-    }
     let nf = n_haplotypes as f64;
-    let h1: f64 = counts
-        .into_values()
-        .map(|v| {
-            let f = (v as f64) / nf;
-            f * f
-        })
-        .sum();
-    Ok((nf / (nf - 1.0)) * (1.0 - h1))
+    Ok(window_haplotype_diversity(
+        &t,
+        n_variants,
+        n_haplotypes,
+        0,
+        n_variants,
+        nf / (nf - 1.0),
+        1.0 / nf,
+        &mut counts,
+    ))
 }
 
 /// Moving-window haplotype diversity matching `scikit-allel.windowed_haplotype_diversity`.
@@ -1690,21 +1715,16 @@ pub fn windowed_haplotype_diversity(
             .map_init(
                 || FxMap::with_capacity_and_hasher(n_haplotypes, Default::default()),
                 |counts, wi| {
-                    let start = wi * step;
-                    counts.clear();
-                    for c in 0..n_haplotypes {
-                        *counts
-                            .entry(&t[c * n_variants + start..c * n_variants + start + size])
-                            .or_insert(0u64) += 1;
-                    }
-                    let h1: f64 = counts
-                        .values()
-                        .map(|&v| {
-                            let f = (v as f64) * inv_nf;
-                            f * f
-                        })
-                        .sum();
-                    scale * (1.0 - h1)
+                    window_haplotype_diversity(
+                        &t,
+                        n_variants,
+                        n_haplotypes,
+                        wi * step,
+                        size,
+                        scale,
+                        inv_nf,
+                        counts,
+                    )
                 },
             )
             .collect();
@@ -1714,21 +1734,16 @@ pub fn windowed_haplotype_diversity(
     let mut counts: FxMap<&[u8], u64> =
         FxMap::with_capacity_and_hasher(n_haplotypes, Default::default());
     for wi in 0..n_win {
-        let start = wi * step;
-        counts.clear();
-        for c in 0..n_haplotypes {
-            *counts
-                .entry(&t[c * n_variants + start..c * n_variants + start + size])
-                .or_insert(0) += 1;
-        }
-        let h1: f64 = counts
-            .values()
-            .map(|&v| {
-                let f = (v as f64) * inv_nf;
-                f * f
-            })
-            .sum();
-        out.push(scale * (1.0 - h1));
+        out.push(window_haplotype_diversity(
+            &t,
+            n_variants,
+            n_haplotypes,
+            wi * step,
+            size,
+            scale,
+            inv_nf,
+            &mut counts,
+        ));
     }
     Ok(out)
 }
@@ -2174,13 +2189,14 @@ fn bit_split_once(row: &[u64], src: &mut Vec<u64>, dst: &mut Vec<u64>, w: usize)
     pairs
 }
 
-/// Scan mean shared-prefix length (`nSL`) over either a single allele subset or all haplotypes.
-fn sl01_scan_bitset(
+#[inline(always)]
+fn scan_allele01_bitset(
     packed: &[u64],
     words: usize,
     n_variants: usize,
     n_haplotypes: usize,
     forward: bool,
+    mut eval: impl FnMut(usize, f64, &mut Vec<u64>, &mut Vec<u64>) -> Option<f64>,
 ) -> (Vec<f64>, Vec<f64>) {
     let mut out0 = vec![f64::NAN; n_variants];
     let mut out1 = vec![f64::NAN; n_variants];
@@ -2210,6 +2226,37 @@ fn sl01_scan_bitset(
             let total_pairs = ((count as u64) * ((count - 1) as u64) / 2) as f64;
             groups.clear();
             groups.extend_from_slice(&seed);
+            if let Some(val) = eval(i, total_pairs, &mut groups, &mut next_groups) {
+                if allele == 0 {
+                    out0[i] = val;
+                } else {
+                    out1[i] = val;
+                }
+            }
+        }
+    }
+    if !forward {
+        out0.reverse();
+        out1.reverse();
+    }
+    (out0, out1)
+}
+
+/// Scan mean shared-prefix length (`nSL`) over either a single allele subset or all haplotypes.
+fn sl01_scan_bitset(
+    packed: &[u64],
+    words: usize,
+    n_variants: usize,
+    n_haplotypes: usize,
+    forward: bool,
+) -> (Vec<f64>, Vec<f64>) {
+    scan_allele01_bitset(
+        packed,
+        words,
+        n_variants,
+        n_haplotypes,
+        forward,
+        |i, total_pairs, groups, next_groups| {
             // Step 0: all pairs share the core allele (ehh = 1.0)
             let mut sum = 1.0f64;
             for k in 0..i {
@@ -2219,24 +2266,15 @@ fn sl01_scan_bitset(
                     n_variants - 1 - i + 1 + k
                 };
                 let row = &packed[r * words..(r + 1) * words];
-                let pairs = bit_split_once(row, &mut groups, &mut next_groups, words);
+                let pairs = bit_split_once(row, groups, next_groups, words);
                 if pairs == 0 {
                     break;
                 }
                 sum += (pairs as f64) / total_pairs;
             }
-            if allele == 0 {
-                out0[i] = sum;
-            } else {
-                out1[i] = sum;
-            }
-        }
-    }
-    if !forward {
-        out0.reverse();
-        out1.reverse();
-    }
-    (out0, out1)
+            Some(sum)
+        },
+    )
 }
 
 fn sl_scan_bitset(
@@ -2292,80 +2330,32 @@ fn ihh01_scan_bitset(
     forward: bool,
     options: XpehhOptions<'_>,
 ) -> (Vec<f64>, Vec<f64>) {
-    let mut out0 = vec![f64::NAN; n_variants];
-    let mut out1 = vec![f64::NAN; n_variants];
-    let all_mask = all_hap_mask(n_haplotypes, words);
-    let init_cap = n_haplotypes.min(64).saturating_mul(words);
-    let mut groups: Vec<u64> = Vec::with_capacity(init_cap);
-    let mut next_groups: Vec<u64> = Vec::with_capacity(init_cap);
-    let mut seed = vec![0u64; words];
-
-    for i in 0..n_variants {
-        let core_row = if forward { i } else { n_variants - 1 - i };
-        let row0 = &packed[core_row * words..(core_row + 1) * words];
-        for allele in 0..2 {
-            let mut count = 0u32;
-            for j in 0..words {
-                let m = if allele == 0 {
-                    all_mask[j] & !row0[j]
-                } else {
-                    all_mask[j] & row0[j]
-                };
-                seed[j] = m;
-                count += m.count_ones();
-            }
-            if count < 2 {
-                continue;
-            }
-            let total_pairs = ((count as u64) * ((count - 1) as u64) / 2) as f64;
-            groups.clear();
-            groups.extend_from_slice(&seed);
-            let mut prev_ehh = 1.0f64;
-            let mut sum = 0.0f64;
-            let mut reached = false;
-            for k in 0..i {
-                let gap = if forward {
-                    gaps[i - 1 - k]
-                } else {
-                    gaps[n_variants - 1 - i + k]
-                };
-                if gap < 0.0 {
-                    sum = f64::NAN;
-                    reached = true;
-                    break;
-                }
-                let r = if forward {
-                    i - 1 - k
-                } else {
-                    n_variants - 1 - i + 1 + k
-                };
-                let row = &packed[r * words..(r + 1) * words];
-                let cur_ehh = if groups.is_empty() {
-                    0.0
-                } else {
-                    (bit_split_once(row, &mut groups, &mut next_groups, words) as f64) / total_pairs
-                };
-                sum += 0.5 * (prev_ehh + cur_ehh) * gap;
-                prev_ehh = cur_ehh;
-                if cur_ehh < options.min_ehh {
-                    reached = true;
-                    break;
-                }
-            }
-            if reached || options.include_edges {
-                if allele == 0 {
-                    out0[i] = sum;
-                } else {
-                    out1[i] = sum;
-                }
-            }
-        }
-    }
-    if !forward {
-        out0.reverse();
-        out1.reverse();
-    }
-    (out0, out1)
+    scan_allele01_bitset(
+        packed,
+        words,
+        n_variants,
+        n_haplotypes,
+        forward,
+        |i, total_pairs, groups, next_groups| {
+            integrate_ihh_from(
+                i,
+                n_variants,
+                gaps,
+                forward,
+                options.min_ehh,
+                options.include_edges,
+                1.0,
+                |r| {
+                    if groups.is_empty() {
+                        0.0
+                    } else {
+                        let row = &packed[r * words..(r + 1) * words];
+                        (bit_split_once(row, groups, next_groups, words) as f64) / total_pairs
+                    }
+                },
+            )
+        },
+    )
 }
 
 /// Unstandardized integrated haplotype score `ln(iHH1 / iHH0)` for binary phased haplotypes,

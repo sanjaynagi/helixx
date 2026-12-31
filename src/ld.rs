@@ -343,97 +343,31 @@ fn normalize_complete_rows(
     }
 }
 
-#[inline]
-fn pair_corrcoef(a: &[i8], b: &[i8], a_complete: bool, b_complete: bool) -> f64 {
-    // Branchless i32 accumulation over 8-byte chunks for exact NEON/SSE2 vectorization.
+#[inline(always)]
+fn accum_pair_corrcoef<const COMPLETE: bool>(a: &[i8], b: &[i8]) -> (i64, i64, i64, i64, i64, i64) {
     let mut n = 0i64;
-    let mut sx = 0i64;
-    let mut sy = 0i64;
-    let mut sxx = 0i64;
-    let mut syy = 0i64;
-    let mut sxy = 0i64;
-    if a_complete && b_complete {
+    let (mut sx, mut sy, mut sxx, mut syy, mut sxy) = (0i64, 0i64, 0i64, 0i64, 0i64);
+    if COMPLETE {
         n = a.len() as i64;
-        if a.len() <= 16_384 {
-            let (ac, at) = a.as_chunks::<8>();
-            let (bc, bt) = b.as_chunks::<8>();
-            let (mut sxv, mut syv, mut sxxv, mut syyv, mut sxyv) =
-                ([0i32; 8], [0i32; 8], [0i32; 8], [0i32; 8], [0i32; 8]);
-            for (x, y) in ac.iter().zip(bc) {
-                for k in 0..8 {
-                    let xi = i32::from(x[k]);
-                    let yi = i32::from(y[k]);
-                    sxv[k] += xi;
-                    syv[k] += yi;
-                    sxxv[k] += xi * xi;
-                    syyv[k] += yi * yi;
-                    sxyv[k] += xi * yi;
-                }
-            }
-            for k in 0..8 {
-                sx += i64::from(sxv[k]);
-                sy += i64::from(syv[k]);
-                sxx += i64::from(sxxv[k]);
-                syy += i64::from(syyv[k]);
-                sxy += i64::from(sxyv[k]);
-            }
-            for (&x, &y) in at.iter().zip(bt) {
-                let xi = i64::from(x);
-                let yi = i64::from(y);
-                sx += xi;
-                sy += yi;
-                sxx += xi * xi;
-                syy += yi * yi;
-                sxy += xi * yi;
-            }
-        } else {
-            // Batch in chunks of 16,384 to prevent i32 overflow even on polyploid values up to 127.
-            for (a_blk, b_blk) in a.chunks(16_384).zip(b.chunks(16_384)) {
-                let (ac, at) = a_blk.as_chunks::<8>();
-                let (bc, bt) = b_blk.as_chunks::<8>();
-                let (mut sxv, mut syv, mut sxxv, mut syyv, mut sxyv) =
-                    ([0i32; 8], [0i32; 8], [0i32; 8], [0i32; 8], [0i32; 8]);
-                for (x, y) in ac.iter().zip(bc) {
-                    for k in 0..8 {
-                        let xi = i32::from(x[k]);
-                        let yi = i32::from(y[k]);
-                        sxv[k] += xi;
-                        syv[k] += yi;
-                        sxxv[k] += xi * xi;
-                        syyv[k] += yi * yi;
-                        sxyv[k] += xi * yi;
-                    }
-                }
-                for k in 0..8 {
-                    sx += i64::from(sxv[k]);
-                    sy += i64::from(syv[k]);
-                    sxx += i64::from(sxxv[k]);
-                    syy += i64::from(syyv[k]);
-                    sxy += i64::from(sxyv[k]);
-                }
-                for (&x, &y) in at.iter().zip(bt) {
-                    let xi = i64::from(x);
-                    let yi = i64::from(y);
-                    sx += xi;
-                    sy += yi;
-                    sxx += xi * xi;
-                    syy += yi * yi;
-                    sxy += xi * yi;
-                }
-            }
-        }
-    } else if a.len() <= 16_384 {
-        let (ac, at) = a.as_chunks::<8>();
-        let (bc, bt) = b.as_chunks::<8>();
+    }
+    // Batch in chunks of 16,384 to prevent i32 overflow even on polyploid values up to 127.
+    for (a_blk, b_blk) in a.chunks(16_384).zip(b.chunks(16_384)) {
+        let (ac, at) = a_blk.as_chunks::<8>();
+        let (bc, bt) = b_blk.as_chunks::<8>();
         let (mut nv, mut sxv, mut syv, mut sxxv, mut syyv, mut sxyv) = (
             [0i32; 8], [0i32; 8], [0i32; 8], [0i32; 8], [0i32; 8], [0i32; 8],
         );
         for (x, y) in ac.iter().zip(bc) {
             for k in 0..8 {
-                let ok = i32::from((x[k] | y[k]) >= 0);
-                let xi = i32::from(x[k]) * ok;
-                let yi = i32::from(y[k]) * ok;
-                nv[k] += ok;
+                let (ok, xi, yi) = if COMPLETE {
+                    (1, i32::from(x[k]), i32::from(y[k]))
+                } else {
+                    let ok = i32::from((x[k] | y[k]) >= 0);
+                    (ok, i32::from(x[k]) * ok, i32::from(y[k]) * ok)
+                };
+                if !COMPLETE {
+                    nv[k] += ok;
+                }
                 sxv[k] += xi;
                 syv[k] += yi;
                 sxxv[k] += xi * xi;
@@ -442,7 +376,9 @@ fn pair_corrcoef(a: &[i8], b: &[i8], a_complete: bool, b_complete: bool) -> f64 
             }
         }
         for k in 0..8 {
-            n += i64::from(nv[k]);
+            if !COMPLETE {
+                n += i64::from(nv[k]);
+            }
             sx += i64::from(sxv[k]);
             sy += i64::from(syv[k]);
             sxx += i64::from(sxxv[k]);
@@ -450,10 +386,12 @@ fn pair_corrcoef(a: &[i8], b: &[i8], a_complete: bool, b_complete: bool) -> f64 
             sxy += i64::from(sxyv[k]);
         }
         for (&x, &y) in at.iter().zip(bt) {
-            if x >= 0 && y >= 0 {
+            if COMPLETE || (x >= 0 && y >= 0) {
                 let xi = i64::from(x);
                 let yi = i64::from(y);
-                n += 1;
+                if !COMPLETE {
+                    n += 1;
+                }
                 sx += xi;
                 sy += yi;
                 sxx += xi * xi;
@@ -461,61 +399,18 @@ fn pair_corrcoef(a: &[i8], b: &[i8], a_complete: bool, b_complete: bool) -> f64 
                 sxy += xi * yi;
             }
         }
+    }
+    (n, sx, sy, sxx, syy, sxy)
+}
+
+#[inline]
+fn pair_corrcoef(a: &[i8], b: &[i8], a_complete: bool, b_complete: bool) -> f64 {
+    let (n, sx, sy, sxx, syy, sxy) = if a_complete && b_complete {
+        accum_pair_corrcoef::<true>(a, b)
     } else {
-        for (a_blk, b_blk) in a.chunks(16_384).zip(b.chunks(16_384)) {
-            let (ac, at) = a_blk.as_chunks::<8>();
-            let (bc, bt) = b_blk.as_chunks::<8>();
-            let mut nv = [0i32; 8];
-            let mut sxv = [0i32; 8];
-            let mut syv = [0i32; 8];
-            let mut sxxv = [0i32; 8];
-            let mut syyv = [0i32; 8];
-            let mut sxyv = [0i32; 8];
-            for (x, y) in ac.iter().zip(bc) {
-                for k in 0..8 {
-                    let ok = i32::from((x[k] | y[k]) >= 0);
-                    let xi = i32::from(x[k]) * ok;
-                    let yi = i32::from(y[k]) * ok;
-                    nv[k] += ok;
-                    sxv[k] += xi;
-                    syv[k] += yi;
-                    sxxv[k] += xi * xi;
-                    syyv[k] += yi * yi;
-                    sxyv[k] += xi * yi;
-                }
-            }
-            for k in 0..8 {
-                n += i64::from(nv[k]);
-                sx += i64::from(sxv[k]);
-                sy += i64::from(syv[k]);
-                sxx += i64::from(sxxv[k]);
-                syy += i64::from(syyv[k]);
-                sxy += i64::from(sxyv[k]);
-            }
-            for (&x, &y) in at.iter().zip(bt) {
-                if x >= 0 && y >= 0 {
-                    let xi = i64::from(x);
-                    let yi = i64::from(y);
-                    n += 1;
-                    sx += xi;
-                    sy += yi;
-                    sxx += xi * xi;
-                    syy += yi * yi;
-                    sxy += xi * yi;
-                }
-            }
-        }
-    }
-    if n < 2 {
-        return f64::NAN;
-    }
-    let cov = (i128::from(n) * i128::from(sxy) - i128::from(sx) * i128::from(sy)) as f64;
-    let vx = (i128::from(n) * i128::from(sxx) - i128::from(sx) * i128::from(sx)) as f64;
-    let vy = (i128::from(n) * i128::from(syy) - i128::from(sy) * i128::from(sy)) as f64;
-    if vx <= 0.0 || vy <= 0.0 {
-        return f64::NAN;
-    }
-    (cov / (vx * vy).sqrt()).clamp(-1.0, 1.0)
+        accum_pair_corrcoef::<false>(a, b)
+    };
+    finalize_r(n, sx, sy, sxx, syy, sxy)
 }
 
 /// SoA 64-sample bitboard per variant row (`h12: [het, hom2]` separated from `valid`)

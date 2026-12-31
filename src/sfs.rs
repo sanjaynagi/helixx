@@ -202,15 +202,10 @@ pub fn watterson_theta(
 }
 
 #[inline]
-fn tajima_from_sums(seg: u64, pi_sum: f64, n: u64, min_sites: usize) -> f64 {
-    if (seg as usize) < min_sites || n < 2 {
-        return f64::NAN;
-    }
-    let (a1, a2) = harmonic_sums(n);
+fn tajima_from_harmonics(seg: u64, pi_sum: f64, n: u64, a1: f64, a2: f64) -> f64 {
     let nf = n as f64;
     let sf = seg as f64;
-    let theta_w = sf / a1;
-    let d = pi_sum - theta_w;
+    let d = pi_sum - sf / a1;
     let b1 = (nf + 1.0) / (3.0 * (nf - 1.0));
     let b2 = 2.0 * (nf * nf + nf + 3.0) / (9.0 * nf * (nf - 1.0));
     let c1 = b1 - (1.0 / a1);
@@ -219,6 +214,15 @@ fn tajima_from_sums(seg: u64, pi_sum: f64, n: u64, min_sites: usize) -> f64 {
     let e2 = c2 / (a1 * a1 + a2);
     let denom = (e1 * sf + e2 * sf * (sf - 1.0)).sqrt();
     if denom == 0.0 { f64::NAN } else { d / denom }
+}
+
+#[inline]
+fn tajima_from_sums(seg: u64, pi_sum: f64, n: u64, min_sites: usize) -> f64 {
+    if (seg as usize) < min_sites || n < 2 {
+        return f64::NAN;
+    }
+    let (a1, a2) = harmonic_sums(n);
+    tajima_from_harmonics(seg, pi_sum, n, a1, a2)
 }
 
 /// Tajima's D over a slice of per-site allele counts (matching `scikit-allel.tajima_d`).
@@ -282,17 +286,7 @@ pub fn windowed_tajima_d(
             out.push(f64::NAN);
         } else {
             let (a1, a2) = *cache.entry(max_n).or_insert_with(|| harmonic_sums(max_n));
-            let nf = max_n as f64;
-            let sf = seg as f64;
-            let d = pi_sum - sf / a1;
-            let b1 = (nf + 1.0) / (3.0 * (nf - 1.0));
-            let b2 = 2.0 * (nf * nf + nf + 3.0) / (9.0 * nf * (nf - 1.0));
-            let c1 = b1 - (1.0 / a1);
-            let c2 = b2 - ((nf + 2.0) / (a1 * nf)) + (a2 / (a1 * a1));
-            let e1 = c1 / a1;
-            let e2 = c2 / (a1 * a1 + a2);
-            let denom = (e1 * sf + e2 * sf * (sf - 1.0)).sqrt();
-            out.push(if denom == 0.0 { f64::NAN } else { d / denom });
+            out.push(tajima_from_harmonics(seg, pi_sum, max_n, a1, a2));
         }
         start += step;
     }

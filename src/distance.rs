@@ -1217,71 +1217,54 @@ pub fn grm(
 /// # Safety
 /// Caller must verify `is_x86_feature_detected!("popcnt")`.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "popcnt")]
-unsafe fn king_complete_soa_popcnt(
+#[inline(always)]
+fn king_complete_soa_scalar_k<const K: usize>(
     a0: &[u64],
     a1: &[u64],
     a2: &[u64],
-    b0: &[u64],
-    b1: &[u64],
-    b2: &[u64],
-) -> (u64, u64) {
-    let mut hb = 0u64;
-    let mut oh = 0u64;
+    b0: [&[u64]; K],
+    b1: [&[u64]; K],
+    b2: [&[u64]; K],
+) -> [(u64, u64); K] {
+    let mut hb = [0u64; K];
+    let mut oh = [0u64; K];
     for w in 0..a0.len() {
-        hb += (a1[w] & b1[w]).count_ones() as u64;
-        oh += ((a0[w] & b2[w]) | (a2[w] & b0[w])).count_ones() as u64;
-    }
-    (hb, oh)
-}
-
-/// 1×4 register-tiled hardware `POPCNT` fast path for complete KING pairs on `x86_64`.
-///
-/// # Safety
-/// Caller must verify `is_x86_feature_detected!("popcnt")`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "popcnt")]
-unsafe fn king_complete_soa_popcnt_4(
-    a0: &[u64],
-    a1: &[u64],
-    a2: &[u64],
-    b0: [&[u64]; 4],
-    b1: [&[u64]; 4],
-    b2: [&[u64]; 4],
-) -> [(u64, u64); 4] {
-    let mut hb = [0u64; 4];
-    let mut oh = [0u64; 4];
-    for w in 0..a0.len() {
-        let h0i = a0[w];
-        let h1i = a1[w];
-        let h2i = a2[w];
-        for k in 0..4 {
+        let (h0i, h1i, h2i) = (a0[w], a1[w], a2[w]);
+        for k in 0..K {
             hb[k] += (h1i & b1[k][w]).count_ones() as u64;
             oh[k] += ((h0i & b2[k][w]) | (h2i & b0[k][w])).count_ones() as u64;
         }
     }
-    [
-        (hb[0], oh[0]),
-        (hb[1], oh[1]),
-        (hb[2], oh[2]),
-        (hb[3], oh[3]),
-    ]
+    core::array::from_fn(|k| (hb[k], oh[k]))
 }
 
-/// AVX2 4-bit LUT popcnt (Muła's algorithm) for a single complete pair on `x86_64`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "popcnt")]
+unsafe fn king_complete_soa_popcnt_k<const K: usize>(
+    a0: &[u64],
+    a1: &[u64],
+    a2: &[u64],
+    b0: [&[u64]; K],
+    b1: [&[u64]; K],
+    b2: [&[u64]; K],
+) -> [(u64, u64); K] {
+    king_complete_soa_scalar_k(a0, a1, a2, b0, b1, b2)
+}
+
+/// 1×K register-tiled AVX2 4-bit LUT popcnt (Muła's algorithm) for complete KING pairs on `x86_64`.
 ///
 /// # Safety
 /// Caller must verify `avx2` and `popcnt` support; all slices must have equal length.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "popcnt")]
-unsafe fn king_complete_soa_avx2(
+unsafe fn king_complete_soa_avx2_k<const K: usize>(
     a0: &[u64],
     a1: &[u64],
     a2: &[u64],
-    b0: &[u64],
-    b1: &[u64],
-    b2: &[u64],
-) -> (u64, u64) {
+    b0: [&[u64]; K],
+    b1: [&[u64]; K],
+    b2: [&[u64]; K],
+) -> [(u64, u64); K] {
     use std::arch::x86_64::*;
     let lookup = _mm256_setr_epi8(
         0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3,
@@ -1290,100 +1273,20 @@ unsafe fn king_complete_soa_avx2(
     let low_mask = _mm256_set1_epi8(0x0f);
     let zero = _mm256_setzero_si256();
     let n = a0.len();
-    let mut hb_tot = 0u64;
-    let mut oh_tot = 0u64;
+    let mut hb_tot = [0u64; K];
+    let mut oh_tot = [0u64; K];
     let mut w = 0usize;
     while w + 4 <= n {
-        let mut hb_acc = _mm256_setzero_si256();
-        let mut oh_acc = _mm256_setzero_si256();
-        let mut hb_bytes = _mm256_setzero_si256();
-        let mut oh_bytes = _mm256_setzero_si256();
+        let mut hb_b = [_mm256_setzero_si256(); K];
+        let mut oh_b = [_mm256_setzero_si256(); K];
         let mut iters = 0usize;
         while w + 4 <= n && iters < 31 {
-            // SAFETY: bounds checked by `w + 4 <= n`; unaligned load accepts any alignment.
+            // SAFETY: bounds checked by `w + 4 <= n`; `iters < 31` bounds each u8 lane to `248 <= 255`.
             unsafe {
                 let h0i = _mm256_loadu_si256(a0.as_ptr().add(w) as *const __m256i);
                 let h1i = _mm256_loadu_si256(a1.as_ptr().add(w) as *const __m256i);
                 let h2i = _mm256_loadu_si256(a2.as_ptr().add(w) as *const __m256i);
-                let h0j = _mm256_loadu_si256(b0.as_ptr().add(w) as *const __m256i);
-                let h1j = _mm256_loadu_si256(b1.as_ptr().add(w) as *const __m256i);
-                let h2j = _mm256_loadu_si256(b2.as_ptr().add(w) as *const __m256i);
-                let v_hb = _mm256_and_si256(h1i, h1j);
-                let v_oh = _mm256_or_si256(_mm256_and_si256(h0i, h2j), _mm256_and_si256(h2i, h0j));
-                let hb_lo = _mm256_shuffle_epi8(lookup, _mm256_and_si256(v_hb, low_mask));
-                let hb_hi = _mm256_shuffle_epi8(
-                    lookup,
-                    _mm256_and_si256(_mm256_srli_epi16(v_hb, 4), low_mask),
-                );
-                let oh_lo = _mm256_shuffle_epi8(lookup, _mm256_and_si256(v_oh, low_mask));
-                let oh_hi = _mm256_shuffle_epi8(
-                    lookup,
-                    _mm256_and_si256(_mm256_srli_epi16(v_oh, 4), low_mask),
-                );
-                hb_bytes = _mm256_add_epi8(hb_bytes, _mm256_add_epi8(hb_lo, hb_hi));
-                oh_bytes = _mm256_add_epi8(oh_bytes, _mm256_add_epi8(oh_lo, oh_hi));
-            }
-            w += 4;
-            iters += 1;
-        }
-        hb_acc = _mm256_add_epi64(hb_acc, _mm256_sad_epu8(hb_bytes, zero));
-        oh_acc = _mm256_add_epi64(oh_acc, _mm256_sad_epu8(oh_bytes, zero));
-        let mut hb_lane = [0i64; 4];
-        let mut oh_lane = [0i64; 4];
-        // SAFETY: `hb_lane` and `oh_lane` each hold 32 bytes; unaligned store accepts any alignment.
-        unsafe {
-            _mm256_storeu_si256(hb_lane.as_mut_ptr() as *mut __m256i, hb_acc);
-            _mm256_storeu_si256(oh_lane.as_mut_ptr() as *mut __m256i, oh_acc);
-        }
-        hb_tot += hb_lane.iter().map(|&x| x as u64).sum::<u64>();
-        oh_tot += oh_lane.iter().map(|&x| x as u64).sum::<u64>();
-    }
-    while w < n {
-        hb_tot += (a1[w] & b1[w]).count_ones() as u64;
-        oh_tot += ((a0[w] & b2[w]) | (a2[w] & b0[w])).count_ones() as u64;
-        w += 1;
-    }
-    (hb_tot, oh_tot)
-}
-
-/// 1×4 register-tiled AVX2 4-bit LUT popcnt for complete KING pairs on `x86_64`.
-/// Loads sample `i`'s 256-bit vectors once per 4 `j` samples.
-///
-/// # Safety
-/// Caller must verify `avx2` and `popcnt` support; all slices must have equal length.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "popcnt")]
-unsafe fn king_complete_soa_avx2_4(
-    a0: &[u64],
-    a1: &[u64],
-    a2: &[u64],
-    b0: [&[u64]; 4],
-    b1: [&[u64]; 4],
-    b2: [&[u64]; 4],
-) -> [(u64, u64); 4] {
-    use std::arch::x86_64::*;
-    let lookup = _mm256_setr_epi8(
-        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3,
-        3, 4,
-    );
-    let low_mask = _mm256_set1_epi8(0x0f);
-    let zero = _mm256_setzero_si256();
-    let n = a0.len();
-    let mut hb_tot = [0u64; 4];
-    let mut oh_tot = [0u64; 4];
-    let mut w = 0usize;
-    while w + 4 <= n {
-        let mut hb_b = [_mm256_setzero_si256(); 4];
-        let mut oh_b = [_mm256_setzero_si256(); 4];
-        let mut iters = 0usize;
-        while w + 4 <= n && iters < 31 {
-            // SAFETY: bounds checked by `w + 4 <= n`; unaligned loads accept any alignment.
-            // `iters < 31` bounds each u8 lane to `31 * 8 = 248 <= u8::MAX`.
-            unsafe {
-                let h0i = _mm256_loadu_si256(a0.as_ptr().add(w) as *const __m256i);
-                let h1i = _mm256_loadu_si256(a1.as_ptr().add(w) as *const __m256i);
-                let h2i = _mm256_loadu_si256(a2.as_ptr().add(w) as *const __m256i);
-                for k in 0..4 {
+                for k in 0..K {
                     let h0j = _mm256_loadu_si256(b0[k].as_ptr().add(w) as *const __m256i);
                     let h1j = _mm256_loadu_si256(b1[k].as_ptr().add(w) as *const __m256i);
                     let h2j = _mm256_loadu_si256(b2[k].as_ptr().add(w) as *const __m256i);
@@ -1407,7 +1310,7 @@ unsafe fn king_complete_soa_avx2_4(
             w += 4;
             iters += 1;
         }
-        for k in 0..4 {
+        for k in 0..K {
             let mut hb_lane = [0i64; 4];
             let mut oh_lane = [0i64; 4];
             // SAFETY: `hb_lane` and `oh_lane` each hold 32 bytes; unaligned store accepts any alignment.
@@ -1426,107 +1329,46 @@ unsafe fn king_complete_soa_avx2_4(
         }
     }
     while w < n {
-        let h0i = a0[w];
-        let h1i = a1[w];
-        let h2i = a2[w];
-        for k in 0..4 {
+        let (h0i, h1i, h2i) = (a0[w], a1[w], a2[w]);
+        for k in 0..K {
             hb_tot[k] += (h1i & b1[k][w]).count_ones() as u64;
             oh_tot[k] += ((h0i & b2[k][w]) | (h2i & b0[k][w])).count_ones() as u64;
         }
         w += 1;
     }
-    [
-        (hb_tot[0], oh_tot[0]),
-        (hb_tot[1], oh_tot[1]),
-        (hb_tot[2], oh_tot[2]),
-        (hb_tot[3], oh_tot[3]),
-    ]
+    core::array::from_fn(|k| (hb_tot[k], oh_tot[k]))
 }
 
-/// NEON `vcntq_u8` popcnt for a single complete pair on `aarch64`.
+/// 1×K register-tiled NEON `vcntq_u8` popcnt for complete KING pairs on `aarch64`.
 ///
 /// # Safety
 /// Requires NEON support (always available on `aarch64`); all slices must have equal length.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn king_complete_soa_neon(
+unsafe fn king_complete_soa_neon_k<const K: usize>(
     a0: &[u64],
     a1: &[u64],
     a2: &[u64],
-    b0: &[u64],
-    b1: &[u64],
-    b2: &[u64],
-) -> (u64, u64) {
+    b0: [&[u64]; K],
+    b1: [&[u64]; K],
+    b2: [&[u64]; K],
+) -> [(u64, u64); K] {
     use std::arch::aarch64::*;
     let n = a0.len();
-    let mut hb_tot = 0u64;
-    let mut oh_tot = 0u64;
+    let mut hb_tot = [0u64; K];
+    let mut oh_tot = [0u64; K];
     let mut w = 0usize;
     while w + 2 <= n {
-        let mut hb_acc = vdupq_n_u16(0);
-        let mut oh_acc = vdupq_n_u16(0);
+        let mut hb_acc = [vdupq_n_u16(0); K];
+        let mut oh_acc = [vdupq_n_u16(0); K];
         let mut iters = 0usize;
         while w + 2 <= n && iters < 255 {
-            // SAFETY: bounds checked by `w + 2 <= n`; NEON enabled. `iters < 255` bounds each
-            // u16 lane to `255 * 16 = 4080 <= u16::MAX`.
+            // SAFETY: bounds checked by `w + 2 <= n`; `iters < 255` bounds each u16 lane to `4080 <= u16::MAX`.
             unsafe {
                 let h0i = vld1q_u64(a0.as_ptr().add(w));
                 let h1i = vld1q_u64(a1.as_ptr().add(w));
                 let h2i = vld1q_u64(a2.as_ptr().add(w));
-                let h0j = vld1q_u64(b0.as_ptr().add(w));
-                let h1j = vld1q_u64(b1.as_ptr().add(w));
-                let h2j = vld1q_u64(b2.as_ptr().add(w));
-                let v_hb = vreinterpretq_u8_u64(vandq_u64(h1i, h1j));
-                let v_oh =
-                    vreinterpretq_u8_u64(vorrq_u64(vandq_u64(h0i, h2j), vandq_u64(h2i, h0j)));
-                hb_acc = vpadalq_u8(hb_acc, vcntq_u8(v_hb));
-                oh_acc = vpadalq_u8(oh_acc, vcntq_u8(v_oh));
-            }
-            w += 2;
-            iters += 1;
-        }
-        hb_tot += vaddlvq_u16(hb_acc) as u64;
-        oh_tot += vaddlvq_u16(oh_acc) as u64;
-    }
-    while w < n {
-        hb_tot += (a1[w] & b1[w]).count_ones() as u64;
-        oh_tot += ((a0[w] & b2[w]) | (a2[w] & b0[w])).count_ones() as u64;
-        w += 1;
-    }
-    (hb_tot, oh_tot)
-}
-
-/// 1×4 register-tiled NEON `vcntq_u8` popcnt for complete KING pairs on `aarch64`.
-///
-/// # Safety
-/// Requires NEON support (always available on `aarch64`); all slices must have equal length.
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn king_complete_soa_neon_4(
-    a0: &[u64],
-    a1: &[u64],
-    a2: &[u64],
-    b0: [&[u64]; 4],
-    b1: [&[u64]; 4],
-    b2: [&[u64]; 4],
-) -> [(u64, u64); 4] {
-    use std::arch::aarch64::*;
-    let n = a0.len();
-    let mut hb_tot = [0u64; 4];
-    let mut oh_tot = [0u64; 4];
-    let mut w = 0usize;
-    while w + 2 <= n {
-        let mut hb_acc = [vdupq_n_u16(0); 4];
-        let mut oh_acc = [vdupq_n_u16(0); 4];
-        let mut iters = 0usize;
-        while w + 2 <= n && iters < 255 {
-            // SAFETY: bounds checked by `w + 2 <= n`; NEON enabled. `iters < 255` bounds each
-            // u16 lane to `255 * 16 = 4080 <= u16::MAX`.
-            unsafe {
-                let h0i = vld1q_u64(a0.as_ptr().add(w));
-                let h1i = vld1q_u64(a1.as_ptr().add(w));
-                let h2i = vld1q_u64(a2.as_ptr().add(w));
-                for k in 0..4 {
+                for k in 0..K {
                     let h0j = vld1q_u64(b0[k].as_ptr().add(w));
                     let h1j = vld1q_u64(b1[k].as_ptr().add(w));
                     let h2j = vld1q_u64(b2[k].as_ptr().add(w));
@@ -1540,72 +1382,23 @@ unsafe fn king_complete_soa_neon_4(
             w += 2;
             iters += 1;
         }
-        for k in 0..4 {
+        for k in 0..K {
             hb_tot[k] += vaddlvq_u16(hb_acc[k]) as u64;
             oh_tot[k] += vaddlvq_u16(oh_acc[k]) as u64;
         }
     }
     while w < n {
-        let h0i = a0[w];
-        let h1i = a1[w];
-        let h2i = a2[w];
-        for k in 0..4 {
+        let (h0i, h1i, h2i) = (a0[w], a1[w], a2[w]);
+        for k in 0..K {
             hb_tot[k] += (h1i & b1[k][w]).count_ones() as u64;
             oh_tot[k] += ((h0i & b2[k][w]) | (h2i & b0[k][w])).count_ones() as u64;
         }
         w += 1;
     }
-    [
-        (hb_tot[0], oh_tot[0]),
-        (hb_tot[1], oh_tot[1]),
-        (hb_tot[2], oh_tot[2]),
-        (hb_tot[3], oh_tot[3]),
-    ]
+    core::array::from_fn(|k| (hb_tot[k], oh_tot[k]))
 }
 
-/// # Safety
-/// Caller must verify `is_x86_feature_detected!("popcnt")`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "popcnt")]
-unsafe fn king_missing_soa_popcnt(
-    a0: &[u64],
-    a1: &[u64],
-    a2: &[u64],
-    b0: &[u64],
-    b1: &[u64],
-    b2: &[u64],
-) -> (u64, u64, u64, u64) {
-    let (mut hi, mut hj, mut hb, mut oh) = (0u64, 0u64, 0u64, 0u64);
-    for w in 0..a0.len() {
-        let both = (a0[w] | a1[w] | a2[w]) & (b0[w] | b1[w] | b2[w]);
-        hi += (a1[w] & both).count_ones() as u64;
-        hj += (b1[w] & both).count_ones() as u64;
-        hb += (a1[w] & b1[w]).count_ones() as u64;
-        oh += ((a0[w] & b2[w]) | (a2[w] & b0[w])).count_ones() as u64;
-    }
-    (hi, hj, hb, oh)
-}
-
-#[cfg(not(target_arch = "aarch64"))]
-#[inline]
-fn king_complete_soa_scalar(
-    a0: &[u64],
-    a1: &[u64],
-    a2: &[u64],
-    b0: &[u64],
-    b1: &[u64],
-    b2: &[u64],
-) -> (u64, u64) {
-    let mut hb = 0u64;
-    let mut oh = 0u64;
-    for w in 0..a0.len() {
-        hb += (a1[w] & b1[w]).count_ones() as u64;
-        oh += ((a0[w] & b2[w]) | (a2[w] & b0[w])).count_ones() as u64;
-    }
-    (hb, oh)
-}
-
-#[inline]
+#[inline(always)]
 fn king_missing_soa_scalar(
     a0: &[u64],
     a1: &[u64],
@@ -1623,6 +1416,21 @@ fn king_missing_soa_scalar(
         oh += ((a0[w] & b2[w]) | (a2[w] & b0[w])).count_ones() as u64;
     }
     (hi, hj, hb, oh)
+}
+
+/// # Safety
+/// Caller must verify `is_x86_feature_detected!("popcnt")`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "popcnt")]
+unsafe fn king_missing_soa_popcnt(
+    a0: &[u64],
+    a1: &[u64],
+    a2: &[u64],
+    b0: &[u64],
+    b1: &[u64],
+    b2: &[u64],
+) -> (u64, u64, u64, u64) {
+    king_missing_soa_scalar(a0, a1, a2, b0, b1, b2)
 }
 
 /// Bit-parallel KING-robust kinship coefficient (Manichaikul et al. 2010, Eq. 9):
@@ -1675,6 +1483,7 @@ pub fn king_kinship(dosages: &[i8], n_variants: usize, n_samples: usize) -> Resu
         *comp = all_ok;
         *hc_out = hc;
     };
+    let mut ran_par = false;
     #[cfg(feature = "parallel")]
     if n_samples >= 32 {
         use rayon::prelude::*;
@@ -1687,7 +1496,9 @@ pub fn king_kinship(dosages: &[i8], n_variants: usize, n_samples: usize) -> Resu
             .for_each(|(s, ((((p0, p1), p2), comp), hc))| {
                 split_one(s, p0, p1, p2, comp, hc);
             });
-    } else {
+        ran_par = true;
+    }
+    if !ran_par {
         for s in 0..n_samples {
             let off = s * nb;
             split_one(
@@ -1699,18 +1510,6 @@ pub fn king_kinship(dosages: &[i8], n_variants: usize, n_samples: usize) -> Resu
                 &mut het_counts[s],
             );
         }
-    }
-    #[cfg(not(feature = "parallel"))]
-    for s in 0..n_samples {
-        let off = s * nb;
-        split_one(
-            s,
-            &mut hom0[off..off + nb],
-            &mut het[off..off + nb],
-            &mut hom2[off..off + nb],
-            &mut complete[s],
-            &mut het_counts[s],
-        );
     }
     drop(cohort);
 
@@ -1741,20 +1540,20 @@ pub fn king_kinship(dosages: &[i8], n_variants: usize, n_samples: usize) -> Resu
             let b2 = &hom2[jj * nb..(jj + 1) * nb];
             let (hi, hj, hb, oh) = if ci && complete[jj] {
                 #[cfg(target_arch = "x86_64")]
-                let (hb, oh) = if use_avx2 {
+                let [(hb, oh)] = if use_avx2 {
                     // SAFETY: runtime-verified `avx2` + `popcnt` above.
-                    unsafe { king_complete_soa_avx2(a0, a1, a2, b0, b1, b2) }
+                    unsafe { king_complete_soa_avx2_k(a0, a1, a2, [b0], [b1], [b2]) }
                 } else if use_popcnt {
                     // SAFETY: runtime-verified `popcnt` above.
-                    unsafe { king_complete_soa_popcnt(a0, a1, a2, b0, b1, b2) }
+                    unsafe { king_complete_soa_popcnt_k(a0, a1, a2, [b0], [b1], [b2]) }
                 } else {
-                    king_complete_soa_scalar(a0, a1, a2, b0, b1, b2)
+                    king_complete_soa_scalar_k(a0, a1, a2, [b0], [b1], [b2])
                 };
                 #[cfg(target_arch = "aarch64")]
                 // SAFETY: NEON is always available on `aarch64`.
-                let (hb, oh) = unsafe { king_complete_soa_neon(a0, a1, a2, b0, b1, b2) };
+                let [(hb, oh)] = unsafe { king_complete_soa_neon_k(a0, a1, a2, [b0], [b1], [b2]) };
                 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-                let (hb, oh) = king_complete_soa_scalar(a0, a1, a2, b0, b1, b2);
+                let [(hb, oh)] = king_complete_soa_scalar_k(a0, a1, a2, [b0], [b1], [b2]);
                 (hi_i, het_counts[jj], hb, oh)
             } else {
                 #[cfg(target_arch = "x86_64")]
@@ -1774,51 +1573,27 @@ pub fn king_kinship(dosages: &[i8], n_variants: usize, n_samples: usize) -> Resu
         let mut j = i + 1;
         while j + 4 <= n_samples {
             if ci && complete[j] && complete[j + 1] && complete[j + 2] && complete[j + 3] {
-                let b0 = [
-                    &hom0[j * nb..(j + 1) * nb],
-                    &hom0[(j + 1) * nb..(j + 2) * nb],
-                    &hom0[(j + 2) * nb..(j + 3) * nb],
-                    &hom0[(j + 3) * nb..(j + 4) * nb],
-                ];
-                let b1 = [
-                    &het[j * nb..(j + 1) * nb],
-                    &het[(j + 1) * nb..(j + 2) * nb],
-                    &het[(j + 2) * nb..(j + 3) * nb],
-                    &het[(j + 3) * nb..(j + 4) * nb],
-                ];
-                let b2 = [
-                    &hom2[j * nb..(j + 1) * nb],
-                    &hom2[(j + 1) * nb..(j + 2) * nb],
-                    &hom2[(j + 2) * nb..(j + 3) * nb],
-                    &hom2[(j + 3) * nb..(j + 4) * nb],
-                ];
+                let b0: [&[u64]; 4] =
+                    core::array::from_fn(|k| &hom0[(j + k) * nb..(j + k + 1) * nb]);
+                let b1: [&[u64]; 4] =
+                    core::array::from_fn(|k| &het[(j + k) * nb..(j + k + 1) * nb]);
+                let b2: [&[u64]; 4] =
+                    core::array::from_fn(|k| &hom2[(j + k) * nb..(j + k + 1) * nb]);
                 #[cfg(target_arch = "x86_64")]
                 let res = if use_avx2 {
                     // SAFETY: runtime-verified `avx2` + `popcnt` above.
-                    unsafe { king_complete_soa_avx2_4(a0, a1, a2, b0, b1, b2) }
+                    unsafe { king_complete_soa_avx2_k(a0, a1, a2, b0, b1, b2) }
                 } else if use_popcnt {
                     // SAFETY: runtime-verified `popcnt` above.
-                    unsafe { king_complete_soa_popcnt_4(a0, a1, a2, b0, b1, b2) }
+                    unsafe { king_complete_soa_popcnt_k(a0, a1, a2, b0, b1, b2) }
                 } else {
-                    [
-                        king_complete_soa_scalar(a0, a1, a2, b0[0], b1[0], b2[0]),
-                        king_complete_soa_scalar(a0, a1, a2, b0[1], b1[1], b2[1]),
-                        king_complete_soa_scalar(a0, a1, a2, b0[2], b1[2], b2[2]),
-                        king_complete_soa_scalar(a0, a1, a2, b0[3], b1[3], b2[3]),
-                    ]
+                    king_complete_soa_scalar_k(a0, a1, a2, b0, b1, b2)
                 };
                 #[cfg(target_arch = "aarch64")]
-                let res = {
-                    // SAFETY: NEON is always available on `aarch64`.
-                    unsafe { king_complete_soa_neon_4(a0, a1, a2, b0, b1, b2) }
-                };
+                // SAFETY: NEON is always available on `aarch64`.
+                let res = unsafe { king_complete_soa_neon_k(a0, a1, a2, b0, b1, b2) };
                 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-                let res = [
-                    king_complete_soa_scalar(a0, a1, a2, b0[0], b1[0], b2[0]),
-                    king_complete_soa_scalar(a0, a1, a2, b0[1], b1[1], b2[1]),
-                    king_complete_soa_scalar(a0, a1, a2, b0[2], b1[2], b2[2]),
-                    king_complete_soa_scalar(a0, a1, a2, b0[3], b1[3], b2[3]),
-                ];
+                let res = king_complete_soa_scalar_k(a0, a1, a2, b0, b1, b2);
                 for (k, (hb, oh)) in res.into_iter().enumerate() {
                     row.push(finalize(hi_i, het_counts[j + k], hb, oh));
                 }

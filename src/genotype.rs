@@ -1137,218 +1137,125 @@ fn weir_cockerham_fst_flat(
 
         if use_dense {
             let block_stride = stride * 16;
-            let eval_dense = |block: &[i8],
-                              a_blk: &mut [f64],
-                              b_blk: &mut [f64],
-                              c_blk: &mut [f64],
-                              codes: &mut [u8],
-                              pop_tots: &mut [[[u16; 16]; 4]],
-                              ac: &mut [u64],
-                              an: &mut [u64],
-                              n_pop: &mut [f64]| {
-                let lanes = block.len() / stride;
-                // Missing lanes reuse the last real row; their results are never written out.
-                let rows: [&[i8]; 16] = core::array::from_fn(|l| {
-                    let base = l.min(lanes - 1) * stride;
-                    &block[base + 2 * lo..base + 2 * hi]
-                });
-                fst_counts::fill_codes(&rows, lo, span, codes);
-                for p in 0..r {
-                    let m = &members[bounds[p]..bounds[p + 1]];
-                    pop_tots[p] = fst_counts::dense_block_pop(codes, m);
-                }
-                for l in 0..lanes {
-                    let mut tot0 = 0u64;
-                    let mut tot1 = 0u64;
-                    let mut het0 = 0u64;
-                    let mut het1 = 0u64;
+            let eval_dense =
+                |block: &[i8], a_blk: &mut [f64], b_blk: &mut [f64], c_blk: &mut [f64]| {
+                    let mut codes = vec![0u8; 16 * n_samples];
+                    let mut pop_tots = vec![[[0u16; 16]; 4]; r];
+                    let mut ac = vec![0u64; r * 2];
+                    let mut an = vec![0u64; r];
+                    let mut n_pop = vec![0.0f64; r];
+                    let lanes = block.len() / stride;
+                    let rows: [&[i8]; 16] = core::array::from_fn(|l| {
+                        let base = l.min(lanes - 1) * stride;
+                        &block[base + 2 * lo..base + 2 * hi]
+                    });
+                    fst_counts::fill_codes(&rows, lo, span, &mut codes);
                     for p in 0..r {
-                        let a0 = pop_tots[p][0][l] as u64;
-                        let a1 = pop_tots[p][1][l] as u64;
-                        let h0 = pop_tots[p][2][l] as u64;
-                        let h1 = pop_tots[p][3][l] as u64;
-                        ac[p * 2] = a0;
-                        ac[p * 2 + 1] = a1;
-                        tot0 += a0;
-                        tot1 += a1;
-                        het0 += h0;
-                        het1 += h1;
-                        let an_p = a0 + a1;
-                        an[p] = an_p;
-                        n_pop[p] = an_p as f64 * 0.5;
+                        let m = &members[bounds[p]..bounds[p + 1]];
+                        pop_tots[p] = fst_counts::dense_block_pop(&codes, m);
                     }
-                    let off = l * 2;
-                    write_wc_row(
-                        2,
-                        r,
-                        rf,
-                        ac,
-                        an,
-                        n_pop,
-                        &[het0, het1],
-                        &[tot0, tot1],
-                        &mut a_blk[off..off + 2],
-                        &mut b_blk[off..off + 2],
-                        &mut c_blk[off..off + 2],
-                    );
-                }
-            };
-
-            #[cfg(feature = "parallel")]
-            if n_variants >= 256 {
-                use rayon::prelude::*;
-                calls
-                    .par_chunks(block_stride)
-                    .zip(a_flat.par_chunks_mut(32))
-                    .zip(b_flat.par_chunks_mut(32))
-                    .zip(c_flat.par_chunks_mut(32))
-                    .for_each_init(
-                        || {
-                            (
-                                vec![0u8; 16 * n_samples],
-                                vec![[[0u16; 16]; 4]; r],
-                                vec![0u64; r * 2],
-                                vec![0u64; r],
-                                vec![0.0f64; r],
-                            )
-                        },
-                        |(codes, pop_tots, ac, an, n_pop), (((blk, a_blk), b_blk), c_blk)| {
-                            eval_dense(blk, a_blk, b_blk, c_blk, codes, pop_tots, ac, an, n_pop);
-                        },
-                    );
-                return Ok((n_alleles, a_flat, b_flat, c_flat));
-            }
-
-            let mut codes = vec![0u8; 16 * n_samples];
-            let mut pop_tots = vec![[[0u16; 16]; 4]; r];
-            let mut ac = vec![0u64; r * 2];
-            let mut an = vec![0u64; r];
-            let mut n_pop = vec![0.0f64; r];
-            for (((blk, a_blk), b_blk), c_blk) in calls
-                .chunks(block_stride)
-                .zip(a_flat.chunks_mut(32))
-                .zip(b_flat.chunks_mut(32))
-                .zip(c_flat.chunks_mut(32))
-            {
-                eval_dense(
-                    blk,
-                    a_blk,
-                    b_blk,
-                    c_blk,
-                    &mut codes,
-                    &mut pop_tots,
-                    &mut ac,
-                    &mut an,
-                    &mut n_pop,
-                );
-            }
+                    for l in 0..lanes {
+                        let (mut tot0, mut tot1, mut het0, mut het1) = (0u64, 0u64, 0u64, 0u64);
+                        for p in 0..r {
+                            let a0 = pop_tots[p][0][l] as u64;
+                            let a1 = pop_tots[p][1][l] as u64;
+                            ac[p * 2] = a0;
+                            ac[p * 2 + 1] = a1;
+                            tot0 += a0;
+                            tot1 += a1;
+                            het0 += pop_tots[p][2][l] as u64;
+                            het1 += pop_tots[p][3][l] as u64;
+                            let an_p = a0 + a1;
+                            an[p] = an_p;
+                            n_pop[p] = an_p as f64 * 0.5;
+                        }
+                        let off = l * 2;
+                        write_wc_row(
+                            2,
+                            r,
+                            rf,
+                            &ac,
+                            &an,
+                            &n_pop,
+                            &[het0, het1],
+                            &[tot0, tot1],
+                            &mut a_blk[off..off + 2],
+                            &mut b_blk[off..off + 2],
+                            &mut c_blk[off..off + 2],
+                        );
+                    }
+                };
+            run_wc_chunks(
+                calls,
+                &mut a_flat,
+                &mut b_flat,
+                &mut c_flat,
+                n_variants,
+                block_stride,
+                32,
+                eval_dense,
+            );
         } else {
             const L: usize = fst_counts::SP_LANES;
             let block_stride = stride * L;
-            let eval_sparse = |block: &[i8],
-                               a_blk: &mut [f64],
-                               b_blk: &mut [f64],
-                               c_blk: &mut [f64],
-                               pop_tots: &mut [[[u64; 4]; L]],
-                               ac: &mut [u64],
-                               an: &mut [u64],
-                               n_pop: &mut [f64]| {
-                let lanes = block.len() / stride;
-                let base = block.as_ptr() as *const u8;
-                // Missing lanes reuse the last real row; their results are never written out.
-                let mut rows = [base; L];
-                for (l, row_ptr) in rows.iter_mut().enumerate() {
-                    let v = l.min(lanes - 1);
-                    // SAFETY: `v < lanes` and `block.len() == lanes * stride`, so `v * stride` is
-                    // in bounds and addresses `2 * n_samples` readable bytes.
-                    *row_ptr = unsafe { base.add(v * stride) };
-                }
-                for p in 0..r {
-                    let m = &members[bounds[p]..bounds[p + 1]];
-                    pop_tots[p] = [[0u64; 4]; L];
-                    // SAFETY: `members` were validated `< n_samples`, and every pointer in `rows`
-                    // addresses `2 * n_samples` readable bytes.
-                    unsafe { fst_counts::sparse_block::<L>(&rows, m, &mut pop_tots[p]) };
-                }
-                for l in 0..lanes {
-                    let mut tot0 = 0u64;
-                    let mut tot1 = 0u64;
-                    let mut het0 = 0u64;
-                    let mut het1 = 0u64;
-                    for (p, pt) in pop_tots.iter().enumerate().take(r) {
-                        let t = pt[l];
-                        ac[p * 2] = t[0];
-                        ac[p * 2 + 1] = t[1];
-                        tot0 += t[0];
-                        tot1 += t[1];
-                        het0 += t[2];
-                        het1 += t[3];
-                        let an_p = t[0] + t[1];
-                        an[p] = an_p;
-                        n_pop[p] = an_p as f64 * 0.5;
+            let eval_sparse =
+                |block: &[i8], a_blk: &mut [f64], b_blk: &mut [f64], c_blk: &mut [f64]| {
+                    let mut pop_tots = vec![[[0u64; 4]; L]; r];
+                    let mut ac = vec![0u64; r * 2];
+                    let mut an = vec![0u64; r];
+                    let mut n_pop = vec![0.0f64; r];
+                    let lanes = block.len() / stride;
+                    let base = block.as_ptr() as *const u8;
+                    let rows: [*const u8; L] = core::array::from_fn(|l| {
+                        let v = l.min(lanes - 1);
+                        // SAFETY: `v < lanes` and `block.len() == lanes * stride`.
+                        unsafe { base.add(v * stride) }
+                    });
+                    for p in 0..r {
+                        let m = &members[bounds[p]..bounds[p + 1]];
+                        // SAFETY: `members` were validated `< n_samples`.
+                        unsafe { fst_counts::sparse_block::<L>(&rows, m, &mut pop_tots[p]) };
                     }
-                    let off = l * 2;
-                    write_wc_row(
-                        2,
-                        r,
-                        rf,
-                        ac,
-                        an,
-                        n_pop,
-                        &[het0, het1],
-                        &[tot0, tot1],
-                        &mut a_blk[off..off + 2],
-                        &mut b_blk[off..off + 2],
-                        &mut c_blk[off..off + 2],
-                    );
-                }
-            };
-
-            #[cfg(feature = "parallel")]
-            if n_variants >= 256 {
-                use rayon::prelude::*;
-                calls
-                    .par_chunks(block_stride)
-                    .zip(a_flat.par_chunks_mut(L * 2))
-                    .zip(b_flat.par_chunks_mut(L * 2))
-                    .zip(c_flat.par_chunks_mut(L * 2))
-                    .for_each_init(
-                        || {
-                            (
-                                vec![[[0u64; 4]; L]; r],
-                                vec![0u64; r * 2],
-                                vec![0u64; r],
-                                vec![0.0f64; r],
-                            )
-                        },
-                        |(pop_tots, ac, an, n_pop), (((blk, a_blk), b_blk), c_blk)| {
-                            eval_sparse(blk, a_blk, b_blk, c_blk, pop_tots, ac, an, n_pop);
-                        },
-                    );
-                return Ok((n_alleles, a_flat, b_flat, c_flat));
-            }
-
-            let mut pop_tots = vec![[[0u64; 4]; L]; r];
-            let mut ac = vec![0u64; r * 2];
-            let mut an = vec![0u64; r];
-            let mut n_pop = vec![0.0f64; r];
-            for (((blk, a_blk), b_blk), c_blk) in calls
-                .chunks(block_stride)
-                .zip(a_flat.chunks_mut(L * 2))
-                .zip(b_flat.chunks_mut(L * 2))
-                .zip(c_flat.chunks_mut(L * 2))
-            {
-                eval_sparse(
-                    blk,
-                    a_blk,
-                    b_blk,
-                    c_blk,
-                    &mut pop_tots,
-                    &mut ac,
-                    &mut an,
-                    &mut n_pop,
-                );
-            }
+                    for l in 0..lanes {
+                        let (mut tot0, mut tot1, mut het0, mut het1) = (0u64, 0u64, 0u64, 0u64);
+                        for (p, pt) in pop_tots.iter().enumerate().take(r) {
+                            let t = pt[l];
+                            ac[p * 2] = t[0];
+                            ac[p * 2 + 1] = t[1];
+                            tot0 += t[0];
+                            tot1 += t[1];
+                            het0 += t[2];
+                            het1 += t[3];
+                            let an_p = t[0] + t[1];
+                            an[p] = an_p;
+                            n_pop[p] = an_p as f64 * 0.5;
+                        }
+                        let off = l * 2;
+                        write_wc_row(
+                            2,
+                            r,
+                            rf,
+                            &ac,
+                            &an,
+                            &n_pop,
+                            &[het0, het1],
+                            &[tot0, tot1],
+                            &mut a_blk[off..off + 2],
+                            &mut b_blk[off..off + 2],
+                            &mut c_blk[off..off + 2],
+                        );
+                    }
+                };
+            run_wc_chunks(
+                calls,
+                &mut a_flat,
+                &mut b_flat,
+                &mut c_flat,
+                n_variants,
+                block_stride,
+                L * 2,
+                eval_sparse,
+            );
         }
         return Ok((n_alleles, a_flat, b_flat, c_flat));
     }
@@ -1455,6 +1362,39 @@ fn weir_cockerham_fst_flat(
     run_serial(&mut a_flat, &mut b_flat, &mut c_flat);
 
     Ok((n_alleles, a_flat, b_flat, c_flat))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_wc_chunks(
+    calls: &[i8],
+    a_flat: &mut [f64],
+    b_flat: &mut [f64],
+    c_flat: &mut [f64],
+    n_variants: usize,
+    block_stride: usize,
+    out_stride: usize,
+    eval: impl Fn(&[i8], &mut [f64], &mut [f64], &mut [f64]) + Sync,
+) {
+    #[cfg(feature = "parallel")]
+    if n_variants >= 256 {
+        use rayon::prelude::*;
+        calls
+            .par_chunks(block_stride)
+            .zip(a_flat.par_chunks_mut(out_stride))
+            .zip(b_flat.par_chunks_mut(out_stride))
+            .zip(c_flat.par_chunks_mut(out_stride))
+            .for_each(|(((blk, a_blk), b_blk), c_blk)| eval(blk, a_blk, b_blk, c_blk));
+        return;
+    }
+    let _ = n_variants;
+    for (((blk, a_blk), b_blk), c_blk) in calls
+        .chunks(block_stride)
+        .zip(a_flat.chunks_mut(out_stride))
+        .zip(b_flat.chunks_mut(out_stride))
+        .zip(c_flat.chunks_mut(out_stride))
+    {
+        eval(blk, a_blk, b_blk, c_blk);
+    }
 }
 
 /// Diploid Weir & Cockerham (1984) FST variance components matching
