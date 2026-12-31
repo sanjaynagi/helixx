@@ -5,7 +5,7 @@
 //! streaming QC summaries, windowed diversity/Dxy/FST scans, and multi-population
 //! allele counts.
 use crate::{
-    Callable, Counts, Region, Result, Window, Windows,
+    Callable, Counts, Region, Result, Window,
     io::{
         DosageBlock, QcAccumulator, QcSummary, RegionQuery, resolve_population_map,
         resolve_sample_indices,
@@ -105,18 +105,7 @@ pub struct PlinkDataset {
 }
 
 fn resolve_plink_paths(path: &Path) -> (PathBuf, PathBuf, PathBuf) {
-    let ext = path.extension().and_then(|s| s.to_str());
-    let base = match ext {
-        Some("bed" | "bim" | "fam") => path.with_extension(""),
-        _ => path.to_path_buf(),
-    };
-    let with_ext = |e: &str| {
-        let mut os = base.as_os_str().to_os_string();
-        os.push(".");
-        os.push(e);
-        PathBuf::from(os)
-    };
-    (with_ext("bed"), with_ext("bim"), with_ext("fam"))
+    crate::io::resolve_triplet_paths(path, ["bed", "bim", "fam"])
 }
 
 struct FamData {
@@ -694,25 +683,14 @@ impl PlinkDataset {
         options: PlinkOptions<'_>,
         emit: impl FnMut(Window),
     ) -> Result<usize> {
-        let mut windows = Windows::with_mask(region, options.callable, emit)?;
-        let mut push_err = None;
-        let emitted = self.multi_pop_counts(
-            contig,
-            region,
-            &[populations[0], populations[1]],
-            options,
-            |pos, counts| {
-                if push_err.is_none()
-                    && let Err(e) = windows.push(pos, [counts[0], counts[1]])
-                {
-                    push_err = Some(e);
-                }
-            },
-        )?;
-        if let Some(e) = push_err {
-            return Err(e);
-        }
-        windows.finish();
-        Ok(emitted)
+        crate::io::scan_windows_via(region, options.callable, emit, None, |on_site| {
+            self.multi_pop_counts(
+                contig,
+                region,
+                &[populations[0], populations[1]],
+                options,
+                |pos, counts| on_site(pos, counts),
+            )
+        })
     }
 }

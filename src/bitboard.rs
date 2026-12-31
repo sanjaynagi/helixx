@@ -549,6 +549,7 @@ impl DiploidBitboards {
         let n_blocks = n_variants.div_ceil(64);
         let mut blocks = vec![[0u64; 3]; n_samples * n_blocks];
         if n_samples > 0 && n_blocks > 0 {
+            #[cfg_attr(not(feature = "parallel"), allow(unused_mut))]
             let mut ran_par = false;
             #[cfg(feature = "parallel")]
             if n_samples >= 128 {

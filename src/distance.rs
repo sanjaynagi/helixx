@@ -1483,6 +1483,7 @@ pub fn king_kinship(dosages: &[i8], n_variants: usize, n_samples: usize) -> Resu
         *comp = all_ok;
         *hc_out = hc;
     };
+    #[cfg_attr(not(feature = "parallel"), allow(unused_mut))]
     let mut ran_par = false;
     #[cfg(feature = "parallel")]
     if n_samples >= 32 {

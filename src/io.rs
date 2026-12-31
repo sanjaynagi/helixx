@@ -1,7 +1,92 @@
 //! Shared streaming I/O types and QC accumulators used by VCF Zarr, PLINK 1,
 //! and VCF/VCF.GZ readers.
-use crate::{Callable, Counts, Region, Result, genotype::hwe_exact_test, sfs};
-use std::collections::HashMap;
+use crate::{Callable, Counts, Region, Result, Window, Windows, genotype::hwe_exact_test, sfs};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+};
+
+pub(crate) const READ_BUF_BYTES: usize = 256 * 1024;
+
+pub(crate) fn resolve_triplet_paths(path: &Path, exts: [&str; 3]) -> (PathBuf, PathBuf, PathBuf) {
+    let ext = path.extension().and_then(|s| s.to_str());
+    let base = match ext {
+        Some(e) if exts.contains(&e) => path.with_extension(""),
+        _ => path.to_path_buf(),
+    };
+    let with_ext = |e: &str| {
+        let mut os = base.as_os_str().to_os_string();
+        os.push(".");
+        os.push(e);
+        PathBuf::from(os)
+    };
+    (with_ext(exts[0]), with_ext(exts[1]), with_ext(exts[2]))
+}
+
+pub(crate) fn detect_gzip(path: &Path) -> Result<bool> {
+    let mut f = File::open(path)?;
+    let mut magic = [0u8; 2];
+    Ok(f.read(&mut magic)? == 2 && magic == [0x1f, 0x8b])
+}
+
+pub(crate) fn open_maybe_gzip(
+    path: &Path,
+    is_gzip: bool,
+    offset: u64,
+    gzip_label: &str,
+) -> Result<Box<dyn BufRead>> {
+    let mut f = File::open(path)?;
+    if is_gzip {
+        #[cfg(feature = "gzip")]
+        {
+            let _ = gzip_label;
+            Ok(Box::new(BufReader::with_capacity(
+                READ_BUF_BYTES,
+                flate2::read::MultiGzDecoder::new(f),
+            )))
+        }
+        #[cfg(not(feature = "gzip"))]
+        {
+            let _ = (&mut f, offset);
+            Err(format!("{gzip_label} support requires compiling with the `gzip` feature").into())
+        }
+    } else {
+        if offset > 0 {
+            f.seek(SeekFrom::Start(offset))?;
+        }
+        Ok(Box::new(BufReader::with_capacity(READ_BUF_BYTES, f)))
+    }
+}
+
+pub(crate) fn scan_windows_via(
+    region: Region,
+    callable: Callable<'_>,
+    emit: impl FnMut(Window),
+    progress_label: Option<String>,
+    run: impl FnOnce(&mut dyn FnMut(u64, &[Counts])) -> Result<usize>,
+) -> Result<usize> {
+    let mut windows = Windows::with_mask(region, callable, emit)?;
+    let pb = progress_label.map(|l| crate::progress::Task::spinner(l, "variants"));
+    let mut push_err = None;
+    let mut on_site = |pos: u64, counts: &[Counts]| {
+        if let Some(ref p) = pb {
+            p.inc(1);
+        }
+        if push_err.is_none()
+            && let Err(e) = windows.push(pos, [counts[0], counts[1]])
+        {
+            push_err = Some(e);
+        }
+    };
+    let emitted = run(&mut on_site)?;
+    if let Some(e) = push_err {
+        return Err(e);
+    }
+    windows.finish();
+    Ok(emitted)
+}
 
 /// Variant filter selection mode for formats that carry filter flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

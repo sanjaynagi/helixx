@@ -863,6 +863,8 @@ pub(crate) fn symmetric_gram(w: &[f64], n_rows: usize, n_cols: usize, scale: f64
             let first = k0 == 0;
             let stride = 6 * bk;
             let pw = &mut panel[..n_p * stride];
+            #[cfg_attr(not(feature = "parallel"), allow(unused_mut))]
+            let mut ran_par = false;
             #[cfg(feature = "parallel")]
             if use_par {
                 use rayon::prelude::*;
@@ -899,25 +901,9 @@ pub(crate) fn symmetric_gram(w: &[f64], n_rows: usize, n_cols: usize, scale: f64
                             }
                         }
                     });
-            } else {
-                for blk in 0..n_p {
-                    // SAFETY: `blk * 6 < n_rows`, `k0 + bk <= n_cols`.
-                    unsafe {
-                        pack_panel_6_neon(
-                            w,
-                            n_rows,
-                            n_cols,
-                            blk * 6,
-                            k0,
-                            bk,
-                            &mut pw[blk * stride..(blk + 1) * stride],
-                        );
-                    }
-                }
-                sym_gram_6x6_panel_accum_serial(pw, n_rows, bk, &mut out, first);
+                ran_par = true;
             }
-            #[cfg(not(feature = "parallel"))]
-            {
+            if !ran_par {
                 for blk in 0..n_p {
                     // SAFETY: `blk * 6 < n_rows`, `k0 + bk <= n_cols`.
                     unsafe {
@@ -1275,10 +1261,10 @@ impl HaplotypeMask {
             let mut inv = [0u8; 16];
             let mut aa = 0u64;
             let mut ab_sum = 0u64;
-            if rb.len() <= 255 {
+            for ((rc, ac), bc) in rb.chunks(255).zip(ab.chunks(255)).zip(bb.chunks(255)) {
                 let mut la = [0u8; 16];
                 let mut lb = [0u8; 16];
-                for ((r, a), b) in rb.iter().zip(ab).zip(bb) {
+                for ((r, a), b) in rc.iter().zip(ac).zip(bc) {
                     for k in 0..16 {
                         let v = r[k] as u8;
                         inv[k] |= v;
@@ -1292,29 +1278,8 @@ impl HaplotypeMask {
                     sa += u64::from(la[k]);
                     sb += u64::from(lb[k]);
                 }
-                aa = sa;
-                ab_sum = sb;
-            } else {
-                for ((rc, ac), bc) in rb.chunks(255).zip(ab.chunks(255)).zip(bb.chunks(255)) {
-                    let mut la = [0u8; 16];
-                    let mut lb = [0u8; 16];
-                    for ((r, a), b) in rc.iter().zip(ac).zip(bc) {
-                        for k in 0..16 {
-                            let v = r[k] as u8;
-                            inv[k] |= v;
-                            la[k] = la[k].wrapping_add(v & a[k]);
-                            lb[k] = lb[k].wrapping_add(v & b[k]);
-                        }
-                    }
-                    let mut sa = 0u64;
-                    let mut sb = 0u64;
-                    for k in 0..16 {
-                        sa += u64::from(la[k]);
-                        sb += u64::from(lb[k]);
-                    }
-                    aa += sa;
-                    ab_sum += sb;
-                }
+                aa += sa;
+                ab_sum += sb;
             }
             let mut check = 0u8;
             for x in inv {

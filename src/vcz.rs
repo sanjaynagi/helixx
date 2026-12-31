@@ -1369,6 +1369,54 @@ impl Plan<'_> {
     }
 }
 
+static BLOSC_INIT: std::sync::Once = std::sync::Once::new();
+
+fn blosc_validated_size(
+    src: &[u8],
+    typesize: u8,
+    typesize_err: &'static str,
+    shape_err: &'static str,
+) -> Result<usize> {
+    if src.len() < 16 {
+        return Err("truncated Blosc header".into());
+    }
+    if src[3] != typesize {
+        return Err(typesize_err.into());
+    }
+    // SAFETY: `Once::call_once` initializes Blosc once, thread-safely, before any decode call.
+    BLOSC_INIT.call_once(|| unsafe {
+        blosc_src::blosc_init();
+    });
+    let mut size = 0;
+    // SAFETY: the validator receives a complete header, the slice's actual
+    // length, and an exclusive output pointer. It validates the frame size
+    // before Blosc's context API (which has no input length) sees the bytes.
+    let valid =
+        unsafe { blosc_src::blosc_cbuffer_validate(src.as_ptr().cast(), src.len(), &mut size) };
+    if valid != 0 || size == 0 {
+        return Err(shape_err.into());
+    }
+    Ok(size)
+}
+
+/// # Safety
+/// `src` must have been validated by [`blosc_validated_size`] and `dest_len` must equal the
+/// validated decompressed size. `dest` must be writable for `dest_len` bytes and not overlap `src`.
+unsafe fn blosc_decompress_raw(
+    src: &[u8],
+    dest: *mut u8,
+    dest_len: usize,
+    err: &'static str,
+) -> Result<()> {
+    // SAFETY: caller guarantees `src` is validated and `dest` is nonoverlapping & writable.
+    let written =
+        unsafe { blosc_src::blosc_decompress_ctx(src.as_ptr().cast(), dest.cast(), dest_len, 1) };
+    if written < 0 || written as usize != dest_len {
+        return Err(err.into());
+    }
+    Ok(())
+}
+
 fn decode_blosc_bytes(
     src: &[u8],
     typesize: u8,
@@ -1376,79 +1424,40 @@ fn decode_blosc_bytes(
     max_bytes: usize,
     dest: &mut Vec<u8>,
 ) -> Result<()> {
-    let mut size = 0;
-    if src.len() < 16 {
-        return Err("truncated Blosc header".into());
-    }
-    if src[3] != typesize {
-        return Err("unexpected Blosc typesize".into());
-    }
-    static BLOSC_INIT: std::sync::Once = std::sync::Once::new();
-    // SAFETY: `Once::call_once` initializes Blosc once, thread-safely, before any decode call.
-    BLOSC_INIT.call_once(|| unsafe {
-        blosc_src::blosc_init();
-    });
-    // SAFETY: the validator receives a complete header, the slice's actual
-    // length, and an exclusive output pointer. It validates the frame size
-    // before Blosc's context API (which has no input length) sees the bytes.
-    let valid =
-        unsafe { blosc_src::blosc_cbuffer_validate(src.as_ptr().cast(), src.len(), &mut size) };
-    if valid != 0 || size == 0 || size > max_bytes || expected.is_some_and(|e| size != e) {
+    let size = blosc_validated_size(
+        src,
+        typesize,
+        "unexpected Blosc typesize",
+        "invalid Blosc frame or shape",
+    )?;
+    if size > max_bytes || expected.is_some_and(|e| size != e) {
         return Err("invalid Blosc frame or shape".into());
     }
     dest.resize(size, 0);
-    // SAFETY: src was validated above and remains immutable. The nonoverlapping
-    // destination is writable for exactly dest.len() bytes. No pointers escape.
-    let written = unsafe {
-        blosc_src::blosc_decompress_ctx(
-            src.as_ptr().cast(),
-            dest.as_mut_ptr().cast(),
-            dest.len(),
-            1,
-        )
-    };
-    if written < 0 || written as usize != size {
-        return Err("Blosc decode failed".into());
-    }
-    Ok(())
+    // SAFETY: `size` was validated above and `dest` is exclusively owned and resized to `size`.
+    unsafe { blosc_decompress_raw(src, dest.as_mut_ptr(), size, "Blosc decode failed") }
 }
 
 /// Decode exactly one full physical tile, including padding at array edges.
 fn decode_blosc(src: &[u8], dest: &mut [i8]) -> Result<()> {
-    let mut size = 0;
-    if src.len() < 16 {
-        return Err("truncated Blosc header".into());
-    }
-    if src[3] != 1 {
-        return Err("expected Blosc typesize 1 for int8".into());
-    }
-    static BLOSC_INIT: std::sync::Once = std::sync::Once::new();
-    // SAFETY: `Once::call_once` initializes Blosc once, thread-safely, before any decode call.
-    BLOSC_INIT.call_once(|| unsafe {
-        blosc_src::blosc_init();
-    });
-    // SAFETY: the validator receives a complete header, the slice's actual
-    // length, and an exclusive output pointer. It validates the frame size
-    // before Blosc's context API (which has no input length) sees the bytes.
-    let valid =
-        unsafe { blosc_src::blosc_cbuffer_validate(src.as_ptr().cast(), src.len(), &mut size) };
-    if valid != 0 || size != dest.len() || size == 0 {
+    let size = blosc_validated_size(
+        src,
+        1,
+        "expected Blosc typesize 1 for int8",
+        "invalid Blosc genotype frame or shape",
+    )?;
+    if size != dest.len() {
         return Err("invalid Blosc genotype frame or shape".into());
     }
-    // SAFETY: src was validated above and remains immutable. The nonoverlapping
-    // destination is writable for exactly dest.len() bytes. No pointers escape.
-    let written = unsafe {
-        blosc_src::blosc_decompress_ctx(
-            src.as_ptr().cast(),
+    // SAFETY: `size` was validated above and equals `dest.len()`.
+    unsafe {
+        blosc_decompress_raw(
+            src,
             dest.as_mut_ptr().cast(),
-            dest.len(),
-            1,
+            size,
+            "Blosc genotype decode failed",
         )
-    };
-    if written < 0 || written as usize != size {
-        return Err("Blosc genotype decode failed".into());
     }
-    Ok(())
 }
 
 #[cfg(test)]

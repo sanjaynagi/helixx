@@ -251,11 +251,82 @@ mod imp {
             }
         }
 
-        fn ensure_bar_and_tick(&self) {
-            if self.done.load(Ordering::Acquire) {
-                return;
+        fn bar_style(is_spinner: bool, color: &str) -> ProgressStyle {
+            if is_spinner {
+                let tpl = format!("{{spinner:.{color}.bold}} {{prefix:26.bold}} {{msg}}");
+                ProgressStyle::with_template(&tpl)
+                    .unwrap_or_else(|_| ProgressStyle::default_spinner())
+                    .tick_strings(BRAILLE)
+            } else {
+                let tpl = format!(
+                    "{{spinner:.{color}.bold}} {{prefix:26.bold}} {{bar:24.cyan/238}} {{msg}}"
+                );
+                ProgressStyle::with_template(&tpl)
+                    .unwrap_or_else(|_| ProgressStyle::default_bar())
+                    .progress_chars(BAR_CHARS)
+                    .tick_strings(BRAILLE)
             }
-            if self.started.elapsed() < self.delay {
+        }
+
+        fn format_msg(&self, pos: u64, total_raw: u64, elapsed: f64, finished: bool) -> String {
+            if total_raw == u64::MAX {
+                let min_rate_elapsed = if finished { 0.01 } else { 0.05 };
+                return if pos > 0 {
+                    let rate = if elapsed > min_rate_elapsed {
+                        format!(" ({}/s)", Self::fmt_count((pos as f64 / elapsed) as u64))
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "{} {} · {}{}",
+                        Self::fmt_count(pos),
+                        self.unit,
+                        Self::fmt_duration(elapsed),
+                        rate
+                    )
+                } else {
+                    Self::fmt_duration(elapsed)
+                };
+            }
+            let total = total_raw.max(1);
+            let shown = if finished { total } else { pos.min(total) };
+            let tail = if !finished && shown > 0 && shown < total && elapsed > 0.05 {
+                let rem = elapsed * ((total - shown) as f64 / shown as f64);
+                format!("  eta {}", Self::fmt_duration(rem))
+            } else {
+                String::new()
+            };
+            if total <= 10_000 {
+                format!(
+                    "{:>5}/{:<5} {} · {}{}",
+                    shown,
+                    total,
+                    self.unit,
+                    Self::fmt_duration(elapsed),
+                    tail
+                )
+            } else if finished {
+                format!(
+                    "100%  {} {} · {}",
+                    Self::fmt_count(total),
+                    self.unit,
+                    Self::fmt_duration(elapsed)
+                )
+            } else {
+                let pct = ((shown as f64 / total as f64) * 100.0).round() as u64;
+                format!(
+                    "{:>3}%  {} {} · {}{}",
+                    pct,
+                    Self::fmt_count(shown),
+                    self.unit,
+                    Self::fmt_duration(elapsed),
+                    tail
+                )
+            }
+        }
+
+        fn ensure_bar_and_tick(&self) {
+            if self.done.load(Ordering::Acquire) || self.started.elapsed() < self.delay {
                 return;
             }
             let mut guard = self.pb.lock().unwrap_or_else(|e| e.into_inner());
@@ -267,79 +338,23 @@ mod imp {
             let is_new = guard.is_none();
             let pb = guard.get_or_insert_with(|| {
                 let pb = ProgressBar::hidden();
-                if total_raw == u64::MAX {
-                    pb.set_style(
-                        ProgressStyle::with_template("{spinner:.cyan.bold} {prefix:26.bold} {msg}")
-                            .unwrap_or_else(|_| ProgressStyle::default_spinner())
-                            .tick_strings(BRAILLE),
-                    );
-                } else {
+                if total_raw != u64::MAX {
                     pb.set_length(total_raw.max(1));
-                    pb.set_style(
-                        ProgressStyle::with_template(
-                            "{spinner:.cyan.bold} {prefix:26.bold} {bar:24.cyan/238} {msg}",
-                        )
-                        .unwrap_or_else(|_| ProgressStyle::default_bar())
-                        .progress_chars(BAR_CHARS)
-                        .tick_strings(BRAILLE),
-                    );
                 }
+                pb.set_style(Self::bar_style(total_raw == u64::MAX, "cyan"));
                 pb.set_prefix(self.label.clone());
                 pb
             });
 
             let elapsed = self.started.elapsed().as_secs_f64();
-            if total_raw == u64::MAX {
-                if pos > 0 {
-                    let rate = if elapsed > 0.05 {
-                        format!(" ({}/s)", Self::fmt_count((pos as f64 / elapsed) as u64))
-                    } else {
-                        String::new()
-                    };
-                    pb.set_message(format!(
-                        "{} {} · {}{}",
-                        Self::fmt_count(pos),
-                        self.unit,
-                        Self::fmt_duration(elapsed),
-                        rate
-                    ));
-                } else {
-                    pb.set_message(Self::fmt_duration(elapsed));
-                }
-            } else {
+            if total_raw != u64::MAX {
                 let total = total_raw.max(1);
                 if pb.length() != Some(total) {
                     pb.set_length(total);
                 }
-                let clamped = pos.min(total);
-                pb.set_position(clamped);
-                let pct = ((clamped as f64 / total as f64) * 100.0).round() as u64;
-                let eta = if clamped > 0 && clamped < total && elapsed > 0.05 {
-                    let rem = elapsed * ((total - clamped) as f64 / clamped as f64);
-                    format!("  eta {}", Self::fmt_duration(rem))
-                } else {
-                    String::new()
-                };
-                if total <= 10_000 {
-                    pb.set_message(format!(
-                        "{:>5}/{:<5} {} · {}{}",
-                        clamped,
-                        total,
-                        self.unit,
-                        Self::fmt_duration(elapsed),
-                        eta
-                    ));
-                } else {
-                    pb.set_message(format!(
-                        "{:>3}%  {} {} · {}{}",
-                        pct,
-                        Self::fmt_count(clamped),
-                        self.unit,
-                        Self::fmt_duration(elapsed),
-                        eta
-                    ));
-                }
+                pb.set_position(pos.min(total));
             }
+            pb.set_message(self.format_msg(pos, total_raw, elapsed, false));
             if is_new {
                 let target = if self.force_stderr && !std::io::stderr().is_terminal() {
                     ProgressDrawTarget::term_like_with_hz(Box::new(ForceStderr), 15)
@@ -364,59 +379,13 @@ mod imp {
             let elapsed = self.started.elapsed().as_secs_f64();
             let total_raw = self.total.load(Ordering::Relaxed);
             let pos = self.pos.load(Ordering::Relaxed);
-            if total_raw == u64::MAX {
-                pb.set_style(
-                    ProgressStyle::with_template("{spinner:.green.bold} {prefix:26.bold} {msg}")
-                        .unwrap_or_else(|_| ProgressStyle::default_spinner())
-                        .tick_strings(BRAILLE),
-                );
-                let msg = if pos > 0 {
-                    let rate = if elapsed > 0.01 {
-                        format!(" ({}/s)", Self::fmt_count((pos as f64 / elapsed) as u64))
-                    } else {
-                        String::new()
-                    };
-                    format!(
-                        "{} {} · {}{}",
-                        Self::fmt_count(pos),
-                        self.unit,
-                        Self::fmt_duration(elapsed),
-                        rate
-                    )
-                } else {
-                    Self::fmt_duration(elapsed)
-                };
-                pb.finish_with_message(msg);
-            } else {
+            pb.set_style(Self::bar_style(total_raw == u64::MAX, "green"));
+            if total_raw != u64::MAX {
                 let total = total_raw.max(1);
-                pb.set_style(
-                    ProgressStyle::with_template(
-                        "{spinner:.green.bold} {prefix:26.bold} {bar:24.cyan/238} {msg}",
-                    )
-                    .unwrap_or_else(|_| ProgressStyle::default_bar())
-                    .progress_chars(BAR_CHARS)
-                    .tick_strings(BRAILLE),
-                );
                 pb.set_length(total);
                 pb.set_position(total);
-                let msg = if total <= 10_000 {
-                    format!(
-                        "{:>5}/{:<5} {} · {}",
-                        total,
-                        total,
-                        self.unit,
-                        Self::fmt_duration(elapsed)
-                    )
-                } else {
-                    format!(
-                        "100%  {} {} · {}",
-                        Self::fmt_count(total),
-                        self.unit,
-                        Self::fmt_duration(elapsed)
-                    )
-                };
-                pb.finish_with_message(msg);
             }
+            pb.finish_with_message(self.format_msg(pos, total_raw, elapsed, true));
             eprintln!();
         }
     }

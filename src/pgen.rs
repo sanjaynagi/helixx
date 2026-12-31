@@ -174,26 +174,6 @@ fn invert_dosage(d: i8) -> i8 {
     }
 }
 
-fn read_varint(data: &[u8], pos: &mut usize) -> Result<usize> {
-    let mut val = 0usize;
-    let mut shift = 0u32;
-    loop {
-        let &b = data
-            .get(*pos)
-            .ok_or("truncated varint in PLINK 2 .pgen difflist")?;
-        *pos += 1;
-        let payload = (b & 0x7f) as usize;
-        if shift >= usize::BITS || payload > (usize::MAX >> shift) {
-            return Err("varint overflow in PLINK 2 .pgen difflist".into());
-        }
-        val |= payload << shift;
-        if b & 0x80 == 0 {
-            return Ok(val);
-        }
-        shift += 7;
-    }
-}
-
 fn sample_id_byte_ct(n_samples: usize) -> usize {
     if n_samples <= 65_536 {
         2
@@ -330,7 +310,7 @@ fn apply_difflist(data: &[u8], pos: &mut usize, out: &mut [i8]) -> Result<()> {
         return Ok(());
     }
     let n_samples = out.len();
-    let count = read_varint(data, pos)?;
+    let count = read_delta(data, pos)?;
     if count == 0 {
         return Ok(());
     }
@@ -760,18 +740,7 @@ fn decode_var_record(
 }
 
 fn resolve_pgen_paths(path: &Path) -> (PathBuf, PathBuf, PathBuf) {
-    let ext = path.extension().and_then(|s| s.to_str());
-    let base = match ext {
-        Some("pgen" | "pvar" | "psam") => path.with_extension(""),
-        _ => path.to_path_buf(),
-    };
-    let with_ext = |e: &str| {
-        let mut os = base.as_os_str().to_os_string();
-        os.push(".");
-        os.push(e);
-        PathBuf::from(os)
-    };
-    (with_ext("pgen"), with_ext("pvar"), with_ext("psam"))
+    crate::io::resolve_triplet_paths(path, ["pgen", "pvar", "psam"])
 }
 
 struct PsamData {

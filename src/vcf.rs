@@ -7,19 +7,16 @@
 #[cfg(feature = "gzip")]
 pub(crate) mod index;
 use crate::{
-    Callable, Counts, Region, Result, Window, Windows,
+    Callable, Counts, Region, Result, Window,
     io::{
-        DosageBlock, Filter, QcAccumulator, QcSummary, Query, RegionQuery, resolve_population_map,
-        resolve_sample_indices,
+        DosageBlock, Filter, QcAccumulator, QcSummary, Query, RegionQuery, detect_gzip,
+        open_maybe_gzip, resolve_population_map, resolve_sample_indices, scan_windows_via,
     },
 };
 use std::{
-    fs::File,
-    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    io::BufRead,
     path::{Path, PathBuf},
 };
-
-const READ_BUF_BYTES: usize = 256 * 1024;
 
 /// Options controlling VCF parsing and callable-interval masking.
 #[derive(Debug, Clone, Copy, Default)]
@@ -41,33 +38,8 @@ pub struct VcfDataset {
     index_path: Option<PathBuf>,
 }
 
-fn detect_gzip(path: &Path) -> Result<bool> {
-    let mut f = File::open(path)?;
-    let mut magic = [0u8; 2];
-    let n = f.read(&mut magic)?;
-    Ok(n == 2 && magic == [0x1f, 0x8b])
-}
-
 fn open_reader(path: &Path, is_gzip: bool, data_offset: u64) -> Result<Box<dyn BufRead>> {
-    let mut f = File::open(path)?;
-    if is_gzip {
-        #[cfg(feature = "gzip")]
-        {
-            let dec = flate2::read::MultiGzDecoder::new(f);
-            Ok(Box::new(BufReader::with_capacity(READ_BUF_BYTES, dec)))
-        }
-        #[cfg(not(feature = "gzip"))]
-        {
-            let _ = &mut f;
-            let _ = data_offset;
-            Err("gzip VCF support requires compiling with the `gzip` feature".into())
-        }
-    } else {
-        if data_offset > 0 {
-            f.seek(SeekFrom::Start(data_offset))?;
-        }
-        Ok(Box::new(BufReader::with_capacity(READ_BUF_BYTES, f)))
-    }
+    open_maybe_gzip(path, is_gzip, data_offset, "gzip VCF")
 }
 
 #[inline]
@@ -1361,29 +1333,22 @@ impl VcfDataset {
         options: VcfOptions<'_>,
         emit: impl FnMut(Window),
     ) -> Result<usize> {
-        let mut windows = Windows::with_mask(q.region, options.callable, emit)?;
-        let pb = crate::progress::Task::spinner(format!("vcf scan ({})", q.contig), "variants");
-        let mut push_err = None;
-        let emitted = self.multi_pop_counts(
-            q.contig,
+        scan_windows_via(
             q.region,
-            &[q.populations[0], q.populations[1]],
-            q.filter,
-            options,
-            |pos, counts| {
-                pb.inc(1);
-                if push_err.is_none()
-                    && let Err(e) = windows.push(pos, [counts[0], counts[1]])
-                {
-                    push_err = Some(e);
-                }
+            options.callable,
+            emit,
+            Some(format!("vcf scan ({})", q.contig)),
+            |on_site| {
+                self.multi_pop_counts(
+                    q.contig,
+                    q.region,
+                    &[q.populations[0], q.populations[1]],
+                    q.filter,
+                    options,
+                    |pos, counts| on_site(pos, counts),
+                )
             },
-        )?;
-        if let Some(e) = push_err {
-            return Err(e);
-        }
-        windows.finish();
-        Ok(emitted)
+        )
     }
 }
 

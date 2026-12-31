@@ -405,22 +405,15 @@ impl CloudStore {
                 extra.push(("Range", r.clone()));
             }
             let headers = self.apply_auth(method, &canonical, extra);
-            let res = match method {
-                "HEAD" => {
-                    let mut req = self.agent.head(&url);
-                    for (k, v) in &headers {
-                        req = req.header(k.as_str(), v.as_str());
-                    }
-                    req.call()
-                }
-                _ => {
-                    let mut req = self.agent.get(&url);
-                    for (k, v) in &headers {
-                        req = req.header(k.as_str(), v.as_str());
-                    }
-                    req.call()
-                }
+            let mut req = if method == "HEAD" {
+                self.agent.head(&url)
+            } else {
+                self.agent.get(&url)
             };
+            for (k, v) in &headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            let res = req.call();
             match res {
                 Ok(resp) => {
                     let code = resp.status().as_u16();
@@ -650,45 +643,35 @@ impl ReadableStorageTraits for CloudStore {
                                   is_coalesced: bool,
                                   buf: &mut Vec<u8>|
          -> Result<Option<u16>, StorageError> {
-            if let Some(dc) = &self.disk_cache {
-                let ck = self.cache_key(rel, Some(&header));
-                if dc.read(&ck, buf) {
-                    if !is_coalesced
-                        && let Some(want) = expected_len
-                        && (buf.len() as u64) != want
-                    {
-                        return Err(StorageError::from(
-                            "cached cloud partial range length mismatch",
-                        ));
-                    }
-                    return Ok(Some(206));
-                }
-                let Some(c) = self.fetch_into(rel, Some(header), buf)? else {
-                    return Ok(None);
-                };
-                if c == 206 {
-                    if !is_coalesced
-                        && let Some(want) = expected_len
-                        && (buf.len() as u64) != want
-                    {
-                        return Err(StorageError::from("cloud partial range length mismatch"));
-                    }
-                    dc.write(&ck, buf);
-                }
-                Ok(Some(c))
-            } else {
-                let Some(c) = self.fetch_into(rel, Some(header), buf)? else {
-                    return Ok(None);
-                };
-                if c == 206
-                    && !is_coalesced
+            let check_len = |len: usize, msg: &'static str| -> Result<(), StorageError> {
+                if !is_coalesced
                     && let Some(want) = expected_len
-                    && (buf.len() as u64) != want
+                    && (len as u64) != want
                 {
-                    return Err(StorageError::from("cloud partial range length mismatch"));
+                    return Err(StorageError::from(msg));
                 }
-                Ok(Some(c))
+                Ok(())
+            };
+            let ck = self
+                .disk_cache
+                .as_ref()
+                .map(|dc| (dc, self.cache_key(rel, Some(&header))));
+            if let Some((dc, ref key)) = ck
+                && dc.read(key, buf)
+            {
+                check_len(buf.len(), "cached cloud partial range length mismatch")?;
+                return Ok(Some(206));
             }
+            let Some(c) = self.fetch_into(rel, Some(header), buf)? else {
+                return Ok(None);
+            };
+            if c == 206 {
+                check_len(buf.len(), "cloud partial range length mismatch")?;
+                if let Some((dc, ref key)) = ck {
+                    dc.write(key, buf);
+                }
+            }
+            Ok(Some(c))
         };
 
         // Fast path for a single bounded/unbounded range.

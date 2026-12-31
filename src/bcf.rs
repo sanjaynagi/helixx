@@ -4,16 +4,15 @@
 //! and uncompressed BCF files, automatic sibling `.csi` random-access seeking when available,
 //! `load_dosages`, `qc_scan`, `multi_pop_counts`, and `scan_windows`.
 use crate::{
-    Callable, Counts, Region, Result, Window, Windows,
+    Callable, Counts, Region, Result, Window,
     io::{
-        DosageBlock, Filter, QcAccumulator, QcSummary, Query, RegionQuery, resolve_population_map,
-        resolve_sample_indices,
+        DosageBlock, Filter, QcAccumulator, QcSummary, Query, RegionQuery, detect_gzip,
+        open_maybe_gzip, resolve_population_map, resolve_sample_indices, scan_windows_via,
     },
 };
 use std::{
     collections::HashMap,
-    fs::File,
-    io::{BufReader, Read},
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -60,34 +59,8 @@ fn read_u32_opt(r: &mut impl Read) -> Result<Option<u32>> {
     Ok(Some(u32::from_le_bytes(b)))
 }
 
-fn detect_gzip(path: &Path) -> Result<bool> {
-    let mut f = File::open(path)?;
-    let mut m = [0u8; 2];
-    Ok(f.read(&mut m)? == 2 && m == [0x1f, 0x8b])
-}
-
 fn open_bcf_stream(path: &Path, is_gzip: bool, offset: u64) -> Result<Box<dyn Read>> {
-    use std::io::{Seek, SeekFrom};
-    let mut f = File::open(path)?;
-    if is_gzip {
-        #[cfg(feature = "gzip")]
-        {
-            Ok(Box::new(BufReader::with_capacity(
-                256 * 1024,
-                flate2::read::MultiGzDecoder::new(f),
-            )))
-        }
-        #[cfg(not(feature = "gzip"))]
-        {
-            let _ = (&mut f, offset);
-            Err("BGZF BCF support requires compiling with the `gzip` feature".into())
-        }
-    } else {
-        if offset > 0 {
-            f.seek(SeekFrom::Start(offset))?;
-        }
-        Ok(Box::new(BufReader::with_capacity(256 * 1024, f)))
-    }
+    Ok(open_maybe_gzip(path, is_gzip, offset, "BGZF BCF")?)
 }
 
 /// Extract `ID=<name>` and optional `IDX=<n>` from a BCF/VCF `##contig` / `##FILTER` / `##FORMAT` line,
@@ -967,29 +940,22 @@ impl BcfDataset {
         options: BcfOptions<'_>,
         emit: impl FnMut(Window),
     ) -> Result<usize> {
-        let mut windows = Windows::with_mask(q.region, options.callable, emit)?;
-        let pb = crate::progress::Task::spinner(format!("bcf scan ({})", q.contig), "variants");
-        let mut push_err = None;
-        let emitted = self.multi_pop_counts(
-            q.contig,
+        scan_windows_via(
             q.region,
-            &[q.populations[0], q.populations[1]],
-            q.filter,
-            options,
-            |pos, counts| {
-                pb.inc(1);
-                if push_err.is_none()
-                    && let Err(e) = windows.push(pos, [counts[0], counts[1]])
-                {
-                    push_err = Some(e);
-                }
+            options.callable,
+            emit,
+            Some(format!("bcf scan ({})", q.contig)),
+            |on_site| {
+                self.multi_pop_counts(
+                    q.contig,
+                    q.region,
+                    &[q.populations[0], q.populations[1]],
+                    q.filter,
+                    options,
+                    |pos, counts| on_site(pos, counts),
+                )
             },
-        )?;
-        if let Some(e) = push_err {
-            return Err(e);
-        }
-        windows.finish();
-        Ok(emitted)
+        )
     }
 }
 

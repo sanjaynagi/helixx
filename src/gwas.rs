@@ -531,6 +531,7 @@ fn cholesky_spd(a: &[f64], m: usize) -> Option<Vec<f64>> {
             }
         };
 
+        #[cfg_attr(not(feature = "parallel"), allow(unused_mut))]
         let mut ran_par = false;
         #[cfg(feature = "parallel")]
         if tail_rows >= 96 {

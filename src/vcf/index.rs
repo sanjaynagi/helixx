@@ -17,6 +17,8 @@ struct Chunk {
     end: u64,
 }
 
+type BinMap = HashMap<u32, Vec<Chunk>>;
+
 #[derive(Debug, Clone)]
 pub(crate) struct RegionIndex {
     min_shift: u32,
@@ -109,6 +111,61 @@ impl RegionIndex {
         }
     }
 
+    fn parse_nul_names(bytes: &[u8], cap: usize) -> HashMap<String, usize> {
+        let mut names = HashMap::with_capacity(cap);
+        let mut idx = 0usize;
+        for part in bytes.split(|&b| b == 0) {
+            if part.is_empty() {
+                continue;
+            }
+            if let Ok(s) = std::str::from_utf8(part) {
+                names.insert(s.to_owned(), idx);
+                idx += 1;
+            }
+        }
+        names
+    }
+
+    fn read_ref_bins(
+        r: &mut impl Read,
+        n_ref: usize,
+        is_csi: bool,
+    ) -> Result<(Vec<BinMap>, Vec<Vec<u64>>)> {
+        let kind = if is_csi { "CSI" } else { "tabix" };
+        let mut bins = Vec::with_capacity(n_ref);
+        let mut linear = Vec::with_capacity(if is_csi { 0 } else { n_ref });
+        for _ in 0..n_ref {
+            let n_bin =
+                usize::try_from(read_i32(r)?).map_err(|_| format!("negative {kind} n_bin"))?;
+            let mut bmap = HashMap::with_capacity(n_bin);
+            for _ in 0..n_bin {
+                let bin = read_u32(r)?;
+                if is_csi {
+                    let _loffset = read_u64(r)?;
+                }
+                let n_chunk = usize::try_from(read_i32(r)?)
+                    .map_err(|_| format!("negative {kind} n_chunk"))?;
+                let mut chunks = Vec::with_capacity(n_chunk);
+                for _ in 0..n_chunk {
+                    let beg = read_u64(r)?;
+                    let end = read_u64(r)?;
+                    chunks.push(Chunk { beg, end });
+                }
+                bmap.insert(bin, chunks);
+            }
+            if !is_csi {
+                let n_intv = usize::try_from(read_i32(r)?).map_err(|_| "negative tabix n_intv")?;
+                let mut lin = Vec::with_capacity(n_intv);
+                for _ in 0..n_intv {
+                    lin.push(read_u64(r)?);
+                }
+                linear.push(lin);
+            }
+            bins.push(bmap);
+        }
+        Ok((bins, linear))
+    }
+
     fn read_tabix(r: &mut impl Read) -> Result<Self> {
         let n_ref = usize::try_from(read_i32(r)?).map_err(|_| "negative tabix n_ref")?;
         let _format = read_i32(r)?;
@@ -120,42 +177,8 @@ impl RegionIndex {
         let l_nm = read_u32(r)? as usize;
         let mut nm = vec![0u8; l_nm];
         r.read_exact(&mut nm)?;
-        let mut names = HashMap::with_capacity(n_ref);
-        let mut idx = 0usize;
-        for part in nm.split(|&b| b == 0) {
-            if part.is_empty() {
-                continue;
-            }
-            if let Ok(s) = std::str::from_utf8(part) {
-                names.insert(s.to_owned(), idx);
-                idx += 1;
-            }
-        }
-        let mut bins = Vec::with_capacity(n_ref);
-        let mut linear = Vec::with_capacity(n_ref);
-        for _ in 0..n_ref {
-            let n_bin = usize::try_from(read_i32(r)?).map_err(|_| "negative tabix n_bin")?;
-            let mut bmap = HashMap::with_capacity(n_bin);
-            for _ in 0..n_bin {
-                let bin = read_u32(r)?;
-                let n_chunk =
-                    usize::try_from(read_i32(r)?).map_err(|_| "negative tabix n_chunk")?;
-                let mut chunks = Vec::with_capacity(n_chunk);
-                for _ in 0..n_chunk {
-                    let beg = read_u64(r)?;
-                    let end = read_u64(r)?;
-                    chunks.push(Chunk { beg, end });
-                }
-                bmap.insert(bin, chunks);
-            }
-            let n_intv = usize::try_from(read_i32(r)?).map_err(|_| "negative tabix n_intv")?;
-            let mut lin = Vec::with_capacity(n_intv);
-            for _ in 0..n_intv {
-                lin.push(read_u64(r)?);
-            }
-            bins.push(bmap);
-            linear.push(lin);
-        }
+        let names = Self::parse_nul_names(&nm, n_ref);
+        let (bins, linear) = Self::read_ref_bins(r, n_ref, false)?;
         Ok(Self {
             min_shift: 14,
             depth: 5,
@@ -178,44 +201,19 @@ impl RegionIndex {
         let mut aux = vec![0u8; l_aux];
         r.read_exact(&mut aux)?;
         // Tabix-style aux holds NUL-separated sequence names after a 28-byte header when present.
-        let mut names = HashMap::new();
-        if l_aux > 28 {
-            let mut idx = 0usize;
-            for part in aux[28..].split(|&b| b == 0) {
-                if part.is_empty() {
-                    continue;
-                }
-                if let Ok(s) = std::str::from_utf8(part) {
-                    names.insert(s.to_owned(), idx);
-                    idx += 1;
-                }
-            }
-        }
+        let names = if l_aux > 28 {
+            Self::parse_nul_names(&aux[28..], 0)
+        } else {
+            HashMap::new()
+        };
         let n_ref = usize::try_from(read_i32(r)?).map_err(|_| "negative CSI n_ref")?;
-        let mut bins = Vec::with_capacity(n_ref);
-        for _ in 0..n_ref {
-            let n_bin = usize::try_from(read_i32(r)?).map_err(|_| "negative CSI n_bin")?;
-            let mut bmap = HashMap::with_capacity(n_bin);
-            for _ in 0..n_bin {
-                let bin = read_u32(r)?;
-                let _loffset = read_u64(r)?;
-                let n_chunk = usize::try_from(read_i32(r)?).map_err(|_| "negative CSI n_chunk")?;
-                let mut chunks = Vec::with_capacity(n_chunk);
-                for _ in 0..n_chunk {
-                    let beg = read_u64(r)?;
-                    let end = read_u64(r)?;
-                    chunks.push(Chunk { beg, end });
-                }
-                bmap.insert(bin, chunks);
-            }
-            bins.push(bmap);
-        }
+        let (bins, linear) = Self::read_ref_bins(r, n_ref, true)?;
         Ok(Self {
             min_shift,
             depth,
             names,
             bins,
-            linear: Vec::new(),
+            linear,
         })
     }
 
