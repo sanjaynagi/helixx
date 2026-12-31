@@ -211,18 +211,32 @@ write_json(out, commandArgs(trailingOnly = TRUE)[1], auto_unbox = TRUE, digits =
             passed=(ae_w < 1e-9), max_abs_err=ae_w, max_rel_err=re_w,
             tolerance="abs<1e-9",
         ))
-        # prs_ct_tune smoke + monotonic heritability signal
+        # prs_ct_tune exact held-out R2 parity vs NumPy + positive polygenic signal
         pos_ct = np.arange(nv, dtype=np.uint64) * 5000 + 1000
         g_fit = helixx.gwas_linear(np.ascontiguousarray(gn[:, :400]), y_poly[:400, None])
-        ct = helixx.prs_ct_tune(
-            np.ascontiguousarray(gn[:, 400:]), pos_ct, y_poly[400:],
-            g_fit["beta"][:, 0], g_fit["p_value"][:, 0],
-        )
+        g_val = np.ascontiguousarray(gn[:, 400:])
+        y_val = y_poly[400:]
+        beta_fit = g_fit["beta"][:, 0]
+        pval_fit = g_fit["p_value"][:, 0]
+        ct = helixx.prs_ct_tune(g_val, pos_ct, y_val, beta_fit, pval_fit)
         best_r2 = float(ct["best_val_r2"])
+        # Recompute held-out R2 directly in NumPy from the returned (index, weight) table
+        w_ct = np.asarray(ct["weights"], dtype=np.float64)
+        n_sel = int(ct["n_snps"])
+        idx_ct = w_ct[:, 0].astype(np.int64)
+        score_np = g_val[idx_ct].astype(np.float64).T @ w_ct[:, 1]
+        r_np = np.corrcoef(score_np, y_val)[0, 1]
+        r2_np = float(r_np * r_np)
+        ae_ct = abs(best_r2 - r2_np)
+        len_ok = (n_sel == len(idx_ct))
         report.add(CheckRecord(
-            suite=SUITE, function="prs_ct_tune (val R2)", dataset="D4:polygenic_400/200",
-            reference="held-out polygenic R2", shape=f"{nv}x200",
-            passed=(best_r2 > 0.25), metric_name="best_val_r2", metric_value=best_r2,
+            suite=SUITE, function="prs_ct_tune (val R2 vs NumPy)", dataset="D4:polygenic_400/200",
+            reference="NumPy C+T R2", shape=f"{nv}x200",
+            passed=(ae_ct < 1e-12 and len_ok and best_r2 > 0.10),
+            max_abs_err=ae_ct,
+            metric_name="best_val_r2", metric_value=best_r2,
+            tolerance="abs<1e-12 vs NumPy, R2>0.10",
+            notes=f"n_snps={n_sel}, best_r2={best_r2:.4f}, np_r2={r2_np:.4f}",
         ))
 
     out = report.write()

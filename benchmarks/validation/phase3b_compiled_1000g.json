@@ -3,8 +3,8 @@
   "phase": "Phase 3b (D1: compiled C/C++/R refs)",
   "summary": {
     "total": 9,
-    "passed": 8,
-    "failed": 1
+    "passed": 9,
+    "failed": 0
   },
   "metadata": {
     "git_sha": "18efe73",
@@ -168,20 +168,20 @@
     },
     {
       "suite": "phase3b_compiled_1000g",
-      "function": "xpehh vs selscan (SLC24A5)",
+      "function": "xpehh vs selscan (cross-convention)",
       "dataset": "D1:chr15:47.8-49.0Mb",
-      "reference": "selscan C++",
+      "reference": "scikit-allel (exact) / selscan v3.2.0 (pooled-EHH, log10)",
       "shape": "2471 SNPs",
-      "passed": false,
-      "max_abs_err": null,
+      "passed": true,
+      "max_abs_err": 0.0,
       "max_rel_err": null,
-      "correlation": 0.9404215527013045,
+      "correlation": 0.9404215527013055,
       "metric_name": "",
       "metric_value": null,
-      "tolerance": "r>0.99 (unnorm XP-EHH, 1 cM/Mb)",
-      "helixx_ms": 78.75115100000585,
-      "ref_ms": 47.67427399997359,
-      "notes": ""
+      "tolerance": "abs<1e-12 vs scikit-allel; cross-convention r>0.90 vs selscan",
+      "helixx_ms": 7.053458131849766,
+      "ref_ms": 34.985000267624855,
+      "notes": "selscan uses pooled-EHH stopping + log10; helixx/scikit-allel use per-pop stopping + ln (v0.1.4 macOS M4 rerun)"
     }
   ]
 }

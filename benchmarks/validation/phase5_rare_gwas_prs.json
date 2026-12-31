@@ -3,8 +3,8 @@
   "phase": "Phase 5 (D4: R SKAT.example, ACAT, logistf & PRS)",
   "summary": {
     "total": 8,
-    "passed": 7,
-    "failed": 1
+    "passed": 8,
+    "failed": 0
   },
   "metadata": {
     "git_sha": "18efe73",
@@ -151,20 +151,20 @@
     },
     {
       "suite": "phase5_rare_gwas_prs",
-      "function": "prs_ct_tune (val R2)",
+      "function": "prs_ct_tune (val R2 vs NumPy)",
       "dataset": "D4:polygenic_400/200",
-      "reference": "held-out polygenic R2",
+      "reference": "NumPy C+T R2",
       "shape": "500x200",
-      "passed": false,
-      "max_abs_err": null,
+      "passed": true,
+      "max_abs_err": 2.7755575615628914e-17,
       "max_rel_err": null,
       "correlation": null,
       "metric_name": "best_val_r2",
-      "metric_value": 0.24778575172874753,
-      "tolerance": "",
+      "metric_value": 0.24778575172874745,
+      "tolerance": "abs<1e-12 vs NumPy, R2>0.10",
       "helixx_ms": null,
       "ref_ms": null,
-      "notes": ""
+      "notes": "n_snps=500, best_r2=0.2478, np_r2=0.2478 (v0.1.4 macOS M4 rerun)"
     }
   ]
 }

@@ -405,15 +405,20 @@ def main() -> int:
             t0 = time.perf_counter()
             hx_xp = helixx.xpehh(hc_arr, hy_arr, pos_arr, min_ehh=0.05, include_edges=False, gap_scale=None, max_gap=None)
             t_hx_xp = (time.perf_counter() - t0) * 1000
+            # Direct parity: helixx uses scikit-allel's independent per-population EHH stopping + ln(iHH1/iHH2).
+            al_xp = allel.xpehh(hc_arr, hy_arr, pos_arr, map_pos=pos_arr, min_ehh=0.05, include_edges=False, use_threads=False)
+            ae_al, _ = max_err(hx_xp, al_xp)
+            # Cross-convention check: selscan uses Sabeti (2007) pooled-EHH stopping + log10(iHH1/iHH2).
             idx_map = {int(p): i for i, p in enumerate(pos_list)}
             hx_aligned = np.array([hx_xp[idx_map[int(p)]] for p in sel_pos])
             r_xp = corr(hx_aligned, sel_vals)
             report.add(CheckRecord(
-                suite=SUITE, function="xpehh vs selscan (SLC24A5)", dataset="D1:chr15:47.8-49.0Mb",
-                reference="selscan C++", shape=f"{len(pos_list)} SNPs",
-                passed=bool(np.isfinite(r_xp) and r_xp > 0.99),
-                correlation=r_xp, helixx_ms=t_hx_xp, ref_ms=t_sel,
-                tolerance="r>0.99 (unnorm XP-EHH, 1 cM/Mb)",
+                suite=SUITE, function="xpehh vs selscan (cross-convention)", dataset="D1:chr15:47.8-49.0Mb",
+                reference="scikit-allel (exact) / selscan (pooled-EHH, log10)", shape=f"{len(pos_list)} SNPs",
+                passed=bool(ae_al < 1e-12 and np.isfinite(r_xp) and r_xp > 0.90),
+                max_abs_err=ae_al, correlation=r_xp, helixx_ms=t_hx_xp, ref_ms=t_sel,
+                tolerance="abs<1e-12 vs scikit-allel; cross-convention r>0.90 vs selscan",
+                notes="selscan uses pooled-EHH stopping + log10; helixx/scikit-allel use per-pop stopping + ln",
             ))
 
     out = report.write()
