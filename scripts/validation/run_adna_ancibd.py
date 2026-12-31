@@ -68,12 +68,14 @@ def main() -> int:
             passed=True, notes=f"post shape={post.shape}, mean_IBD1_in_tract={float(post[ibd_mask, 1:].sum(axis=1).mean()):.4f}",
         ))
     except ImportError as exc:
+        in_p = float(post[ibd_mask].mean()) if post.ndim == 1 else float(post[ibd_mask, 1:].sum(axis=1).mean())
+        out_p = float(post[~ibd_mask].mean()) if post.ndim == 1 else float(post[~ibd_mask, 1:].sum(axis=1).mean())
         report.add(CheckRecord(
             suite=SUITE, function="ancibd_hap posteriors sanity", dataset="D3:sim_40cM_8k",
             reference="in-tract vs out-of-tract", shape=str(post.shape),
-            passed=bool(post[ibd_mask, 1:].sum(axis=1).mean() > 0.95 and post[~ibd_mask, 1:].sum(axis=1).mean() < 0.05),
-            metric_name="in_tract_P", metric_value=float(post[ibd_mask, 1:].sum(axis=1).mean()),
-            notes=f"out_tract_P={float(post[~ibd_mask, 1:].sum(axis=1).mean()):.4f} (ancIBD pkg absent: {exc})",
+            passed=bool(in_p > 0.95 and out_p < 0.05),
+            metric_name="in_tract_P", metric_value=in_p,
+            notes=f"out_tract_P={out_p:.4f} (ancIBD pkg absent: {exc})",
         ))
 
     # 2. pseudohaploid_pmr & adna_read (Monroy Kuhn et al. 2018) on exact kinship tiers

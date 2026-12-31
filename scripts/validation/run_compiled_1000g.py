@@ -294,7 +294,11 @@ def main() -> int:
             _, _, gn_ld = helixx.read_pgen_dosages(str(ld_p), "22", 20_000_000, 23_000_000)
             r2_hx = sp_dist.squareform(helixx.rogers_huff_r(gn_ld) ** 2)
             subprocess.run([plink2, "--pfile", str(ld_p), "--r2-unphased", "square", "--out", str(tmp / "r2")], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            r2_p2 = np.loadtxt(tmp / "r2.unphased.vcor1") if (tmp / "r2.unphased.vcor1").exists() else np.loadtxt(tmp / "r2.vcor1")
+            r2_candidates = sorted(tmp.glob("r2*.vcor*")) + sorted(tmp.glob("r2*.unphased.vcor*"))
+            r2_file = next((p for p in r2_candidates if not p.name.endswith(".vars") and not p.name.endswith(".log")), None)
+            if r2_file is None:
+                raise FileNotFoundError(f"PLINK2 r2 output not found in {sorted(p.name for p in tmp.glob('r2*'))}")
+            r2_p2 = np.loadtxt(r2_file)
             iu_ld = np.triu_indices(gn_ld.shape[0], k=1)
             ae_r2, re_r2 = max_err(r2_hx[iu_ld], r2_p2[iu_ld])
             report.add(CheckRecord(
