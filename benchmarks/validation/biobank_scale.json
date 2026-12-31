@@ -1,0 +1,114 @@
+{
+  "suite": "biobank_scale",
+  "git_sha": "4618694",
+  "platform": "Linux-7.0.0-1022-gcp-x86_64-with-glibc2.39",
+  "cpu_model": "Intel(R) Xeon(R) CPU @ 2.80GHz",
+  "cpu_count": 16,
+  "timestamp_utc": "2026-12-31T13:14:18Z",
+  "results": [
+    {
+      "n_samples": 2500,
+      "n_variants_total": 20000,
+      "n_variants_gwas": 1000,
+      "bed_mb": 11.9,
+      "pgen_mb": 7.0,
+      "qc_20k": {
+        "helixx_ms": 475.34,
+        "helixx_rss_mb": 42.6,
+        "plink2_ms": 25.12,
+        "plink2_rss_mb": 18.1,
+        "speedup_vs_plink2": 0.05
+      },
+      "read_1k": {
+        "bed_ms": 69.64,
+        "bed_rss_mb": 42.9,
+        "pgen_ms": 68.3,
+        "pgen_rss_mb": 42.7
+      },
+      "gwas_linear_1k": {
+        "helixx_compute_ms": 1.42,
+        "helixx_total_rss_mb": 51.4,
+        "plink2_e2e_ms": 11.61,
+        "plink2_rss_mb": 9.9
+      }
+    },
+    {
+      "n_samples": 25000,
+      "n_variants_total": 20000,
+      "n_variants_gwas": 1000,
+      "bed_mb": 119.2,
+      "pgen_mb": 69.1,
+      "qc_20k": {
+        "helixx_ms": 4136.5,
+        "helixx_rss_mb": 46.2,
+        "plink2_ms": 90.85,
+        "plink2_rss_mb": 127.6,
+        "speedup_vs_plink2": 0.02
+      },
+      "read_1k": {
+        "bed_ms": 92.26,
+        "bed_rss_mb": 67.6,
+        "pgen_ms": 91.0,
+        "pgen_rss_mb": 67.3
+      },
+      "gwas_linear_1k": {
+        "helixx_compute_ms": 4.76,
+        "helixx_total_rss_mb": 76.3,
+        "plink2_e2e_ms": 25.94,
+        "plink2_rss_mb": 19.3
+      }
+    },
+    {
+      "n_samples": 100000,
+      "n_variants_total": 20000,
+      "n_variants_gwas": 1000,
+      "bed_mb": 476.8,
+      "pgen_mb": 279.4,
+      "qc_20k": {
+        "helixx_ms": 18183.03,
+        "helixx_rss_mb": 61.8,
+        "plink2_ms": 297.57,
+        "plink2_rss_mb": 492.6,
+        "speedup_vs_plink2": 0.02
+      },
+      "read_1k": {
+        "bed_ms": 168.34,
+        "bed_rss_mb": 152.3,
+        "pgen_ms": 166.33,
+        "pgen_rss_mb": 152.1
+      },
+      "gwas_linear_1k": {
+        "helixx_compute_ms": 11.5,
+        "helixx_total_rss_mb": 159.3,
+        "plink2_e2e_ms": 79.92,
+        "plink2_rss_mb": 51.1
+      }
+    },
+    {
+      "n_samples": 500000,
+      "n_variants_total": 20000,
+      "n_variants_gwas": 1000,
+      "bed_mb": 2384.2,
+      "pgen_mb": 1395.2,
+      "qc_20k": {
+        "helixx_ms": 111338.16,
+        "helixx_rss_mb": 140.4,
+        "plink2_ms": 1185.87,
+        "plink2_rss_mb": 2402.8,
+        "speedup_vs_plink2": 0.01
+      },
+      "read_1k": {
+        "bed_ms": 572.24,
+        "bed_rss_mb": 603.8,
+        "pgen_ms": 587.62,
+        "pgen_rss_mb": 603.4
+      },
+      "gwas_linear_1k": {
+        "helixx_compute_ms": 54.13,
+        "helixx_total_rss_mb": 606.1,
+        "plink2_e2e_ms": 367.9,
+        "plink2_rss_mb": 218.6
+      }
+    }
+  ]
+}
