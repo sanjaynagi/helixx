@@ -582,12 +582,12 @@ def architecture():
     # Illustrative plots only. All paths and markers remain vector in PDF.
     for x, s, caption in zip(
         cols,
-        ["PopGen & selection", "LD, IBD & ROH", "StatGen & GWAS", "Ancient DNA & IBD2"],
+        ["PopGen & selection", "LD, IBD & ROH", "StatGen & GWAS", "Ancient DNA & tree seqs"],
         [
             "π   ·   FST   ·   XP-EHH",
             "LD r²   ·   IBD segments",
             "PCA   ·   Manhattan plot",
-            "IBD0   /   IBD1   /   IBD2",
+            "PMR   ·   qpDstat   ·   ancIBD",
         ],
     ):
         box(x - 63, 241, 126, 94, "#F4F8FC", 6)

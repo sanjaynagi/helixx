@@ -1249,7 +1249,7 @@ fn integrate_ihh_from(
     mut prev_ehh: f64,
     mut next_ehh: impl FnMut(usize) -> f64,
 ) -> Option<f64> {
-    if prev_ehh < min_ehh {
+    if prev_ehh <= min_ehh {
         return Some(0.0);
     }
     let mut sum = 0.0f64;
@@ -1273,7 +1273,7 @@ fn integrate_ihh_from(
         let cur_ehh = next_ehh(r);
         sum += 0.5 * (prev_ehh + cur_ehh) * gap;
         prev_ehh = cur_ehh;
-        if cur_ehh < min_ehh {
+        if cur_ehh <= min_ehh {
             reached = true;
             break;
         }

@@ -576,7 +576,14 @@ impl VariantTile {
             for i in 0..m {
                 pred += ds[i] * beta[i];
             }
-            let mu = (0.5 * pred).clamp(eps, 1.0 - eps);
+            let mu = 0.5 * pred;
+            if mu <= eps || mu >= 1.0 - eps {
+                self.z[dst] = 0.0;
+                self.sd[dst] = 0.0;
+                self.m2[dst] = 0.0;
+                self.q2[dst] = 0.0;
+                continue;
+            }
             let q = 1.0 - mu;
             self.z[dst] = g as f64 - 2.0 * mu;
             self.sd[dst] = (mu * q).sqrt();
@@ -668,8 +675,9 @@ fn split_bands<'a, T>(mut slice: &'a mut [T], lengths: &[usize]) -> Vec<&'a mut 
 ///
 /// - `dosages`: row-major `(n_variants, n_samples)` diploid dosages (`0, 1, 2`, `<0` missing).
 /// - `pcs`: row-major `(n_samples, n_pcs)` principal component coordinates (e.g. from `pca::pca`).
-/// - `maf_thresh`: clip individual-specific allele frequencies to `[maf_thresh, 1 - maf_thresh]`
-///   (Conomos et al. default `0.01`).
+/// - `maf_thresh`: exclude (mask) individual-specific allele frequencies outside
+///   `(maf_thresh, 1 - maf_thresh)` from both kinship and IBD0 estimation, matching
+///   Conomos et al. (2016) Eq. 4 and `sgkit.pc_relate` (default `0.01`).
 pub fn pc_relate(
     dosages: &[i8],
     n_variants: usize,

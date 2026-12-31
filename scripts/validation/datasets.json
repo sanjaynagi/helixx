@@ -1,0 +1,106 @@
+{
+  "schema_version": 1,
+  "baseline_tag": "v0.1.0",
+  "baseline_commit": "0093933",
+  "cache_dir": "bench-data/validation",
+  "budget_usd_hard_cap": 10.0,
+  "datasets": {
+    "D1_1000g_phase3": {
+      "name": "1000 Genomes Project Phase 3 (v5a)",
+      "description": "Full chr22, genome-wide LD-pruned autosomes (chr1-22), targeted LCT (chr2:134-138 Mb) and SLC24A5 (chr15:46-50 Mb), plus integrated sample panel and pedigree.",
+      "license": "Open / public research use (IGSR / 1000 Genomes Project)",
+      "source_base": "https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/release/20130502/",
+      "files": [
+        {
+          "name": "integrated_call_samples_v3.20130502.ALL.panel",
+          "url": "https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/release/20130502/integrated_call_samples_v3.20130502.ALL.panel",
+          "sha256": null,
+          "status": "pending_fetch"
+        },
+        {
+          "name": "ALL.chr22.phase3_shapeit2_mvncall_integrated_v5b.20130502.genotypes.vcf.gz",
+          "url": "https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/release/20130502/ALL.chr22.phase3_shapeit2_mvncall_integrated_v5b.20130502.genotypes.vcf.gz",
+          "sha256": null,
+          "status": "pending_fetch"
+        },
+        {
+          "name": "ALL.chr22.phase3_shapeit2_mvncall_integrated_v5b.20130502.genotypes.vcf.gz.tbi",
+          "url": "https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/release/20130502/ALL.chr22.phase3_shapeit2_mvncall_integrated_v5b.20130502.genotypes.vcf.gz.tbi",
+          "sha256": null,
+          "status": "pending_fetch"
+        },
+        {
+          "name": "integrated_call_samples_v3.20200731.ALL.ped",
+          "url": "https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/release/20130502/integrated_call_samples_v3.20200731.ALL.ped",
+          "sha256": null,
+          "status": "pending_fetch"
+        }
+      ],
+      "regions": [
+        {"label": "LCT", "chrom": "2", "start": 134000000, "end": 138000000},
+        {"label": "SLC24A5", "chrom": "15", "start": 46000000, "end": 50000000}
+      ]
+    },
+    "D2_ag3_ag1000g": {
+      "name": "MalariaGEN Ag3 / Ag1000G original wild-caught sample sets",
+      "description": "Original Ag1000G cohorts (e.g. AG1000G-GH, AG1000G-BF-A, AG1000G-UG; exact IDs resolved via malariagen_data.Ag3().sample_sets() at runtime) streamed from public GCS in us-central1 ($0 egress). Replaces local Bouake panel.",
+      "license": "Open / CC-BY-4.0 (MalariaGEN Vector Observatory)",
+      "preferred_sample_sets": ["AG1000G-GH", "AG1000G-BF-A", "AG1000G-UG"],
+      "regions": [
+        {"label": "Vgsc", "chrom": "2L", "start": 2000000, "end": 3000000},
+        {"label": "Ace1", "chrom": "2R", "start": 3200000, "end": 3800000},
+        {"label": "Cyp6p", "chrom": "2R", "start": 28000000, "end": 29000000},
+        {"label": "neutral_3L", "chrom": "3L", "start": 15000000, "end": 16000000}
+      ],
+      "status": "pending_fetch"
+    },
+    "D3_adna_ancibd": {
+      "name": "Published ancient-DNA & ancIBD reference datasets",
+      "description": "Official ancIBD tutorial/example imputed dataset (Ringbauer et al. 2024), original READ example dataset (Monroy Kuhn et al. 2018), and a small published AADR subset for ADMIXTOOLS qpDstat/qp3Pop/qpF4ratio.",
+      "license": "Verify per-dataset terms before redistribution; never commit raw data",
+      "components": [
+        {"id": "ancibd_example", "ref": "hringbauer/ancIBD tutorial data", "status": "pending_fetch"},
+        {"id": "read_example", "ref": "jmmonroy/READ example data", "status": "pending_fetch"},
+        {"id": "aadr_subset", "ref": "Allen Ancient DNA Resource (Neanderthal/YRI/CEU/Chimp subset)", "status": "pending_fetch"}
+      ]
+    },
+    "D4_skat_gwas_prs": {
+      "name": "Original-author rare-variant & association benchmarks",
+      "description": "Official R SKAT package SKAT.example dataset (Wu et al. 2011) plus 1000G chr22 split cohorts with planted causal/null/separated phenotypes for GWAS, Firth, Burden, SKAT, ACAT, and PRS.",
+      "license": "GPL-2/3 (SKAT R package example data, loaded dynamically at runtime; never committed)",
+      "components": [
+        {"id": "skat_example", "ref": "R package SKAT data(SKAT.example)", "status": "pending_fetch"},
+        {"id": "1000g_planted_pheno", "ref": "Derived deterministically from D1 chr22", "status": "pending_fetch"}
+      ]
+    },
+    "D5_stdpopsim": {
+      "name": "stdpopsim / msprime published demographic models",
+      "description": "Deterministic coalescent simulations with exact ground-truth genealogies, IBD tracts, selective sweeps, ROH, and planted phenotypes.",
+      "license": "CC0 / generated deterministically on the fly",
+      "generated": true,
+      "models": [
+        {
+          "id": "HomSap_OutOfAfrica_3G09",
+          "species": "HomSap",
+          "model": "OutOfAfrica_3G09",
+          "contig": "chr22",
+          "left": 20000000,
+          "right": 25000000,
+          "samples": {"YRI": 40, "CEU": 40, "CHB": 40},
+          "seed": 20261231
+        },
+        {
+          "id": "AnoGam_generic_chr2L",
+          "species": "AnoGam",
+          "contig_length": 2000000,
+          "recombination_rate": 1.5e-8,
+          "mutation_rate": 3.5e-9,
+          "Ne": 100000,
+          "samples": 80,
+          "seed": 20261232
+        }
+      ],
+      "status": "ready"
+    }
+  }
+}

@@ -209,6 +209,54 @@ fn garud_pbs_ehh_and_xpehh() -> Result<()> {
 }
 
 #[test]
+fn xpehh_stops_at_exact_min_ehh_boundary() -> Result<()> {
+    // 4 haplotypes => C(4,2) = 6 pairs, so [0,0,0,1] yields EHH = 3/6 = 0.5 exactly.
+    // With min_ehh = 0.5, integration must stop AT step 1 (<= min_ehh), so variant 2
+    // must have zero effect on iHH centered at variant 0.
+    let h1_a: Vec<i8> = vec![
+        0, 0, 0, 0, // var 0: EHH = 1.0
+        0, 0, 0, 1, // var 1: EHH = 3/6 = 0.5 (exact min_ehh)
+        0, 0, 1, 1, // var 2: EHH = 1/6
+    ];
+    let h1_b: Vec<i8> = vec![
+        0, 0, 0, 0, // var 0: EHH = 1.0
+        0, 0, 0, 1, // var 1: EHH = 3/6 = 0.5 (exact min_ehh)
+        0, 1, 2, 3, // var 2: EHH = 0.0
+    ];
+    let h2: Vec<i8> = vec![
+        0, 0, 0, 0, //
+        0, 0, 0, 0, //
+        0, 0, 0, 1, //
+    ];
+    let opts = XpehhOptions {
+        min_ehh: 0.5,
+        include_edges: true,
+        ..Default::default()
+    };
+    let pos = [0, 10, 100];
+    let xp_a = selection::xpehh(&h1_a, &h2, 4, 4, &pos, opts)?;
+    let xp_b = selection::xpehh(&h1_b, &h2, 4, 4, &pos, opts)?;
+    assert_eq!(xp_a[0], xp_b[0]);
+    // Core variant with EHH == min_ehh also yields iHH = 0.0 (both directions stop immediately).
+    let h1_core_eq: Vec<i8> = vec![0, 0, 0, 1, 0, 0, 0, 1];
+    let h2_core_eq: Vec<i8> = vec![0, 0, 0, 0, 0, 0, 0, 1];
+    let xp_core = selection::xpehh(
+        &h1_core_eq,
+        &h2_core_eq,
+        4,
+        4,
+        &[0, 10],
+        XpehhOptions {
+            min_ehh: 0.5,
+            include_edges: true,
+            ..Default::default()
+        },
+    )?;
+    assert!(xp_core[0].is_infinite() && xp_core[0].is_sign_negative());
+    Ok(())
+}
+
+#[test]
 fn pca_exact_and_randomized() -> Result<()> {
     // 6 variants x 5 samples (both branches: n_samples <= n_variants and transposed)
     let gn = vec![

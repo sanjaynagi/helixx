@@ -232,6 +232,43 @@ fn pc_relate_streaming_large_n_fallback_matches_twin_and_unrelated() {
 }
 
 #[test]
+fn pc_relate_masks_out_of_bounds_individual_frequencies() {
+    // Variant 0 has constant predicted allele frequency mu = 0.5 for all 4 samples.
+    // Variant 1 has mu = 0.0 for samples 0, 1 and mu = 1.0 for samples 2, 3, so all
+    // four entries lie outside (maf_thresh, 1 - maf_thresh) and must be masked (not clipped).
+    let pcs = [-1.0f64, -1.0, 1.0, 1.0];
+    let dos_base = [0i8, 2, 0, 2];
+    let dos_with_oob = [0i8, 2, 0, 2, 0, 0, 2, 2];
+    let base = pc_relate::pc_relate(&dos_base, 1, 4, &pcs, 1, 0.05).unwrap();
+    let with_oob = pc_relate::pc_relate(&dos_with_oob, 2, 4, &pcs, 1, 0.05).unwrap();
+    assert_eq!(with_oob.phi, base.phi);
+    assert_eq!(with_oob.k0, base.k0);
+    assert_eq!(with_oob.k2, base.k2);
+
+    // Partial masking: verify exact Conomos Eq. 4 masking when mu is out of bounds for only some samples.
+    // With pcs = [-1, 0, 0, 1]:
+    // - Variant 0: [2, 0, 0, 2] is orthogonal to pcs => mu = 0.5 for all 4 samples.
+    // - Variant 1: [0, 0, 2, 2] gives mu = 0.5 + 0.5 * pc => 0.0 (masked), 0.5 (kept), 0.5 (kept), 1.0 (masked).
+    let pcs_partial = [-1.0f64, 0.0, 0.0, 1.0];
+    let dos_base_p = [2i8, 0, 0, 2];
+    let dos_partial = [2i8, 0, 0, 2, 0, 0, 2, 2];
+    let base_p = pc_relate::pc_relate(&dos_base_p, 1, 4, &pcs_partial, 1, 0.05).unwrap();
+    let res = pc_relate::pc_relate(&dos_partial, 2, 4, &pcs_partial, 1, 0.05).unwrap();
+    // Pairs involving sample 0 or 3 have variant 1 masked, so they match base_p exactly:
+    // (0,1)=0, (0,2)=1, (0,3)=2, (1,3)=4, (2,3)=5.
+    for idx in [0, 1, 2, 4, 5] {
+        assert!((res.phi[idx] - base_p.phi[idx]).abs() < 1e-12);
+        assert_eq!(res.k0[idx], base_p.k0[idx]);
+    }
+    // Pair (1, 2) is index 3: both variants are active.
+    // Variant 0: z = (-1, -1), sd = 0.5 => z1*z2 = +1, sd1*sd2 = 0.25, n_opp = 0.
+    // Variant 1: z = (-1, +1), sd = 0.5 => z1*z2 = -1, sd1*sd2 = 0.25, n_opp = 1.
+    // phi = (1 - 1) / (4 * 0.5) = 0.0; k0 = 1 / (2 * 2 * 0.25^2) = 4.0 (within 1e-10 OLS ridge).
+    assert!((res.phi[3] - 0.0).abs() < 1e-9, "got {}", res.phi[3]);
+    assert!((res.k0[3] - 4.0).abs() < 1e-9, "got {}", res.k0[3]);
+}
+
+#[test]
 fn bcf_uncompressed_v2_2_reads_dosages_and_filters() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("tiny.bcf");
