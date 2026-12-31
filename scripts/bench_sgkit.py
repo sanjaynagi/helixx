@@ -12,7 +12,6 @@ import dask
 import dask.array as da
 import numpy as np
 import sgkit
-import xarray as xr
 import zarr
 
 
@@ -128,9 +127,7 @@ def main() -> None:
         gn_f64 = gn.astype(np.float64)
         mask = calls < 0
         pos = np.cumsum(rng.integers(10, 100, size=nv)).astype(np.uint64)
-        cohorts2 = np.array([0] * 100 + [1] * 100, dtype=np.int32)
         cohorts3 = np.array([0] * 66 + [1] * 67 + [2] * 67, dtype=np.int32)
-        subpops3 = [list(range(66)), list(range(66, 133)), list(range(133, 200))]
 
         # Build sgkit datasets (eager numpy-backed xarray + single chunk dask for fairness)
         ds2 = sgkit.create_genotype_call_dataset(

@@ -6,6 +6,7 @@ Build first with:
   cargo build --release --features python --lib
 """
 
+import contextlib
 import shutil
 import sys
 import tempfile
@@ -13,8 +14,6 @@ from pathlib import Path
 
 import allel
 import numpy as np
-
-import contextlib
 
 if "--installed" in sys.argv:
     import helixx

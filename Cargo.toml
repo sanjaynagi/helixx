@@ -10,7 +10,7 @@ readme = "README.md"
 repository = "https://github.com/sanjaynagi/helixx"
 keywords = ["genetics", "genomics", "bioinformatics", "zarr", "popgen"]
 categories = ["science", "science::bioinformatics", "command-line-utilities"]
-exclude = ["bench-data/", "notebooks/", ".venv/", "scripts/", "PLAN.md", "BENCHMARKS.md"]
+exclude = ["bench-data/", "notebooks/", ".venv/", "scripts/", "python/", "benchmarks/", "manuscript/", "fuzz/", "PLAN.md", "BENCHMARKS.md"]
 
 [lib]
 name = "helixx"

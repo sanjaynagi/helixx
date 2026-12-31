@@ -32,7 +32,8 @@ import os
 import statistics
 import time
 import urllib.request
-from typing import Callable, TypeVar
+from collections.abc import Callable
+from typing import TypeVar
 
 import numpy as np
 
@@ -48,7 +49,7 @@ def detect_gce_zone() -> str:
         )
         with urllib.request.urlopen(req, timeout=1.0) as resp:
             return resp.read().decode().strip().split("/")[-1]
-    except Exception:
+    except OSError:
         return "unknown (not GCE / metadata blocked)"
 
 
@@ -121,7 +122,7 @@ def main() -> None:
 
     t0 = time.perf_counter()
     gt_np = np.asarray(ds["call_genotype"].values, dtype=np.int8)
-    pos_np = np.asarray(ds["variant_position"].values, dtype=np.uint64)
+    _ = np.asarray(ds["variant_position"].values, dtype=np.uint64)
     io_ag3_ms = (time.perf_counter() - t0) * 1e3
 
     n_sites, n_samples, ploidy = gt_np.shape

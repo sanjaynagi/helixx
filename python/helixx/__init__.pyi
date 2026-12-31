@@ -1,4 +1,6 @@
-from typing import Any, Literal, Sequence
+from collections.abc import Sequence
+from typing import Any, Literal
+
 import numpy as np
 from numpy.typing import NDArray
 
@@ -384,7 +386,6 @@ def ancibd_gp_ibd2(
     - Severson, Korneliussen & Moltke (2022), "LocalNgsRelate: a software tool for inferring IBD sharing along the genome between pairs of individuals from low-depth NGS data", DOI: ``10.1093/bioinformatics/btab732``.
     - Ringbauer et al. (2024), "Accurate detection of identity-by-descent segments in human ancient DNA", DOI: ``10.1038/s41588-023-01582-w``.
     """
-    ...
 def ancibd_gp_posteriors(
     gp: NDArray[np.float64],
     positions: NDArray[np.uint64],
@@ -413,7 +414,6 @@ def ancibd_gp_posteriors(
     - Severson, Korneliussen & Moltke (2022), "LocalNgsRelate: a software tool for inferring IBD sharing along the genome between pairs of individuals from low-depth NGS data", DOI: ``10.1093/bioinformatics/btab732``.
     - Ringbauer et al. (2024), "Accurate detection of identity-by-descent segments in human ancient DNA", DOI: ``10.1038/s41588-023-01582-w``.
     """
-    ...
 
 # GWAS, Rare-Variant Tests & PRS
 def gwas_linear(

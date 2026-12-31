@@ -5,7 +5,7 @@
 - **Streaming & Cloud I/O**: VCF Zarr (v2/v3, 0.4/0.5, local & `https://` / `s3://` / `gs://` with Range coalescing, SigV4, and Zarr v3 sharding), PLINK 1 (`.bed`/`.bim`/`.fam`), PLINK 2 (`.pgen`/`.pvar`/`.psam`), plain & Tabix/CSI-indexed gzipped/BGZF VCF, BCF v2.1/v2.2, `tskit` tree sequences (`.trees`), and BED / GFF3 / GTF intervals.
 - **Population Genetics**: windowed $\pi$, $D_{xy}$, Hudson's & Weir–Cockerham $F_{ST}$, all-pairs $F_{ST}$, SFS / joint SFS, Watterson's $\theta$, Tajima's $D$, Fay & Wu's $H$, Fu & Li's $D/F$, Garud's $H$ & $G$, PBS, EHH, XP-EHH, iHS, nSL, XP-nSL, phased & diploid LD (`D`, `D'`, `r`, `r²`, decay, pruning, clumping), `find_roh`, and phase-free IBD (`find_ibd` / IBIS).
 - **Statistical Genetics**: exact & randomized PCA, SQUAREM-accelerated ADMIXTURE EM, VanRaden/Yang GRM, bit-parallel KING kinship, PC-Relate, maximal unrelated sets, multi-trait FWL linear GWAS, IRLS + Firth logistic GWAS, rare-variant Burden / SKAT / ACAT gene scans, and PRS scoring, C+T tuning, & ridge estimation.
-- **Ancient DNA**: `ancIBD` 5-state continuous-time HMM (phased haplotype & diploid `GP` posteriors), bit-parallel pseudo-haploid PMR & `READ` relatedness, and genomic-block-jackknifed `qp_dstat` & `qp_f3`.
+- **Ancient DNA**: `ancIBD` 5-state continuous-time HMM (phased haplotype & diploid `GP` posteriors), 3-state unphased diploid `{IBD0, IBD1, IBD2}` HMM (`ancibd_gp_ibd2` / `ancibd_gp_posteriors`), bit-parallel pseudo-haploid PMR & `READ` relatedness, and genomic-block-jackknifed `qp_dstat` & `qp_f3`.
 - **Interactive UX**: automatic Braille + Line progress bars and spinners across CLI, terminal Python (`indicatif`), Marimo (`mo.status`), and Jupyter — with a 150 ms grace period so fast calls stay silent.
 
 ## Installation
@@ -79,7 +79,11 @@ Pass `--progress auto|always|never` or `--quiet` (`-q`), or set `HELIXX_PROGRESS
 ### Rust
 
 ```rust
-use helixx::{Callable, Region, Result, vcz::{Dataset, Filter, Options, Query}};
+use helixx::{
+    Callable, Region, Result,
+    io::{Filter, Query},
+    vcz::{Dataset, Options},
+};
 
 fn main() -> Result<()> {
     let ds = Dataset::open("tests/tiny.vcz")?;
@@ -125,7 +129,7 @@ fn main() -> Result<()> {
 ```sh
 cargo test --release --features cli
 cargo test --no-default-features
-python scripts/test_python.py
+python scripts/test_python.py --installed
 ```
 
 ## License

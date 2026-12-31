@@ -2,6 +2,10 @@
 /.venv/
 /bench-data/
 /notebooks/
+/dist/
 __pycache__/
 /.ruff_cache/
 **/.mpl/
+*.so
+*.pyd
+*.dylib

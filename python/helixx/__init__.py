@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _pkg_version
 from pathlib import Path
 from typing import Any
 
-from .helixx import *  # noqa: F403
+from .helixx import *
 from .helixx import (
     __all__ as _native_all,
+)
+from .helixx import (
     bcf_qc_scan,
     bcf_scan_windows,
     plink_qc_scan,
@@ -24,8 +28,6 @@ from .helixx import (
     vcz_qc_scan,
     vcz_scan_windows,
 )
-
-from importlib.metadata import PackageNotFoundError, version as _pkg_version
 
 try:
     __version__ = _pkg_version("helixx")
@@ -179,4 +181,4 @@ def qc_scan(
     raise ValueError(f"qc_scan does not yet support format {fmt!r}")
 
 
-__all__ = ["__version__", "read_dosages", "scan_windows", "qc_scan", *_native_all]
+__all__ = ["__version__", "read_dosages", "scan_windows", "qc_scan", *_native_all]  # noqa: PLE0604

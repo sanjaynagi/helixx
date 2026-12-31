@@ -13,7 +13,7 @@ requires-python = ">=3.10"
 dependencies = ["numpy>=1.24"]
 keywords = ["genetics", "genomics", "bioinformatics", "population-genetics", "gwas", "zarr"]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 3 - Alpha",
     "Intended Audience :: Science/Research",
     "License :: OSI Approved :: MIT License",
     "Operating System :: MacOS",
@@ -41,4 +41,7 @@ features = ["python"]
 python-source = "python"
 module-name = "helixx.helixx"
 strip = true
-exclude = ["bench-data/**", "notebooks/**", "scripts/**", "PLAN.md", "BENCHMARKS.md"]
+exclude = ["bench-data/**", "notebooks/**", "scripts/**", "benchmarks/**", "manuscript/**", "fuzz/**", "PLAN.md", "BENCHMARKS.md"]
+
+[tool.ruff.lint.per-file-ignores]
+"scripts/bench_sgkit.py" = ["BLE001"]
