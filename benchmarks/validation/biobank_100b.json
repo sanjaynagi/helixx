@@ -1,0 +1,65 @@
+{
+  "suite": "biobank_100b",
+  "git_sha": "ec2ddbf",
+  "platform": "Linux-7.0.0-1022-gcp-x86_64-with-glibc2.39",
+  "cpu_model": "Intel(R) Xeon(R) CPU @ 2.80GHz",
+  "cpu_count": 16,
+  "timestamp_utc": "2026-12-31T15:01:12Z",
+  "dataset": {
+    "n_samples": 1000000,
+    "n_variants": 100000,
+    "total_genotypes": 100000000000,
+    "bed_gb": 23.28,
+    "pgen_gb": 13.61
+  },
+  "plink_qc_scan_100b": {
+    "helixx": {
+      "ms": 23830.92,
+      "n_variants": 99999,
+      "rss_mb": 302.5
+    },
+    "plink2_ms": 8230.73,
+    "plink2_rss_mb": 15652.3
+  },
+  "plink_scan_windows_100b": {
+    "helixx": {
+      "ms": 227575.17,
+      "n_windows": 20,
+      "rss_mb": 358.6
+    }
+  },
+  "gwas_linear_100b": {
+    "helixx": {
+      "read_ms": 77992.59,
+      "compute_ms": 10415.82,
+      "total_ms": 88408.41,
+      "n_variants": 99999,
+      "rss_mb": 9916.0
+    },
+    "plink2_ms": 750157.32,
+    "plink2_rss_mb": 9857.4
+  },
+  "gwas_logistic_2b": {
+    "helixx": {
+      "read_ms": 1742.56,
+      "compute_ms": 11395.54,
+      "total_ms": 13138.09,
+      "n_variants": 1999,
+      "rss_mb": 2753.8
+    },
+    "plink2_ms": 31739.34,
+    "plink2_rss_mb": 999.6
+  },
+  "prs_score_100b": {
+    "helixx": {
+      "read_ms": 78178.65,
+      "compute_ms": 188345.62,
+      "total_ms": 266524.27,
+      "n_variants": 99999,
+      "score_std": 1.865386,
+      "rss_mb": 9915.8
+    },
+    "plink2_ms": 39346.02,
+    "plink2_rss_mb": 9188.0
+  }
+}
