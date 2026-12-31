@@ -3,6 +3,7 @@
 # Always sets a 90-minute safety auto-shutdown guard.
 set -euo pipefail
 
+export HOME="${HOME:-/root}"
 sudo shutdown -h +90 "helixx validation safety timeout" || true
 exec > >(tee -a /tmp/hx_validation.log) 2>&1
 echo "=== [$(date -u +%FT%TZ)] Starting helixx cloud validation ==="
@@ -49,8 +50,9 @@ if ! command -v admixture >/dev/null 2>&1; then
 fi
 
 if ! command -v selscan >/dev/null 2>&1; then
-  curl -fsSL "https://github.com/szpiech/selscan/releases/download/v2.0.3/selscan-linux-x86_64.zip" -o /tmp/selscan.zip \
-    && unzip -qo /tmp/selscan.zip -d /tmp/selscan_extract \
+  curl -fsSL "https://github.com/szpiech/selscan/releases/download/v3.2.0/selscan-3.2.0-linux-x86_64.tar.gz" -o /tmp/selscan.tgz \
+    && mkdir -p /tmp/selscan_extract \
+    && tar -xzf /tmp/selscan.tgz -C /tmp/selscan_extract \
     && find /tmp/selscan_extract -type f -name selscan -exec cp {} "$HOME/bin/selscan" \; && chmod +x "$HOME/bin/selscan" || echo "WARN: selscan install failed"
 fi
 

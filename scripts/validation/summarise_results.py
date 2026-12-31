@@ -27,6 +27,9 @@ def main() -> int:
     grand_total = 0
     grand_pass = 0
     for fp in files:
+        # Skip versioned re-benchmark snapshots (e.g. *_v014.json) so suites are not double-counted.
+        if "_v0" in fp.stem:
+            continue
         data = json.loads(fp.read_text())
         if "summary" not in data or "checks" not in data:
             continue
