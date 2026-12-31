@@ -1,4 +1,4 @@
-use helixx::ancibd::{AncIbdOptions, ancibd_gp, ancibd_hap, ancibd_posteriors_hap};
+use helixx::ancibd::{AncIbdOptions, ancibd_gp, ancibd_hap, ancibd_hap_posteriors};
 
 fn mat_mul_5(a: &[[f64; 5]; 5], b: &[[f64; 5]; 5]) -> [[f64; 5]; 5] {
     let mut out = [[0.0f64; 5]; 5];
@@ -104,7 +104,7 @@ fn ancibd_recovers_ibd_with_phase_switches_errors_and_missing() {
         post_thresh: 0.90,
         ..AncIbdOptions::default()
     };
-    let post = ancibd_posteriors_hap(&hp, &positions, &map_cm, Some(&af), ns, 0, 1, opts).unwrap();
+    let post = ancibd_hap_posteriors(&hp, &positions, &map_cm, Some(&af), ns, 0, 1, opts).unwrap();
     assert!(post[500] > 0.99, "mid-IBD posterior was {}", post[500]);
     assert!(post[100] < 0.1, "non-IBD posterior was {}", post[100]);
 

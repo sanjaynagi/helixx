@@ -1,5 +1,5 @@
 use helixx::{
-    Callable, Counts, Result, genotype, ld,
+    Callable, Counts, Result, diversity, ld,
     pca::{self, Scaler},
     selection::{self, XpehhOptions},
     sfs,
@@ -82,13 +82,13 @@ fn heterozygosity_and_weir_cockerham() -> Result<()> {
         -1, -1, -1, -1, -1, -1, // NaN
         0, 2, 1, 0, 1, 2, // het=3/3
     ];
-    let ho = genotype::observed_heterozygosity(&calls, 4, 3, 2)?;
+    let ho = diversity::observed_heterozygosity(&calls, 4, 3, 2)?;
     assert!((ho[0] - 1.0 / 3.0).abs() < 1e-12);
     assert!((ho[1] - 1.0).abs() < 1e-12);
     assert!(ho[2].is_nan());
     assert!((ho[3] - 1.0).abs() < 1e-12);
 
-    let hs = genotype::observed_heterozygosity_per_sample(&calls, 4, 3, 2)?;
+    let hs = diversity::observed_heterozygosity_per_sample(&calls, 4, 3, 2)?;
     assert!((hs[0] - 2.0 / 3.0).abs() < 1e-12);
     assert!((hs[1] - 1.0).abs() < 1e-12);
     assert!((hs[2] - 0.5).abs() < 1e-12);
@@ -97,11 +97,11 @@ fn heterozygosity_and_weir_cockerham() -> Result<()> {
         0, 0, 0, 0, 1, 1, 1, 1, // fixed difference -> FST = 1.0
         0, 1, 0, 1, 0, 1, 0, 1, // identical hets
     ];
-    let wc = genotype::weir_cockerham_fst(&wc_calls, 2, 4, &[&[0, 1], &[2, 3]], 1)?;
+    let wc = diversity::weir_cockerham_fst(&wc_calls, 2, 4, &[&[0, 1], &[2, 3]], 1)?;
     assert!((wc.site_fst(0) - 1.0).abs() < 1e-12);
     assert!(wc.site_fst(1) <= 0.0);
     assert!(wc.fst().is_finite());
-    assert!(genotype::weir_cockerham_fst(&wc_calls, 2, 4, &[&[0, 1]], 1).is_err());
+    assert!(diversity::weir_cockerham_fst(&wc_calls, 2, 4, &[&[0, 1]], 1).is_err());
     Ok(())
 }
 

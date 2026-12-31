@@ -179,7 +179,7 @@ with cm as tmp:
     qc = helixx.qc_scan("tests/tiny.vcz", "1", 1, 100)
     assert list(qc["positions"]) == [1, 4, 5, 10]
     assert len(qc["sample_ids"]) == 5
-    sids, dpos, dmat = helixx.load_dosages(
+    sids, dpos, dmat = helixx.read_vcz_dosages(
         "tests/tiny.vcz", "1", 1, 100, ["s0", "s1", "s2"]
     )
     assert sids == ["s0", "s1", "s2"]

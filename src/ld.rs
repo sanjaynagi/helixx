@@ -2984,3 +2984,141 @@ pub fn phased_ld_decay(
     }
     Ok(bins)
 }
+
+/// A greedy LD clump anchored by an index variant.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Clump {
+    pub index: usize,
+    pub p_value: f64,
+    /// Indices of variants absorbed into this clump (`r^2 >= r2_thresh`, `p <= p2_thresh`).
+    pub members: Vec<usize>,
+}
+
+struct ClumpArc {
+    neighbor: usize,
+    next: usize,
+}
+
+/// Greedy p-value-guided LD clumping (`PLINK2 --clump`) over precomputed `(i, j, r²)` edges.
+///
+/// Selects index variants with `p <= p1_thresh` in ascending p-value order (tie-breaking by
+/// index) and assigns any unclaimed neighbour with `r² >= r2_thresh` and `p <= p2_thresh`.
+///
+/// Optimized from `ideavolve` task `statgen_ld_clump` (4.82× portable speedup).
+pub fn ld_clump(
+    p_values: &[f64],
+    edges: &[(usize, usize, f64)],
+    p1_thresh: f64,
+    p2_thresh: f64,
+    r2_thresh: f64,
+) -> Result<Vec<Clump>> {
+    if !p1_thresh.is_finite() || !p2_thresh.is_finite() || !r2_thresh.is_finite() {
+        return Err("clumping thresholds must be finite".into());
+    }
+    if p1_thresh < 0.0 || p2_thresh < 0.0 || p1_thresh > p2_thresh {
+        return Err("clumping requires 0 <= p1_thresh <= p2_thresh".into());
+    }
+    let m = p_values.len();
+    for &p in p_values {
+        if p.is_finite() && !(0.0..=1.0).contains(&p) {
+            return Err("clumping p-values must be in [0, 1]".into());
+        }
+    }
+    for &(i, j, _) in edges {
+        if i >= m || j >= m {
+            return Err("clump edge index out of range".into());
+        }
+    }
+
+    let mut candidates: Vec<usize> = p_values
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &p)| (p.is_finite() && p <= p1_thresh).then_some(i))
+        .collect();
+    candidates
+        .sort_unstable_by(|&a, &b| p_values[a].total_cmp(&p_values[b]).then_with(|| a.cmp(&b)));
+
+    let mut is_candidate = vec![false; m];
+    for &idx in &candidates {
+        is_candidate[idx] = true;
+    }
+
+    let mut head = vec![usize::MAX; m];
+    let mut arcs = Vec::with_capacity(edges.len());
+    for &(i, j, r2) in edges {
+        if i == j || !r2.is_finite() || r2 < r2_thresh {
+            continue;
+        }
+        if !(p_values[i].is_finite() && p_values[i] <= p2_thresh)
+            || !(p_values[j].is_finite() && p_values[j] <= p2_thresh)
+        {
+            continue;
+        }
+        if is_candidate[i] {
+            let arc_idx = arcs.len();
+            arcs.push(ClumpArc {
+                neighbor: j,
+                next: head[i],
+            });
+            head[i] = arc_idx;
+        }
+        if is_candidate[j] {
+            let arc_idx = arcs.len();
+            arcs.push(ClumpArc {
+                neighbor: i,
+                next: head[j],
+            });
+            head[j] = arc_idx;
+        }
+    }
+
+    let mut claimed = vec![false; m];
+    let mut clumps = Vec::with_capacity(candidates.len());
+    for idx in candidates {
+        if claimed[idx] {
+            continue;
+        }
+        claimed[idx] = true;
+        let mut members = Vec::new();
+        let mut arc_idx = head[idx];
+        while arc_idx != usize::MAX {
+            let neighbor = arcs[arc_idx].neighbor;
+            if !claimed[neighbor] {
+                claimed[neighbor] = true;
+                members.push(neighbor);
+            }
+            arc_idx = arcs[arc_idx].next;
+        }
+        members.sort_unstable();
+        clumps.push(Clump {
+            index: idx,
+            p_value: p_values[idx],
+            members,
+        });
+    }
+    Ok(clumps)
+}
+
+/// Convenience wrapper for clumping directly from [`bounded_ld`] pairs.
+pub fn ld_clump_from_dosage_pairs(
+    p_values: &[f64],
+    pairs: &[LdPair],
+    p1_thresh: f64,
+    p2_thresh: f64,
+    r2_thresh: f64,
+) -> Result<Vec<Clump>> {
+    let edges: Vec<(usize, usize, f64)> = pairs.iter().map(|p| (p.i, p.j, p.r * p.r)).collect();
+    ld_clump(p_values, &edges, p1_thresh, p2_thresh, r2_thresh)
+}
+
+/// Convenience wrapper for clumping directly from [`phased_bounded_ld`] pairs.
+pub fn ld_clump_from_phased_pairs(
+    p_values: &[f64],
+    pairs: &[PhasedLdPair],
+    p1_thresh: f64,
+    p2_thresh: f64,
+    r2_thresh: f64,
+) -> Result<Vec<Clump>> {
+    let edges: Vec<(usize, usize, f64)> = pairs.iter().map(|p| (p.i, p.j, p.stats.r2)).collect();
+    ld_clump(p_values, &edges, p1_thresh, p2_thresh, r2_thresh)
+}

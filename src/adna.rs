@@ -7,10 +7,10 @@
 //!   (matching `ADMIXTOOLS`, default 5 Mbp blocks).
 //!
 //! Complements [`crate::ancibd`] (low-coverage/ancient 5-state HMM IBD), [`crate::roh`]
-//! (`hapROH`-style gap-skipping Viterbi ROH), [`crate::admixture`] (`f2`, `f3`, `D`,
+//! (`hapROH`-style gap-skipping Viterbi ROH), [`crate::fstats`] (`f2`, `f3`, `D`,
 //! `f4-ratio`, `admixture_em`), and [`crate::pca::PcaResult::transform`] (projection onto
 //! modern reference PCs).
-use crate::{Counts, Result, admixture, gwas};
+use crate::{Counts, Result, fstats, gwas};
 
 /// Relatedness degree classification from `READ`-normalised PMR (`p0_norm = PMR / P0`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -748,6 +748,9 @@ fn jackknife_by_position(
 
 /// One-call `ADMIXTOOLS qpDstat`-style Patterson `D(A, B; C, D)` with genomic-position
 /// block jackknife (default `block_size_bp = 5_000_000`).
+///
+/// For allele-count window jackknifing without genomic positions, see
+/// [`crate::fstats::average_patterson_d`].
 pub fn qp_dstat(
     positions: &[u64],
     aca: &[Counts],
@@ -756,12 +759,15 @@ pub fn qp_dstat(
     acd: &[Counts],
     block_size_bp: u64,
 ) -> Result<BlockJackknifeStat> {
-    let (num, den) = admixture::patterson_d(aca, acb, acc, acd)?;
+    let (num, den) = fstats::patterson_d(aca, acb, acc, acd)?;
     jackknife_by_position(positions, &num, &den, block_size_bp)
 }
 
 /// One-call `ADMIXTOOLS qp3Pop`-style Patterson `f3(C; A, B)` (admixture or outgroup-`f3`)
 /// with genomic-position block jackknife (default `block_size_bp = 5_000_000`).
+///
+/// For allele-count window jackknifing without genomic positions, see
+/// [`crate::fstats::average_patterson_f3`].
 pub fn qp_f3(
     positions: &[u64],
     acc: &[Counts],
@@ -769,6 +775,6 @@ pub fn qp_f3(
     acb: &[Counts],
     block_size_bp: u64,
 ) -> Result<BlockJackknifeStat> {
-    let (num, den) = admixture::patterson_f3(acc, aca, acb)?;
+    let (num, den) = fstats::patterson_f3(acc, aca, acb)?;
     jackknife_by_position(positions, &num, &den, block_size_bp)
 }

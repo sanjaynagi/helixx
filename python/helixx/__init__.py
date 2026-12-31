@@ -11,18 +11,18 @@ from .helixx import (
     __all__ as _native_all,
     bcf_qc_scan,
     bcf_scan_windows,
-    load_dosages as _vcz_read_dosages,
     plink_qc_scan,
     plink_scan_windows,
-    qc_scan as _vcz_qc_scan,
     read_bcf_dosages,
     read_pgen_dosages,
     read_plink_dosages,
+    read_tskit_dosages,
     read_vcf_dosages,
-    scan_windows as _vcz_scan_windows,
-    tskit_load_dosages,
+    read_vcz_dosages,
     vcf_qc_scan,
     vcf_scan_windows,
+    vcz_qc_scan,
+    vcz_scan_windows,
 )
 
 from importlib.metadata import PackageNotFoundError, version as _pkg_version
@@ -75,11 +75,11 @@ def read_dosages(
     """Read dosages from VCZ/Zarr (local or cloud), VCF, BCF, PLINK 1/2, or tskit by auto-detecting format."""
     fmt = _detect_format(path)
     if fmt == "tskit":
-        return tskit_load_dosages(path)
+        return read_tskit_dosages(path)
     if contig is None or start is None or end is None:
         raise ValueError(f"contig, start, and end are required when reading {fmt} files")
     if fmt == "vcz":
-        return _vcz_read_dosages(path, contig, start, end, samples=samples, pass_only=pass_only)
+        return read_vcz_dosages(path, contig, start, end, samples=samples, pass_only=pass_only)
     if fmt in ("vcf", "bcf"):
         fn = read_vcf_dosages if fmt == "vcf" else read_bcf_dosages
         return fn(
@@ -116,7 +116,7 @@ def scan_windows(
     """Stream windowed pi, Dxy, and Hudson's FST from VCZ/Zarr, VCF, BCF, or PLINK 1 by auto-detecting format."""
     fmt = _detect_format(path)
     if fmt == "vcz":
-        return _vcz_scan_windows(
+        return vcz_scan_windows(
             path,
             contig,
             start,
@@ -160,7 +160,7 @@ def qc_scan(
     """Stream variant/sample QC summaries from VCZ/Zarr, VCF, BCF, or PLINK 1 by auto-detecting format."""
     fmt = _detect_format(path)
     if fmt == "vcz":
-        return _vcz_qc_scan(path, contig, start, end, samples=samples, pass_only=pass_only)
+        return vcz_qc_scan(path, contig, start, end, samples=samples, pass_only=pass_only)
     if fmt in ("vcf", "bcf"):
         fn = vcf_qc_scan if fmt == "vcf" else bcf_qc_scan
         return fn(
@@ -179,4 +179,4 @@ def qc_scan(
     raise ValueError(f"qc_scan does not yet support format {fmt!r}")
 
 
-__all__ = ["__version__", "read_dosages", *_native_all]
+__all__ = ["__version__", "read_dosages", "scan_windows", "qc_scan", *_native_all]

@@ -36,7 +36,7 @@ class PyTreeSequence:
         windows: Sequence[float] | None = None,
         span_normalise: bool = True,
     ) -> NDArray[np.float64]: ...
-    def tajimas_d(
+    def tajima_d(
         self,
         sample_sets: Sequence[Sequence[int]],
         mode: Literal["site", "branch"] = "site",
@@ -73,7 +73,7 @@ class PyTreeSequence:
         polarised: bool = True,
         span_normalise: bool = True,
     ) -> NDArray[np.float64]: ...
-    def load_dosages(
+    def read_dosages(
         self, diploid: bool = False
     ) -> tuple[list[str], NDArray[np.uint64], NDArray[np.int8]]: ...
 
@@ -330,7 +330,7 @@ def ancibd_gp(
     min_cm: float = 8.0,
     min_snps: int = 220,
 ) -> list[dict[str, Any]]: ...
-def ancibd_posteriors_hap(
+def ancibd_hap_posteriors(
     hap_probs: NDArray[np.float64],
     positions: NDArray[np.uint64],
     map_cm: NDArray[np.float64],
@@ -510,7 +510,26 @@ def qc_scan(
     count_a1: bool = True,
     skip_non_snps: bool = False,
 ) -> dict[str, Any]: ...
-def load_dosages(
+def vcz_scan_windows(
+    path: str,
+    contig: str,
+    start: int,
+    end: int,
+    width: int,
+    pop_a: Sequence[str],
+    pop_b: Sequence[str],
+    pass_only: bool = True,
+    workers: int = 4,
+) -> list[dict[str, Any]]: ...
+def vcz_qc_scan(
+    path: str,
+    contig: str,
+    start: int,
+    end: int,
+    samples: Sequence[str] | None = None,
+    pass_only: bool = True,
+) -> dict[str, Any]: ...
+def read_vcz_dosages(
     path: str,
     contig: str,
     start: int,
@@ -643,7 +662,7 @@ def tskit_segregating_sites(
     windows: Sequence[float] | None = None,
     span_normalise: bool = True,
 ) -> NDArray[np.float64]: ...
-def tskit_tajimas_d(
+def tskit_tajima_d(
     path: str,
     sample_sets: Sequence[Sequence[int]],
     mode: Literal["site", "branch"] = "site",
@@ -680,6 +699,6 @@ def tskit_afs(
     polarised: bool = True,
     span_normalise: bool = True,
 ) -> NDArray[np.float64]: ...
-def tskit_load_dosages(
+def read_tskit_dosages(
     path: str, diploid: bool = False
 ) -> tuple[list[str], NDArray[np.uint64], NDArray[np.int8]]: ...

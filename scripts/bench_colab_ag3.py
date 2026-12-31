@@ -21,7 +21,7 @@ What this script isolates:
 2. **Pure I/O vs End-to-End** (remote GCS -> in-memory arrays / summary stats):
    - `malariagen_data` `ag3.snp_calls(...).compute()` / `ag3.sample_cohort_allele_counts(...)`
    - Optional: if `--vcz-uri` is provided (e.g. a `.vcz` copy on GCS or local disk), also times
-     `helixx.load_dosages` and `helixx.qc_scan` directly against `ag3` to separate
+     `helixx.read_vcz_dosages` and `helixx.qc_scan` directly against `ag3` to separate
      `helixx`'s cloud Range-coalescing reader from `malariagen_data`'s `gcsfs` + `dask` loader.
 """
 
@@ -137,7 +137,7 @@ def main() -> None:
     io_hx_qc_ms = None
     if args.vcz_uri:
         t0 = time.perf_counter()
-        _samples, _pos, _dos = helixx.load_dosages(args.vcz_uri, contig, start, end)
+        _samples, _pos, _dos = helixx.read_vcz_dosages(args.vcz_uri, contig, start, end)
         io_hx_load_ms = (time.perf_counter() - t0) * 1e3
         t0 = time.perf_counter()
         _qc = helixx.qc_scan(args.vcz_uri, contig, start, end)
@@ -225,7 +225,7 @@ def main() -> None:
         print()
         print("### Direct I/O Comparison (ag3 gcsfs/dask vs helixx cloud VCZ)")
         print(f"- `malariagen_data` materialize: **{io_ag3_ms:.1f} ms**")
-        print(f"- `helixx.load_dosages`:         **{io_hx_load_ms:.1f} ms** ({io_ag3_ms / io_hx_load_ms:.2f}x)")
+        print(f"- `helixx.read_vcz_dosages`:         **{io_hx_load_ms:.1f} ms** ({io_ag3_ms / io_hx_load_ms:.2f}x)")
         print(f"- `helixx.qc_scan` (streaming):  **{io_hx_qc_ms:.1f} ms** ({io_ag3_ms / io_hx_qc_ms:.2f}x)")
 
 

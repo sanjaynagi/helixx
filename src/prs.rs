@@ -5,7 +5,7 @@
 //! * **Ridge / SBLUP shrinkage estimation (`prs_ridge`)**: exact primal
 //!   `(G^T G + λ I) β = G^T y` when `M <= N` and Woodbury dual `G^T (G G^T + λ I)^{-1} y`
 //!   when `M > N` (reusing SIMD-blocked [`symmetric_gram`]).
-use crate::{Result, dot_f64, gwas, ld, statgen, symmetric_gram};
+use crate::{Result, dot_f64, gwas, ld, symmetric_gram};
 
 /// Fitted C+T PRS model.
 #[derive(Debug, Clone)]
@@ -153,7 +153,7 @@ pub fn prs_ct_tune(
     let mut scores = vec![0.0f64; n_val];
     for &r2_t in r2_grid {
         for &p_t in p_grid {
-            let clumps = statgen::ld_clump(&masked_p, &edges, p_t, p_t, r2_t)?;
+            let clumps = ld::ld_clump(&masked_p, &edges, p_t, p_t, r2_t)?;
             scores.fill(0.0);
             let mut weights = Vec::with_capacity(clumps.len());
             for c in clumps {
@@ -310,4 +310,149 @@ pub fn prs_ridge(
         means,
         train_r2,
     })
+}
+
+/// Streaming-friendly polygenic risk scoring (`PLINK2 --score`): `S_i = sum_j w_j * g_ji`.
+///
+/// When `impute_mean` is `true`, missing calls (`< 0`) contribute `w_j * mean(g_j)`;
+/// otherwise missing calls contribute `0`.
+///
+/// Optimized from `ideavolve` task `statgen_prs_score` (1.39× overall, 2.14× without mean imputation).
+pub fn prs_score(
+    dosages: &[i8],
+    n_variants: usize,
+    n_samples: usize,
+    weights: &[f64],
+    impute_mean: bool,
+) -> Result<Vec<f64>> {
+    let expected = n_variants
+        .checked_mul(n_samples)
+        .ok_or("dosage matrix shape overflow")?;
+    if dosages.len() != expected {
+        return Err("invalid dosage matrix shape".into());
+    }
+    if weights.len() != n_variants {
+        return Err("weights length must match n_variants".into());
+    }
+    let mut scores = vec![0.0f64; n_samples];
+    const UNROLL: usize = 8;
+
+    for (v, &w) in weights.iter().enumerate() {
+        if !w.is_finite() {
+            return Err("prs_score weights must be finite".into());
+        }
+        if w == 0.0 {
+            continue;
+        }
+        let row = &dosages[v * n_samples..(v + 1) * n_samples];
+        if impute_mean {
+            let mut called = 0usize;
+            let mut sum = 0u64;
+            for &g in row {
+                if g > 2 {
+                    return Err("prs_score expects diploid dosages in 0, 1, 2, or <0".into());
+                }
+                if g >= 0 {
+                    called += 1;
+                    sum += g as u64;
+                }
+            }
+            let fill = if called == 0 {
+                0.0
+            } else {
+                (sum as f64 / called as f64) * w
+            };
+            let mut i = 0usize;
+            let limit = n_samples / UNROLL * UNROLL;
+            while i < limit {
+                for off in 0..UNROLL {
+                    let g = row[i + off];
+                    scores[i + off] += if g < 0 { fill } else { g as f64 * w };
+                }
+                i += UNROLL;
+            }
+            while i < n_samples {
+                let g = row[i];
+                scores[i] += if g < 0 { fill } else { g as f64 * w };
+                i += 1;
+            }
+        } else {
+            #[cfg(target_arch = "aarch64")]
+            {
+                use std::arch::aarch64::{vcgtq_s8, vdupq_n_s8, vld1q_s8, vmaxvq_u8};
+                let mut i = 0usize;
+                let limit = n_samples / 16 * 16;
+                // SAFETY: NEON is mandatory on aarch64. `i + 16 <= limit <= row.len()`.
+                unsafe {
+                    let two = vdupq_n_s8(2);
+                    while i < limit {
+                        let invalid = vcgtq_s8(vld1q_s8(row.as_ptr().add(i)), two);
+                        if vmaxvq_u8(invalid) != 0 {
+                            return Err(
+                                "prs_score expects diploid dosages in 0, 1, 2, or <0".into()
+                            );
+                        }
+                        i += 16;
+                    }
+                }
+                for &g in &row[i..] {
+                    if g > 2 {
+                        return Err("prs_score expects diploid dosages in 0, 1, 2, or <0".into());
+                    }
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx2")]
+                unsafe fn validate_avx2(row: &[i8]) -> bool {
+                    use core::arch::x86_64::*;
+                    let two = _mm256_set1_epi8(2);
+                    let mut i = 0usize;
+                    let ptr = row.as_ptr();
+                    while row.len() - i >= 32 {
+                        // SAFETY: `row.len() - i >= 32` guarantees 32 readable bytes.
+                        let invalid = _mm256_cmpgt_epi8(
+                            unsafe { _mm256_loadu_si256(ptr.add(i).cast()) },
+                            two,
+                        );
+                        if _mm256_movemask_epi8(invalid) != 0 {
+                            return false;
+                        }
+                        i += 32;
+                    }
+                    row[i..].iter().all(|&g| g <= 2)
+                }
+                let ok = if is_x86_feature_detected!("avx2") {
+                    // SAFETY: runtime-verified `avx2` support above.
+                    unsafe { validate_avx2(row) }
+                } else {
+                    row.iter().all(|&g| g <= 2)
+                };
+                if !ok {
+                    return Err("prs_score expects diploid dosages in 0, 1, 2, or <0".into());
+                }
+            }
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            {
+                for &g in row {
+                    if g > 2 {
+                        return Err("prs_score expects diploid dosages in 0, 1, 2, or <0".into());
+                    }
+                }
+            }
+            let mut i = 0usize;
+            let limit = n_samples / UNROLL * UNROLL;
+            while i < limit {
+                for off in 0..UNROLL {
+                    scores[i + off] += row[i + off].max(0) as f64 * w;
+                }
+                i += UNROLL;
+            }
+            while i < n_samples {
+                scores[i] += row[i].max(0) as f64 * w;
+                i += 1;
+            }
+        }
+    }
+    Ok(scores)
 }

@@ -1,6 +1,8 @@
 use helixx::{
     gwas::{gwas_linear, gwas_logistic, t_pvalue_two_sided, z_pvalue_two_sided},
-    statgen::{ld_clump, maximal_independent_set, prs_score, unrelated_from_pairs},
+    ld::ld_clump,
+    prs::prs_score,
+    relatedness::{maximal_independent_set, unrelated_from_pairs},
 };
 
 #[test]

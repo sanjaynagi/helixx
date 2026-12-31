@@ -1,5 +1,5 @@
 use helixx::{
-    Result, distance, genotype,
+    Result, distance, diversity,
     ibis::{self, IbdKind, IbisOptions},
     ld, selection, sfs,
 };
@@ -22,20 +22,20 @@ fn joint_sfs_hw_and_hwe_exact() -> Result<()> {
     assert_eq!(jffs.len(), 4);
 
     // Textbook HW/HWE checks
-    assert!((genotype::hwe_exact_test(50, 25, 25) - 1.0).abs() < 1e-3);
-    assert!(genotype::hwe_exact_test(0, 50, 50) < 1e-20);
-    assert_eq!(genotype::hwe_exact_test(0, 0, 100), 1.0);
-    assert_eq!(genotype::hwe_exact_test(0, 0, 0), 1.0);
+    assert!((diversity::hwe_exact_test(50, 25, 25) - 1.0).abs() < 1e-3);
+    assert!(diversity::hwe_exact_test(0, 50, 50) < 1e-20);
+    assert_eq!(diversity::hwe_exact_test(0, 0, 100), 1.0);
+    assert_eq!(diversity::hwe_exact_test(0, 0, 0), 1.0);
 
     let af = [[1.0, 0.0, 0.0, 0.0], [0.5, 0.5, 0.0, 0.0]];
-    let he = genotype::expected_heterozygosity(&af, 2);
+    let he = diversity::expected_heterozygosity(&af, 2);
     assert_eq!(he, vec![0.0, 0.5]);
 
     let calls: Vec<i8> = vec![
         0, 0, 0, 0, 0, 0, // monomorphic -> NaN
         0, 0, 0, 1, 1, 1, // Ho=1/3, He=0.5 -> F=1/3
     ];
-    let f = genotype::inbreeding_coefficient(&calls, 2, 3, 2)?;
+    let f = diversity::inbreeding_coefficient(&calls, 2, 3, 2)?;
     assert!(f[0].is_nan());
     assert!((f[1] - 1.0 / 3.0).abs() < 1e-12);
     Ok(())

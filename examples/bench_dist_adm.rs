@@ -1,7 +1,8 @@
 //! Validation and benchmark runner for distance and admixture modules.
 use helixx::{
-    Counts, Result, admixture,
+    Counts, Result,
     distance::{self, Metric},
+    fstats,
 };
 use std::{fs, path::Path, time::Instant};
 
@@ -90,12 +91,12 @@ fn main() -> Result<()> {
     emit("pdist_hamming", t);
     write_f64(dir, "out_ham.bin", &ham)?;
 
-    let (f2, t) = bench(19, || admixture::patterson_f2(&aca, &acb).unwrap());
+    let (f2, t) = bench(19, || fstats::patterson_f2(&aca, &acb).unwrap());
     emit("patterson_f2", t);
     write_f64(dir, "out_f2.bin", &f2)?;
 
     let (af3, t) = bench(19, || {
-        admixture::average_patterson_f3(&acc, &aca, &acb, 200, true).unwrap()
+        fstats::average_patterson_f3(&acc, &aca, &acb, 200, true).unwrap()
     });
     emit("average_patterson_f3", t);
     write_f64(
@@ -105,7 +106,7 @@ fn main() -> Result<()> {
     )?;
 
     let (ad, t) = bench(19, || {
-        admixture::average_patterson_d(&aca, &acb, &acc, &acd, 200).unwrap()
+        fstats::average_patterson_d(&aca, &acb, &acc, &acd, 200).unwrap()
     });
     emit("average_patterson_d", t);
     write_f64(
@@ -115,19 +116,19 @@ fn main() -> Result<()> {
     )?;
 
     let (mf3, t) = bench(19, || {
-        admixture::windowed_patterson_f3(&acc, &aca, &acb, 200, 50, true).unwrap()
+        fstats::windowed_patterson_f3(&acc, &aca, &acb, 200, 50, true).unwrap()
     });
     emit("windowed_patterson_f3", t);
     write_f64(dir, "out_mf3.bin", &mf3)?;
 
     let (md, t) = bench(19, || {
-        admixture::windowed_patterson_d(&aca, &acb, &acc, &acd, 200, 50).unwrap()
+        fstats::windowed_patterson_d(&aca, &acb, &acc, &acd, 200, 50).unwrap()
     });
     emit("windowed_patterson_d", t);
     write_f64(dir, "out_md.bin", &md)?;
 
     let (r4, t) = bench(19, || {
-        admixture::f4_ratio(&aca, &acb, &acc, &acd, &acc).unwrap()
+        fstats::f4_ratio(&aca, &acb, &acc, &acd, &acc).unwrap()
     });
     emit("f4_ratio", t);
     write_f64(dir, "out_f4r.bin", &[r4])?;

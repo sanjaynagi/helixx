@@ -1,7 +1,7 @@
 use helixx::{
-    Counts, admixture,
+    Counts,
     ancibd::{self, AncIbdOptions},
-    genotype, gwas, sfs, statgen,
+    diversity, fstats, gwas, relatedness, sfs,
 };
 
 #[test]
@@ -86,7 +86,7 @@ fn ancibd_zero_coverage_posteriors_stay_at_prior() {
 
     // Uninformative haplotype posteriors u == p for 2 samples (4 haps)
     let hap_probs = vec![p; m * 4];
-    let posts = ancibd::ancibd_posteriors_hap(
+    let posts = ancibd::ancibd_hap_posteriors(
         &hap_probs,
         &positions,
         &map_cm,
@@ -119,28 +119,28 @@ fn unrelated_from_pairs_is_truly_maximal() {
     // Path 3-1-0-2-4: greedy max-degree removes 0, then 1, then 2, leaving [3, 4],
     // which is NOT maximal because 0 has no retained neighbors. Restoration adds 0 back.
     let pairs = [(0, 1), (0, 2), (1, 3), (2, 4)];
-    let kept = statgen::unrelated_from_pairs(5, &pairs).unwrap();
+    let kept = relatedness::unrelated_from_pairs(5, &pairs).unwrap();
     assert_eq!(kept, vec![0, 3, 4]);
 }
 
 #[test]
 fn genotype_empty_samples_and_bad_padding() {
-    let empty = genotype::observed_heterozygosity(&[], 5, 0, 2).unwrap();
+    let empty = diversity::observed_heterozygosity(&[], 5, 0, 2).unwrap();
     assert_eq!(empty.len(), 5);
     assert!(empty.iter().all(|v| v.is_nan()));
     assert!(
-        genotype::observed_heterozygosity_per_sample(&[], 5, 0, 2)
+        diversity::observed_heterozygosity_per_sample(&[], 5, 0, 2)
             .unwrap()
             .is_empty()
     );
     assert!(
-        genotype::inbreeding_coefficient(&[], 5, 0, 2)
+        diversity::inbreeding_coefficient(&[], 5, 0, 2)
             .unwrap()
             .len()
             == 5
     );
     // Non-trailing padding [-2, -1] must be rejected even on diploid fast path.
-    assert!(genotype::observed_heterozygosity(&[-2, -1], 1, 1, 2).is_err());
+    assert!(diversity::observed_heterozygosity(&[-2, -1], 1, 1, 2).is_err());
 }
 
 #[test]
@@ -155,7 +155,7 @@ fn patterson_f3_missing_pop_a_sets_den_nan() {
         complete: 0,
         incomplete: 5,
     };
-    let (num, den) = admixture::patterson_f3(&[c], &[miss], &[c]).unwrap();
+    let (num, den) = fstats::patterson_f3(&[c], &[miss], &[c]).unwrap();
     assert!(num[0].is_nan());
     assert!(den[0].is_nan());
 }

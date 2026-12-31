@@ -1,6 +1,6 @@
 //! Shared streaming I/O types and QC accumulators used by VCF Zarr, PLINK 1,
 //! and VCF/VCF.GZ readers.
-use crate::{Callable, Counts, Region, Result, Window, Windows, genotype::hwe_exact_test, sfs};
+use crate::{Callable, Counts, Region, Result, Window, Windows, diversity::hwe_exact_test, sfs};
 use std::{
     collections::HashMap,
     fs::File,

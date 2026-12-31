@@ -1691,7 +1691,7 @@ impl TreeSequence {
     }
 
     /// Tajima's D per sample set across windows (matches `tskit.TreeSequence.Tajimas_D`).
-    pub fn tajimas_d(
+    pub fn tajima_d(
         &self,
         sample_sets: &[&[usize]],
         mode: StatMode,

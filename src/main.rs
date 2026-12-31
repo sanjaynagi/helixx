@@ -13,8 +13,8 @@ use helixx::{
     pgen::PgenDataset,
     plink::{PlinkDataset, PlinkOptions},
     progress::{self, Config as ProgressConfig, Mode as ProgressMode, Task},
+    prs, relatedness,
     roh::{self, RohOptions},
-    statgen,
     tskit::{StatMode, TreeSequence},
     vcf::{VcfDataset, VcfOptions},
     vcz::{self, Dataset as VczDataset},
@@ -1307,7 +1307,7 @@ fn run_gwas(block: &DosageBlock, args: &Args) -> Result<()> {
 fn run_unrelated(block: &DosageBlock, args: &Args) -> Result<()> {
     let cutoff = args.get_f64("cutoff", 0.0884)?;
     let kin = distance::king_kinship(&block.dosages, block.n_variants, block.n_samples)?;
-    let keep = statgen::maximal_independent_set(block.n_samples, &kin, cutoff)?;
+    let keep = relatedness::maximal_independent_set(block.n_samples, &kin, cutoff)?;
     if args.format()? == "json" {
         let ids: Vec<&str> = keep.iter().map(|&i| block.sample_ids[i].as_str()).collect();
         println!("{}", serde_json::to_string_pretty(&ids)?);
@@ -1332,7 +1332,7 @@ fn run_score(block: &DosageBlock, args: &Args) -> Result<()> {
         )
         .into());
     }
-    let scores = statgen::prs_score(
+    let scores = prs::prs_score(
         &block.dosages,
         block.n_variants,
         block.n_samples,
@@ -1385,7 +1385,7 @@ fn run_clump(input: &str, block: &DosageBlock, args: &Args) -> Result<()> {
             max_dist,
             r2,
         )?;
-        statgen::ld_clump_from_phased_pairs(&pvals, &pairs, p1, p2, r2)?
+        ld::ld_clump_from_phased_pairs(&pvals, &pairs, p1, p2, r2)?
     } else {
         let pairs = ld::bounded_ld(
             &block.dosages,
@@ -1394,7 +1394,7 @@ fn run_clump(input: &str, block: &DosageBlock, args: &Args) -> Result<()> {
             max_dist,
             r2,
         )?;
-        statgen::ld_clump_from_dosage_pairs(&pvals, &pairs, p1, p2, r2)?
+        ld::ld_clump_from_dosage_pairs(&pvals, &pairs, p1, p2, r2)?
     };
     if args.format()? == "json" {
         let rows: Vec<Value> = clumps

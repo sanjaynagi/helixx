@@ -266,7 +266,7 @@ def main() -> None:
             # Also spot-check QC scan and dosages on a 5,000 bp slice.
             # Note: Ag3 sites carry all 3 ALT bases per site (n_alleles == 4), so
             # biallelic-only Ti/Tv is 0 unless sites are subsetted to biallelic.
-            sids, dpos, dmat = helixx.load_dosages(url, "2L", START, START + 5_000)
+            sids, dpos, dmat = helixx.read_vcz_dosages(url, "2L", START, START + 5_000)
             assert sids == s_gh + s_bf
             assert dmat.shape == (len(dpos), len(sids))
             qc = helixx.qc_scan(url, "2L", START, START + 5_000)

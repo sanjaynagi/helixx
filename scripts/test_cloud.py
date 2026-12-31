@@ -181,7 +181,7 @@ with tempfile.TemporaryDirectory() as tmp:
             "tests/tiny.vcz", "1", 1, 100, 100, ["s0", "s1"], ["s2", "s3", "s4"]
         )
         qc_ref = helixx.qc_scan("tests/tiny.vcz", "1", 1, 100)
-        _, dpos_ref, dmat_ref = helixx.load_dosages("tests/tiny.vcz", "1", 1, 100)
+        _, dpos_ref, dmat_ref = helixx.read_vcz_dosages("tests/tiny.vcz", "1", 1, 100)
 
         # 1. Plain HTTP Zarr v2 with 4 workers + transient 503 retry
         state.fail_once.add("tiny.vcz/call_genotype/0.0.0")
@@ -200,7 +200,7 @@ with tempfile.TemporaryDirectory() as tmp:
         qc_http = helixx.qc_scan(f"{base}/tiny.vcz", "1", 1, 100)
         assert list(qc_http["positions"]) == list(qc_ref["positions"])
         np.testing.assert_allclose(qc_http["maf"], qc_ref["maf"], equal_nan=True)
-        _, dpos_http, dmat_http = helixx.load_dosages(f"{base}/tiny.vcz", "1", 1, 100)
+        _, dpos_http, dmat_http = helixx.read_vcz_dosages(f"{base}/tiny.vcz", "1", 1, 100)
         np.testing.assert_array_equal(dpos_http, dpos_ref)
         np.testing.assert_array_equal(dmat_http, dmat_ref)
         print(

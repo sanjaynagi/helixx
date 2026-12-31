@@ -1,6 +1,7 @@
 use helixx::{
-    Counts, Result, admixture,
+    Counts, Result,
     distance::{self, Metric},
+    fstats,
 };
 
 fn ac(rows: &[[u64; 2]]) -> Vec<Counts> {
@@ -82,36 +83,36 @@ fn patterson_f2_f3_d_and_f4_ratio() -> Result<()> {
     let c = ac(&[[5, 5], [5, 5], [5, 5], [6, 4]]);
     let d = ac(&[[10, 0], [10, 0], [0, 10], [10, 0]]);
 
-    let f2 = admixture::patterson_f2(&a, &b)?;
+    let f2 = fstats::patterson_f2(&a, &b)?;
     // Site 0: (0 - 1)^2 - 0 - 0 = 1.0
     assert!((f2[0] - 1.0).abs() < 1e-12);
 
-    let (t, den) = admixture::patterson_f3(&c, &a, &b)?;
+    let (t, den) = fstats::patterson_f3(&c, &a, &b)?;
     // Site 0: (0.5-0)*(0.5-1) - h_hat(5,5)/10; h_hat = 25/90 = 5/18
     let hc0 = 25.0 / 90.0;
     assert!((t[0] - (-0.25 - hc0 / 10.0)).abs() < 1e-12);
     assert!((den[0] - 2.0 * hc0).abs() < 1e-12);
 
-    let mf3 = admixture::windowed_patterson_f3(&c, &a, &b, 2, 2, true)?;
+    let mf3 = fstats::windowed_patterson_f3(&c, &a, &b, 2, 2, true)?;
     assert_eq!(mf3.len(), 2);
     assert!((mf3[0] - (t[0] + t[1]) / (den[0] + den[1])).abs() < 1e-12);
 
-    let (dnum, dden) = admixture::patterson_d(&a, &b, &c, &d)?;
+    let (dnum, dden) = fstats::patterson_d(&a, &b, &c, &d)?;
     assert_eq!(dnum.len(), 4);
     assert_eq!(dden.len(), 4);
-    let md = admixture::windowed_patterson_d(&a, &b, &c, &d, 2, 2)?;
+    let md = fstats::windowed_patterson_d(&a, &b, &c, &d, 2, 2)?;
     assert_eq!(md.len(), 2);
     assert!((md[0] - (dnum[0] + dnum[1]) / (dden[0] + dden[1])).abs() < 1e-12);
 
-    let avg_f3 = admixture::average_patterson_f3(&c, &a, &b, 2, true)?;
+    let avg_f3 = fstats::average_patterson_f3(&c, &a, &b, 2, true)?;
     assert!(avg_f3.estimate.is_finite() && avg_f3.standard_error.is_finite());
     assert!(avg_f3.z_score.is_finite());
-    let avg_d = admixture::average_patterson_d(&a, &b, &c, &d, 2)?;
+    let avg_d = fstats::average_patterson_d(&a, &b, &c, &d, 2)?;
     assert!(avg_d.estimate.is_finite() && avg_d.standard_error.is_finite());
 
     // Exact mixture X = alpha*B + (1-alpha)*C should yield f4_ratio == alpha
     let x = ac(&[[2, 8], [5, 5], [5, 5], [2, 8]]);
-    let alpha = admixture::f4_ratio(&a, &b, &c, &d, &x)?;
+    let alpha = fstats::f4_ratio(&a, &b, &c, &d, &x)?;
     assert!(alpha.is_finite());
 
     // Reject multiallelic counts
@@ -120,6 +121,6 @@ fn patterson_f2_f3_d_and_f4_ratio() -> Result<()> {
         complete: 10,
         incomplete: 0,
     }];
-    assert!(admixture::patterson_f2(&multi, &multi).is_err());
+    assert!(fstats::patterson_f2(&multi, &multi).is_err());
     Ok(())
 }

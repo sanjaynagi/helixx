@@ -3,9 +3,10 @@ use helixx::{
     gwas::{gwas_linear, gwas_logistic},
     ibis::{IbisOptions, find_ibd},
     intervals::{parse_bed, parse_gff},
+    ld::ld_clump,
     ld::{bounded_ld, ld_prune, rogers_huff_r, rogers_huff_r_between},
+    relatedness::maximal_independent_set,
     roh::{RohOptions, find_roh},
-    statgen::{ld_clump, maximal_independent_set},
 };
 
 #[test]
@@ -343,8 +344,8 @@ fn logistic_gwas_subset_rank_and_prs_ct_unusable_lead() {
 #[test]
 fn padding_sfs_ld_and_ancibd_overflow_guards() {
     // `-2` trailing padding is consistently treated as missing across ploidy 2 and 3.
-    let h2 = helixx::genotype::observed_heterozygosity(&[0, -2], 1, 1, 2).unwrap();
-    let h3 = helixx::genotype::observed_heterozygosity(&[0, -2, -2], 1, 1, 3).unwrap();
+    let h2 = helixx::diversity::observed_heterozygosity(&[0, -2], 1, 1, 2).unwrap();
+    let h3 = helixx::diversity::observed_heterozygosity(&[0, -2, -2], 1, 1, 3).unwrap();
     assert!(h2[0].is_nan());
     assert!(h3[0].is_nan());
 

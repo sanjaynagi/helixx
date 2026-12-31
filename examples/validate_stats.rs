@@ -1,6 +1,6 @@
 //! Emits JSON results of all post-0.1 statistics for scripts/validate_stats.py.
 use helixx::{
-    Callable, Counts, Result, genotype, ld,
+    Callable, Counts, Result, diversity, ld,
     pca::{self, Scaler},
     selection::{self, XpehhOptions},
     sfs,
@@ -76,9 +76,9 @@ fn main() -> Result<()> {
             }
         }
     }
-    let ho = genotype::observed_heterozygosity(&g, nv, ns, 2)?;
+    let ho = diversity::observed_heterozygosity(&g, nv, ns, 2)?;
     let subpops: [&[usize]; 3] = [&[0, 1, 2, 3, 4], &[5, 6, 7, 8, 9], &[10, 11, 12, 13, 14]];
-    let wc = genotype::weir_cockerham_fst(&g, nv, ns, &subpops, 2)?;
+    let wc = diversity::weir_cockerham_fst(&g, nv, ns, &subpops, 2)?;
 
     // 3. LD
     let ld_v = 12usize;

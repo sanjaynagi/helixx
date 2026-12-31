@@ -104,7 +104,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 got_seg, ref_seg, rtol=1e-11, atol=1e-12, err_msg=f"seg {mode} {w}"
             )
 
-            got_td = helixx.tskit_tajimas_d(tree_path, sets, mode=mode, windows=w)
+            got_td = helixx.tskit_tajima_d(tree_path, sets, mode=mode, windows=w)
             ref_td = np.atleast_2d(ts.Tajimas_D(sets, mode=mode, windows=w))
             np.testing.assert_allclose(
                 got_td,
@@ -156,7 +156,7 @@ with tempfile.TemporaryDirectory() as tmp:
     )
 
     # 2. Materialized dosages parity vs tskit.genotype_matrix() on biallelic sites
-    pos_rs, g_rs = helixx.tskit_load_dosages(tree_path, diploid=False)
+    pos_rs, g_rs = helixx.read_tskit_dosages(tree_path, diploid=False)
     G_ref = ts.genotype_matrix()
     keep = []
     for i, var in enumerate(ts.variants()):
@@ -167,7 +167,7 @@ with tempfile.TemporaryDirectory() as tmp:
     )
     np.testing.assert_array_equal(g_rs, G_ref[keep])
     print(
-        f"PASS: tskit_load_dosages haploid exact match ({g_rs.shape[0]} biallelic sites)"
+        f"PASS: read_tskit_dosages haploid exact match ({g_rs.shape[0]} biallelic sites)"
     )
 
     # 3. Benchmark on larger tree sequence (500 diploids = 1,000 samples, 100 kb)

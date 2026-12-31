@@ -1,6 +1,6 @@
 //! Benchmark all post-0.1 statistics on binary fixtures written by scripts/bench_stats.py.
 use helixx::{
-    Callable, Counts, Result, genotype, ld,
+    Callable, Counts, Result, diversity, ld,
     pca::{self, Scaler},
     selection::{self, XpehhOptions},
     sfs,
@@ -169,13 +169,13 @@ fn main() -> Result<()> {
     write_f64(dir, "out_syn_td.bin", &td)?;
 
     let (ho, t) = bench(19, || {
-        genotype::observed_heterozygosity(&g, nv, ns, 2).unwrap()
+        diversity::observed_heterozygosity(&g, nv, ns, 2).unwrap()
     });
     emit("syn_observed_het", t);
     write_f64(dir, "out_syn_ho.bin", &ho)?;
 
     let (wc, t) = bench(9, || {
-        genotype::weir_cockerham_fst(&g, nv, ns, &subpops, 1).unwrap()
+        diversity::weir_cockerham_fst(&g, nv, ns, &subpops, 1).unwrap()
     });
     emit("syn_weir_cockerham_fst", t);
     let wc_flat: Vec<f64> = wc.a.iter().flatten().copied().collect();

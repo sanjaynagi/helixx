@@ -6,7 +6,8 @@ pub mod ancibd_diploid;
 pub mod bcf;
 mod bitboard;
 pub mod distance;
-pub mod genotype;
+pub mod diversity;
+pub mod fstats;
 pub mod gwas;
 pub mod ibis;
 pub mod intervals;
@@ -21,10 +22,10 @@ pub mod prs;
 #[cfg(feature = "python")]
 mod python;
 pub mod rare;
+pub mod relatedness;
 pub mod roh;
 pub mod selection;
 pub mod sfs;
-pub mod statgen;
 pub mod tskit;
 pub mod vcf;
 #[cfg(feature = "vcz")]
@@ -1173,7 +1174,7 @@ pub struct Window {
 
 impl Window {
     pub fn fst(&self) -> Option<f64> {
-        (self.denominator > 0.).then(|| self.numerator / self.denominator)
+        (self.denominator > 0.).then_some(self.numerator / self.denominator)
     }
 }
 

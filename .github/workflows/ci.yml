@@ -63,6 +63,7 @@ jobs:
       - name: Install maturin, numpy, dask & scikit-allel
         run: python -m pip install --upgrade pip maturin numpy "dask[array]" scikit-allel
       - name: Build & install wheel
+        shell: bash
         run: |
           maturin build --release --out dist
           python -m pip install --force-reinstall dist/helixx-*.whl

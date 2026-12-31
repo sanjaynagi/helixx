@@ -734,7 +734,7 @@ fn forward_backward_gp_packed(
 }
 
 /// Branchless Forward–Backward over pre-packed sample-major phased haplotypes,
-/// writing all per-marker posteriors into `post_out` (used by `ancibd_posteriors_hap`).
+/// writing all per-marker posteriors into `post_out` (used by `ancibd_hap_posteriors`).
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn forward_backward_hap_packed(
@@ -1547,7 +1547,7 @@ pub(crate) fn resolve_af_from_gp(
 /// haplotype alternate-allele probabilities (`(n_variants, 2 * n_samples)`).
 /// Values outside `[0, 1]` or `NaN` are treated as missing.
 #[allow(clippy::too_many_arguments)]
-pub fn ancibd_posteriors_hap(
+pub fn ancibd_hap_posteriors(
     hap_probs: &[f64],
     positions: &[u64],
     map_cm: &[f64],
@@ -1936,7 +1936,7 @@ mod tests {
         let segs = super::ancibd_hap(&hap_probs, &positions, &map_cm, Some(&af), ns, opts).unwrap();
         assert!(!segs.is_empty(), "expected planted IBD segment");
         for seg in &segs {
-            let post = super::ancibd_posteriors_hap(
+            let post = super::ancibd_hap_posteriors(
                 &hap_probs,
                 &positions,
                 &map_cm,

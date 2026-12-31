@@ -8,7 +8,7 @@ use crate::{
     Callable, Counts, Region, Window, admixture, adna, ancibd, ancibd_diploid,
     bcf::{BcfDataset, BcfOptions},
     distance::{self, GrmMethod, Metric},
-    genotype, gwas,
+    diversity, fstats, gwas,
     ibis::{self, IbdKind, IbisOptions},
     intervals,
     io::{DosageBlock, Filter, QcSummary, Query, RegionQuery},
@@ -17,10 +17,10 @@ use crate::{
     pgen::PgenDataset,
     plink::{PlinkDataset, PlinkOptions, PlinkOrder},
     progress::{self, CaptureGuard, CaptureHandle, Config as ProgressConfig, Mode as ProgressMode},
-    prs, rare,
+    prs, rare, relatedness,
     roh::{self, RohOptions},
     selection::{self, XpehhOptions},
-    sfs, statgen,
+    sfs,
     tskit::{StatMode, TreeSequence},
     vcf::{VcfDataset, VcfOptions},
     vcz::{Dataset, Options},
@@ -619,7 +619,7 @@ fn py_observed_heterozygosity<'py>(
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let s = g.shape();
     let out =
-        genotype::observed_heterozygosity(c_slice_3d(&g)?, s[0], s[1], s[2]).map_err(py_err)?;
+        diversity::observed_heterozygosity(c_slice_3d(&g)?, s[0], s[1], s[2]).map_err(py_err)?;
     Ok(out.into_pyarray(py))
 }
 
@@ -634,7 +634,7 @@ fn py_inbreeding_coefficient<'py>(
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let s = g.shape();
     let out =
-        genotype::inbreeding_coefficient(c_slice_3d(&g)?, s[0], s[1], s[2]).map_err(py_err)?;
+        diversity::inbreeding_coefficient(c_slice_3d(&g)?, s[0], s[1], s[2]).map_err(py_err)?;
     Ok(out.into_pyarray(py))
 }
 
@@ -644,7 +644,7 @@ fn py_inbreeding_coefficient<'py>(
 #[pyfunction]
 #[pyo3(name = "hwe_exact_test")]
 fn py_hwe_exact_test(obs_hets: u64, obs_hom1: u64, obs_hom2: u64) -> f64 {
-    genotype::hwe_exact_test(obs_hets, obs_hom1, obs_hom2)
+    diversity::hwe_exact_test(obs_hets, obs_hom1, obs_hom2)
 }
 
 /// Compute Weir & Cockerham (1984) FST variance components `(a, b, c)` per variant and allele from diploid genotype calls `g`.
@@ -671,7 +671,7 @@ fn py_weir_cockerham_fst<'py>(
         ));
     }
     let refs: Vec<&[usize]> = subpops.iter().map(Vec::as_slice).collect();
-    let wc = genotype::weir_cockerham_fst(c_slice_3d(&g)?, s[0], s[1], &refs, max_allele)
+    let wc = diversity::weir_cockerham_fst(c_slice_3d(&g)?, s[0], s[1], &refs, max_allele)
         .map_err(py_err)?;
     let cols = max_allele + 1;
     let a: Vec<f64> = wc.a.into_iter().flatten().collect();
@@ -1104,7 +1104,7 @@ fn py_patterson_f2<'py>(
     acb: PyReadonlyArray2<'py, u64>,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
     let out =
-        admixture::patterson_f2(&counts_from_2d(&aca)?, &counts_from_2d(&acb)?).map_err(py_err)?;
+        fstats::patterson_f2(&counts_from_2d(&aca)?, &counts_from_2d(&acb)?).map_err(py_err)?;
     Ok(out.into_pyarray(py))
 }
 
@@ -1121,7 +1121,7 @@ fn py_average_patterson_f3(
     blen: usize,
     normed: bool,
 ) -> PyResult<(f64, f64, f64)> {
-    let s = admixture::average_patterson_f3(
+    let s = fstats::average_patterson_f3(
         &counts_from_2d(&acc)?,
         &counts_from_2d(&aca)?,
         &counts_from_2d(&acb)?,
@@ -1145,7 +1145,7 @@ fn py_average_patterson_d(
     acd: PyReadonlyArray2<'_, u64>,
     blen: usize,
 ) -> PyResult<(f64, f64, f64)> {
-    let s = admixture::average_patterson_d(
+    let s = fstats::average_patterson_d(
         &counts_from_2d(&aca)?,
         &counts_from_2d(&acb)?,
         &counts_from_2d(&acc)?,
@@ -1294,9 +1294,9 @@ where
 }
 
 #[pyfunction]
-#[pyo3(name = "scan_windows", signature = (path, contig, start, end, width, pop_a, pop_b, pass_only=true, workers=4))]
+#[pyo3(name = "vcz_scan_windows", signature = (path, contig, start, end, width, pop_a, pop_b, pass_only=true, workers=4))]
 #[allow(clippy::too_many_arguments)]
-fn py_scan_windows<'py>(
+fn py_vcz_scan_windows<'py>(
     py: Python<'py>,
     path: &str,
     contig: &str,
@@ -1334,8 +1334,8 @@ fn py_scan_windows<'py>(
 
 /// Stream a dataset region and return a dict of QC metrics (MAF, heterozygosity, HWE p-values, sample call rates, SFS, theta, Tajima's D, Ti/Tv).
 #[pyfunction]
-#[pyo3(name = "qc_scan", signature = (path, contig, start, end, samples=None, pass_only=true))]
-fn py_qc_scan<'py>(
+#[pyo3(name = "vcz_qc_scan", signature = (path, contig, start, end, samples=None, pass_only=true))]
+fn py_vcz_qc_scan<'py>(
     py: Python<'py>,
     path: &str,
     contig: &str,
@@ -1352,9 +1352,9 @@ fn py_qc_scan<'py>(
 
 /// Load genotype dosages from a dataset region, returning `(sample_ids, positions, dosages)`.
 #[pyfunction]
-#[pyo3(name = "load_dosages", signature = (path, contig, start, end, samples=None, pass_only=true))]
+#[pyo3(name = "read_vcz_dosages", signature = (path, contig, start, end, samples=None, pass_only=true))]
 #[allow(clippy::type_complexity)]
-fn py_load_dosages<'py>(
+fn py_read_vcz_dosages<'py>(
     py: Python<'py>,
     path: &str,
     contig: &str,
@@ -1638,7 +1638,7 @@ fn py_windowed_weir_cockerham_fst<'py>(
         ));
     }
     let refs: Vec<&[usize]> = subpops.iter().map(Vec::as_slice).collect();
-    let wins = genotype::windowed_weir_cockerham_fst(
+    let wins = diversity::windowed_weir_cockerham_fst(
         c_slice_3d(&calls)?,
         shape[0],
         shape[1],
@@ -1957,15 +1957,15 @@ fn py_tskit_segregating_sites<'py>(
 /// Citation: Ralph, Thornton & Kelleher (2020), "Efficiently summarizing relationships in large samples: a general duality between statistics of genealogies and genomes", DOI: `10.1534/genetics.120.303253`.
 /// Reference semantics: `tskit` `TreeSequence.Tajimas_D`.
 #[pyfunction]
-#[pyo3(name = "tskit_tajimas_d", signature = (path, sample_sets, mode="site", windows=None))]
-fn py_tskit_tajimas_d<'py>(
+#[pyo3(name = "tskit_tajima_d", signature = (path, sample_sets, mode="site", windows=None))]
+fn py_tskit_tajima_d<'py>(
     py: Python<'py>,
     path: &str,
     sample_sets: Vec<Vec<usize>>,
     mode: &str,
     windows: Option<Vec<f64>>,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-    PyTreeSequence::new(py, path)?.tajimas_d(py, sample_sets, mode, windows)
+    PyTreeSequence::new(py, path)?.tajima_d(py, sample_sets, mode, windows)
 }
 
 /// Compute Patterson's f2 statistic for indexed pairs of sample sets on a tskit `.trees` file.
@@ -2044,14 +2044,14 @@ fn py_tskit_afs<'py>(
 /// Citation: Ralph, Thornton & Kelleher (2020), "Efficiently summarizing relationships in large samples: a general duality between statistics of genealogies and genomes", DOI: `10.1534/genetics.120.303253`.
 /// Reference semantics: `tskit` `TreeSequence.genotype_matrix`.
 #[pyfunction]
-#[pyo3(name = "tskit_load_dosages", signature = (path, diploid=false))]
+#[pyo3(name = "read_tskit_dosages", signature = (path, diploid=false))]
 #[allow(clippy::type_complexity)]
-fn py_tskit_load_dosages<'py>(
+fn py_read_tskit_dosages<'py>(
     py: Python<'py>,
     path: &str,
     diploid: bool,
 ) -> PyResult<(Bound<'py, PyArray1<u64>>, Bound<'py, PyArray2<i8>>)> {
-    PyTreeSequence::new(py, path)?.load_dosages(py, diploid)
+    PyTreeSequence::new(py, path)?.read_dosages(py, diploid)
 }
 
 #[pyclass(name = "PyTreeSequence")]
@@ -2172,7 +2172,7 @@ impl PyTreeSequence {
     }
 
     #[pyo3(signature = (sample_sets, mode="site", windows=None))]
-    fn tajimas_d<'py>(
+    fn tajima_d<'py>(
         &self,
         py: Python<'py>,
         sample_sets: Vec<Vec<usize>>,
@@ -2180,7 +2180,7 @@ impl PyTreeSequence {
         windows: Option<Vec<f64>>,
     ) -> PyResult<Bound<'py, PyArray2<f64>>> {
         self.run_stat_2d(py, &sample_sets, sample_sets.len(), mode, |ts, refs, st| {
-            ts.tajimas_d(refs, st, windows.as_deref())
+            ts.tajima_d(refs, st, windows.as_deref())
         })
     }
 
@@ -2250,7 +2250,7 @@ impl PyTreeSequence {
 
     #[pyo3(signature = (diploid=false))]
     #[allow(clippy::type_complexity)]
-    fn load_dosages<'py>(
+    fn read_dosages<'py>(
         &self,
         py: Python<'py>,
         diploid: bool,
@@ -2574,7 +2574,7 @@ fn py_maximal_independent_set<'py>(
 ) -> PyResult<Bound<'py, PyArray1<usize>>> {
     let rel = condensed_rel.as_slice()?.to_vec();
     let keep = py
-        .detach(move || statgen::maximal_independent_set(n_samples, &rel, threshold))
+        .detach(move || relatedness::maximal_independent_set(n_samples, &rel, threshold))
         .map_err(py_err)?;
     Ok(keep.into_pyarray(py))
 }
@@ -2592,7 +2592,7 @@ fn py_prs_score<'py>(
     let d = c_slice_2d(&dosages)?;
     let w = weights.as_slice()?;
     let scores = py
-        .detach(move || statgen::prs_score(d, s[0], s[1], w, impute_mean))
+        .detach(move || prs::prs_score(d, s[0], s[1], w, impute_mean))
         .map_err(py_err)?;
     Ok(scores.into_pyarray(py))
 }
@@ -2628,7 +2628,7 @@ fn py_ld_clump<'py>(
         .map(|((&i, &j), &v)| (i, j, v))
         .collect();
     let clumps = py
-        .detach(move || statgen::ld_clump(&p, &edges, p1, p2, r2))
+        .detach(move || ld::ld_clump(&p, &edges, p1, p2, r2))
         .map_err(py_err)?;
     let out = PyList::empty(py);
     for c in clumps {
@@ -2832,9 +2832,9 @@ fn py_ancibd_gp<'py>(
 ///
 /// Citation: Ringbauer et al. (2024), "Accurate detection of identity-by-descent segments in human ancient DNA", DOI: `10.1038/s41588-023-01582-w`.
 #[pyfunction]
-#[pyo3(name = "ancibd_posteriors_hap", signature = (hap_probs, positions, map_cm, i, j, af=None, ibd_in=1.0, ibd_out=10.0, ibd_switch=10.0, error_rate=0.001, min_af=0.01))]
+#[pyo3(name = "ancibd_hap_posteriors", signature = (hap_probs, positions, map_cm, i, j, af=None, ibd_in=1.0, ibd_out=10.0, ibd_switch=10.0, error_rate=0.001, min_af=0.01))]
 #[allow(clippy::too_many_arguments)]
-fn py_ancibd_posteriors_hap<'py>(
+fn py_ancibd_hap_posteriors<'py>(
     py: Python<'py>,
     hap_probs: PyReadonlyArray2<'py, f64>,
     positions: PyReadonlyArray1<'py, u64>,
@@ -2858,7 +2858,7 @@ fn py_ancibd_posteriors_hap<'py>(
         ..ancibd::AncIbdOptions::default()
     };
     let post = py
-        .detach(move || ancibd::ancibd_posteriors_hap(hp, pos, cm, af_s, n_samples, i, j, opts))
+        .detach(move || ancibd::ancibd_hap_posteriors(hp, pos, cm, af_s, n_samples, i, j, opts))
         .map_err(py_err)?;
     Ok(post.into_pyarray(py))
 }
@@ -3408,9 +3408,9 @@ fn helixx(m: &Bound<'_, PyModule>) -> PyResult<()> {
         py_patterson_f2,
         py_average_patterson_f3,
         py_average_patterson_d,
-        py_scan_windows,
-        py_qc_scan,
-        py_load_dosages,
+        py_vcz_scan_windows,
+        py_vcz_qc_scan,
+        py_read_vcz_dosages,
         py_read_plink_dosages,
         py_plink_qc_scan,
         py_plink_scan_windows,
@@ -3433,12 +3433,12 @@ fn helixx(m: &Bound<'_, PyModule>) -> PyResult<()> {
         py_tskit_divergence,
         py_tskit_fst,
         py_tskit_segregating_sites,
-        py_tskit_tajimas_d,
+        py_tskit_tajima_d,
         py_tskit_f2,
         py_tskit_f3,
         py_tskit_f4,
         py_tskit_afs,
-        py_tskit_load_dosages,
+        py_read_tskit_dosages,
         py_phased_ld_matrix,
         py_phased_bounded_ld,
         py_phased_ld_decay,
@@ -3452,7 +3452,7 @@ fn helixx(m: &Bound<'_, PyModule>) -> PyResult<()> {
         py_admixture_em,
         py_ancibd_hap,
         py_ancibd_gp,
-        py_ancibd_posteriors_hap,
+        py_ancibd_hap_posteriors,
         py_ancibd_gp_ibd2,
         py_ancibd_gp_posteriors,
         py_pseudohaploid_pmr,

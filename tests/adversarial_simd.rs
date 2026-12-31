@@ -4,9 +4,11 @@
 
 use helixx::{
     Counts,
-    genotype::{observed_heterozygosity, observed_heterozygosity_per_sample},
+    diversity::{observed_heterozygosity, observed_heterozygosity_per_sample},
+    ld::{Clump, ld_clump},
+    prs::prs_score,
+    relatedness::{maximal_independent_set, unrelated_from_pairs},
     sfs::tajima_d,
-    statgen::{Clump, ld_clump, maximal_independent_set, prs_score, unrelated_from_pairs},
 };
 
 struct Rng(u64);
@@ -371,9 +373,10 @@ fn audit_regression_checks() {
     let w_half = helixx::rare::beta_maf_weights(&[0.0], 0.5, 25.0);
     assert!(w_half[0].is_infinite() && w_half[0] > 0.0);
 
-    // 2. genotype::weir_cockerham_fst handles half-called genotypes without FST > 1.0.
+    // 2. diversity::weir_cockerham_fst handles half-called genotypes without FST > 1.0.
     let calls = [0i8, 0, 0, 0, 0, -1, 1, 1, 1, 1];
-    let wc = helixx::genotype::weir_cockerham_fst(&calls, 1, 5, &[&[0, 1, 2], &[3, 4]], 1).unwrap();
+    let wc =
+        helixx::diversity::weir_cockerham_fst(&calls, 1, 5, &[&[0, 1, 2], &[3, 4]], 1).unwrap();
     let (a, b, c) = (&wc.a[0], &wc.b[0], &wc.c[0]);
     let fst = (a[0] + a[1]) / (a[0] + a[1] + b[0] + b[1] + c[0] + c[1]);
     assert!(
@@ -402,9 +405,9 @@ fn audit_regression_checks() {
         complete: 10,
         incomplete: 0,
     };
-    assert!(helixx::admixture::h_hat(&c_ov).is_finite());
-    assert!(helixx::admixture::patterson_f2(&[c_ov], &[c_ok]).unwrap()[0].is_finite());
-    let (f3n, f3d) = helixx::admixture::patterson_f3(&[c_ov], &[c_ok], &[c_ok]).unwrap();
+    assert!(helixx::fstats::h_hat(&c_ov).is_finite());
+    assert!(helixx::fstats::patterson_f2(&[c_ov], &[c_ok]).unwrap()[0].is_finite());
+    let (f3n, f3d) = helixx::fstats::patterson_f3(&[c_ov], &[c_ok], &[c_ok]).unwrap();
     assert!(f3n[0].is_finite() && f3d[0].is_finite());
 
     // 5. sfs::watterson_theta handles full 1..=u64::MAX without overflow.

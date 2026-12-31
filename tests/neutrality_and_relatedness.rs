@@ -1,7 +1,7 @@
 use helixx::{
     Callable, Counts,
     bcf::{BcfDataset, BcfOptions},
-    distance, genotype,
+    distance, diversity,
     io::{Filter, RegionQuery},
     pc_relate,
     roh::{self, RohOptions},
@@ -73,7 +73,7 @@ fn windowed_weir_cockerham_and_all_pairs_fst() {
         0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
     ];
     let pos = [10u64, 20, 120];
-    let wins = genotype::windowed_weir_cockerham_fst(
+    let wins = diversity::windowed_weir_cockerham_fst(
         &calls,
         3,
         6,

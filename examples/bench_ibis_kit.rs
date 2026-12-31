@@ -1,6 +1,6 @@
 //! Cross-validation JSON emitter and IBIS/KING benchmark runner.
 use helixx::{
-    Result, distance, genotype,
+    Result, distance, diversity,
     ibis::{self, IbisOptions},
     ld,
     selection::{self, XpehhOptions},
@@ -112,7 +112,7 @@ fn main() -> Result<()> {
     let gv = 10usize;
     let gs = 12usize;
     let g: Vec<i8> = (0..gv * gs * 2).map(|_| draw(2) as i8).collect();
-    let fis = genotype::inbreeding_coefficient(&g, gv, gs, 2)?;
+    let fis = diversity::inbreeding_coefficient(&g, gv, gs, 2)?;
     let gn_ld: Vec<i8> = (0..20 * 24).map(|_| draw(3) as i8).collect();
     let unlinked = ld::ld_prune(&gn_ld, 20, 24, 6, 3, 0.2)?;
 
