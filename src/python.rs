@@ -1212,6 +1212,87 @@ fn dosages_to_pytuple<'py>(
 ///
 /// Citation: Hudson, Slatkin & Maddison (1992), "Estimation of levels of gene flow from DNA sequence data", DOI: `10.1093/genetics/132.2.583`.
 /// Reference semantics: `scikit-allel` `allel.windowed_diversity`, `allel.windowed_divergence`, `allel.windowed_hudson_fst` (`10.5281/zenodo.597309`).
+fn plink_opts(count_a1: bool) -> PlinkOptions<'static> {
+    PlinkOptions {
+        order: if count_a1 {
+            PlinkOrder::CountA1
+        } else {
+            PlinkOrder::CountA2
+        },
+        callable: Callable::All,
+    }
+}
+
+fn run_region_query<T, F>(
+    py: Python<'_>,
+    contig: &str,
+    start: u64,
+    end: u64,
+    samples: Option<Vec<String>>,
+    pass_only: bool,
+    f: F,
+) -> PyResult<T>
+where
+    T: Send,
+    F: FnOnce(&RegionQuery<'_>) -> crate::Result<T> + Send,
+{
+    let region = Region {
+        start,
+        end,
+        width: checked_width(start, end)?,
+    };
+    py.detach(|| {
+        let srefs: Option<Vec<&str>> = samples
+            .as_ref()
+            .map(|v| v.iter().map(String::as_str).collect());
+        let q = RegionQuery {
+            contig,
+            region,
+            samples: srefs.as_deref(),
+            filter: if pass_only { Filter::Pass } else { Filter::All },
+        };
+        f(&q)
+    })
+    .map_err(py_err)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_window_query<'py, R, F>(
+    py: Python<'py>,
+    contig: &str,
+    start: u64,
+    end: u64,
+    width: u64,
+    pop_a: Vec<String>,
+    pop_b: Vec<String>,
+    pass_only: bool,
+    with_progress: bool,
+    f: F,
+) -> PyResult<Bound<'py, PyList>>
+where
+    F: FnOnce(&Query<'_>, &mut dyn FnMut(Window)) -> crate::Result<R> + Send,
+{
+    let work = || {
+        let a: Vec<&str> = pop_a.iter().map(String::as_str).collect();
+        let b: Vec<&str> = pop_b.iter().map(String::as_str).collect();
+        let q = Query {
+            contig,
+            region: Region { start, end, width },
+            populations: [&a, &b],
+            filter: if pass_only { Filter::Pass } else { Filter::All },
+        };
+        let mut windows = Vec::new();
+        f(&q, &mut |w| windows.push(w))?;
+        Ok(windows)
+    };
+    let windows = if with_progress {
+        run_with_progress(py, work)?
+    } else {
+        py.detach(work).map_err(py_err)?
+    };
+    windows_to_pylist(py, windows)
+}
+
 #[pyfunction]
 #[pyo3(name = "scan_windows", signature = (path, contig, start, end, width, pop_a, pop_b, pass_only=true, workers=4))]
 #[allow(clippy::too_many_arguments)]
@@ -1227,28 +1308,28 @@ fn py_scan_windows<'py>(
     pass_only: bool,
     workers: usize,
 ) -> PyResult<Bound<'py, PyList>> {
-    let windows = run_with_progress(py, || {
-        let ds = Dataset::open(path)?;
-        let a: Vec<&str> = pop_a.iter().map(String::as_str).collect();
-        let b: Vec<&str> = pop_b.iter().map(String::as_str).collect();
-        let q = Query {
-            contig,
-            region: Region { start, end, width },
-            populations: [&a, &b],
-            filter: if pass_only { Filter::Pass } else { Filter::All },
-        };
-        let mut windows = Vec::new();
-        ds.scan(
-            &q,
-            Options {
-                workers,
-                ..Default::default()
-            },
-            |w| windows.push(w),
-        )?;
-        Ok(windows)
-    })?;
-    windows_to_pylist(py, windows)
+    run_window_query(
+        py,
+        contig,
+        start,
+        end,
+        width,
+        pop_a,
+        pop_b,
+        pass_only,
+        true,
+        |q, emit| {
+            let ds = Dataset::open(path)?;
+            ds.scan(
+                q,
+                Options {
+                    workers,
+                    ..Default::default()
+                },
+                emit,
+            )
+        },
+    )
 }
 
 /// Stream a dataset region and return a dict of QC metrics (MAF, heterozygosity, HWE p-values, sample call rates, SFS, theta, Tajima's D, Ti/Tv).
@@ -1263,26 +1344,9 @@ fn py_qc_scan<'py>(
     samples: Option<Vec<String>>,
     pass_only: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let region = Region {
-        start,
-        end,
-        width: checked_width(start, end)?,
-    };
-    let qc = py
-        .detach(|| {
-            let ds = Dataset::open(path)?;
-            let srefs: Option<Vec<&str>> = samples
-                .as_ref()
-                .map(|v| v.iter().map(String::as_str).collect());
-            let q = RegionQuery {
-                contig,
-                region,
-                samples: srefs.as_deref(),
-                filter: if pass_only { Filter::Pass } else { Filter::All },
-            };
-            ds.qc_scan(&q, Options::default())
-        })
-        .map_err(py_err)?;
+    let qc = run_region_query(py, contig, start, end, samples, pass_only, |q| {
+        Dataset::open(path)?.qc_scan(q, Options::default())
+    })?;
     qc_to_pydict(py, qc)
 }
 
@@ -1303,26 +1367,9 @@ fn py_load_dosages<'py>(
     Bound<'py, PyArray1<u64>>,
     Bound<'py, PyArray2<i8>>,
 )> {
-    let region = Region {
-        start,
-        end,
-        width: checked_width(start, end)?,
-    };
-    let blk = py
-        .detach(|| {
-            let ds = Dataset::open(path)?;
-            let srefs: Option<Vec<&str>> = samples
-                .as_ref()
-                .map(|v| v.iter().map(String::as_str).collect());
-            let q = RegionQuery {
-                contig,
-                region,
-                samples: srefs.as_deref(),
-                filter: if pass_only { Filter::Pass } else { Filter::All },
-            };
-            ds.load_dosages(&q, Options::default())
-        })
-        .map_err(py_err)?;
+    let blk = run_region_query(py, contig, start, end, samples, pass_only, |q| {
+        Dataset::open(path)?.load_dosages(q, Options::default())
+    })?;
     dosages_to_pytuple(py, blk)
 }
 
@@ -1347,34 +1394,9 @@ fn py_read_plink_dosages<'py>(
     Bound<'py, PyArray1<u64>>,
     Bound<'py, PyArray2<i8>>,
 )> {
-    let region = Region {
-        start,
-        end,
-        width: checked_width(start, end)?,
-    };
-    let blk = py
-        .detach(|| {
-            let ds = PlinkDataset::open(path)?;
-            let srefs: Option<Vec<&str>> = samples
-                .as_ref()
-                .map(|v| v.iter().map(String::as_str).collect());
-            let opts = PlinkOptions {
-                order: if count_a1 {
-                    PlinkOrder::CountA1
-                } else {
-                    PlinkOrder::CountA2
-                },
-                callable: Callable::All,
-            };
-            let q = RegionQuery {
-                contig,
-                region,
-                samples: srefs.as_deref(),
-                filter: Filter::All,
-            };
-            ds.load_dosages(&q, opts)
-        })
-        .map_err(py_err)?;
+    let blk = run_region_query(py, contig, start, end, samples, false, |q| {
+        PlinkDataset::open(path)?.load_dosages(q, plink_opts(count_a1))
+    })?;
     dosages_to_pytuple(py, blk)
 }
 
@@ -1392,34 +1414,9 @@ fn py_plink_qc_scan<'py>(
     samples: Option<Vec<String>>,
     count_a1: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let region = Region {
-        start,
-        end,
-        width: checked_width(start, end)?,
-    };
-    let qc = py
-        .detach(|| {
-            let ds = PlinkDataset::open(path)?;
-            let srefs: Option<Vec<&str>> = samples
-                .as_ref()
-                .map(|v| v.iter().map(String::as_str).collect());
-            let opts = PlinkOptions {
-                order: if count_a1 {
-                    PlinkOrder::CountA1
-                } else {
-                    PlinkOrder::CountA2
-                },
-                callable: Callable::All,
-            };
-            let q = RegionQuery {
-                contig,
-                region,
-                samples: srefs.as_deref(),
-                filter: Filter::All,
-            };
-            ds.qc_scan(&q, opts)
-        })
-        .map_err(py_err)?;
+    let qc = run_region_query(py, contig, start, end, samples, false, |q| {
+        PlinkDataset::open(path)?.qc_scan(q, plink_opts(count_a1))
+    })?;
     qc_to_pydict(py, qc)
 }
 
@@ -1441,26 +1438,26 @@ fn py_plink_scan_windows<'py>(
     pop_b: Vec<String>,
     count_a1: bool,
 ) -> PyResult<Bound<'py, PyList>> {
-    let windows = py
-        .detach(|| {
-            let ds = PlinkDataset::open(path)?;
-            let a: Vec<&str> = pop_a.iter().map(String::as_str).collect();
-            let b: Vec<&str> = pop_b.iter().map(String::as_str).collect();
-            let region = Region { start, end, width };
-            let opts = PlinkOptions {
-                order: if count_a1 {
-                    PlinkOrder::CountA1
-                } else {
-                    PlinkOrder::CountA2
-                },
-                callable: Callable::All,
-            };
-            let mut windows = Vec::new();
-            ds.scan_windows(contig, region, [&a, &b], opts, |w| windows.push(w))?;
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(windows)
-        })
-        .map_err(py_err)?;
-    windows_to_pylist(py, windows)
+    run_window_query(
+        py,
+        contig,
+        start,
+        end,
+        width,
+        pop_a,
+        pop_b,
+        false,
+        false,
+        |q, emit| {
+            PlinkDataset::open(path)?.scan_windows(
+                q.contig,
+                q.region,
+                q.populations,
+                plink_opts(count_a1),
+                emit,
+            )
+        },
+    )
 }
 
 // === Streaming VCF / VCF.GZ ===
@@ -1483,30 +1480,15 @@ fn py_read_vcf_dosages<'py>(
     Bound<'py, PyArray1<u64>>,
     Bound<'py, PyArray2<i8>>,
 )> {
-    let region = Region {
-        start,
-        end,
-        width: checked_width(start, end)?,
-    };
-    let blk = py
-        .detach(|| {
-            let ds = VcfDataset::open(path)?;
-            let srefs: Option<Vec<&str>> = samples
-                .as_ref()
-                .map(|v| v.iter().map(String::as_str).collect());
-            let q = RegionQuery {
-                contig,
-                region,
-                samples: srefs.as_deref(),
-                filter: if pass_only { Filter::Pass } else { Filter::All },
-            };
-            let opts = VcfOptions {
+    let blk = run_region_query(py, contig, start, end, samples, pass_only, |q| {
+        VcfDataset::open(path)?.load_dosages(
+            q,
+            VcfOptions {
                 callable: Callable::All,
                 skip_non_snps,
-            };
-            ds.load_dosages(&q, opts)
-        })
-        .map_err(py_err)?;
+            },
+        )
+    })?;
     dosages_to_pytuple(py, blk)
 }
 
@@ -1524,30 +1506,15 @@ fn py_vcf_qc_scan<'py>(
     pass_only: bool,
     skip_non_snps: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let region = Region {
-        start,
-        end,
-        width: checked_width(start, end)?,
-    };
-    let qc = py
-        .detach(|| {
-            let ds = VcfDataset::open(path)?;
-            let srefs: Option<Vec<&str>> = samples
-                .as_ref()
-                .map(|v| v.iter().map(String::as_str).collect());
-            let q = RegionQuery {
-                contig,
-                region,
-                samples: srefs.as_deref(),
-                filter: if pass_only { Filter::Pass } else { Filter::All },
-            };
-            let opts = VcfOptions {
+    let qc = run_region_query(py, contig, start, end, samples, pass_only, |q| {
+        VcfDataset::open(path)?.qc_scan(
+            q,
+            VcfOptions {
                 callable: Callable::All,
                 skip_non_snps,
-            };
-            ds.qc_scan(&q, opts)
-        })
-        .map_err(py_err)?;
+            },
+        )
+    })?;
     qc_to_pydict(py, qc)
 }
 
@@ -1570,27 +1537,27 @@ fn py_vcf_scan_windows<'py>(
     pass_only: bool,
     skip_non_snps: bool,
 ) -> PyResult<Bound<'py, PyList>> {
-    let windows = py
-        .detach(|| {
-            let ds = VcfDataset::open(path)?;
-            let a: Vec<&str> = pop_a.iter().map(String::as_str).collect();
-            let b: Vec<&str> = pop_b.iter().map(String::as_str).collect();
-            let q = Query {
-                contig,
-                region: Region { start, end, width },
-                populations: [&a, &b],
-                filter: if pass_only { Filter::Pass } else { Filter::All },
-            };
-            let opts = VcfOptions {
-                callable: Callable::All,
-                skip_non_snps,
-            };
-            let mut windows = Vec::new();
-            ds.scan_windows(&q, opts, |w| windows.push(w))?;
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(windows)
-        })
-        .map_err(py_err)?;
-    windows_to_pylist(py, windows)
+    run_window_query(
+        py,
+        contig,
+        start,
+        end,
+        width,
+        pop_a,
+        pop_b,
+        pass_only,
+        false,
+        |q, emit| {
+            VcfDataset::open(path)?.scan_windows(
+                q,
+                VcfOptions {
+                    callable: Callable::All,
+                    skip_non_snps,
+                },
+                emit,
+            )
+        },
+    )
 }
 
 // === Phase 5 additions ===
@@ -1807,32 +1774,15 @@ fn py_read_bcf_dosages<'py>(
     Bound<'py, PyArray1<u64>>,
     Bound<'py, PyArray2<i8>>,
 )> {
-    let region = Region {
-        start,
-        end,
-        width: checked_width(start, end)?,
-    };
-    let blk = py
-        .detach(|| {
-            let ds = BcfDataset::open(path)?;
-            let srefs: Option<Vec<&str>> = samples
-                .as_ref()
-                .map(|v| v.iter().map(String::as_str).collect());
-            let q = RegionQuery {
-                contig,
-                region,
-                samples: srefs.as_deref(),
-                filter: if pass_only { Filter::Pass } else { Filter::All },
-            };
-            ds.load_dosages(
-                &q,
-                BcfOptions {
-                    callable: Callable::All,
-                    skip_non_snps,
-                },
-            )
-        })
-        .map_err(py_err)?;
+    let blk = run_region_query(py, contig, start, end, samples, pass_only, |q| {
+        BcfDataset::open(path)?.load_dosages(
+            q,
+            BcfOptions {
+                callable: Callable::All,
+                skip_non_snps,
+            },
+        )
+    })?;
     dosages_to_pytuple(py, blk)
 }
 
@@ -1850,32 +1800,15 @@ fn py_bcf_qc_scan<'py>(
     pass_only: bool,
     skip_non_snps: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let region = Region {
-        start,
-        end,
-        width: checked_width(start, end)?,
-    };
-    let qc = py
-        .detach(|| {
-            let ds = BcfDataset::open(path)?;
-            let srefs: Option<Vec<&str>> = samples
-                .as_ref()
-                .map(|v| v.iter().map(String::as_str).collect());
-            let q = RegionQuery {
-                contig,
-                region,
-                samples: srefs.as_deref(),
-                filter: if pass_only { Filter::Pass } else { Filter::All },
-            };
-            ds.qc_scan(
-                &q,
-                BcfOptions {
-                    callable: Callable::All,
-                    skip_non_snps,
-                },
-            )
-        })
-        .map_err(py_err)?;
+    let qc = run_region_query(py, contig, start, end, samples, pass_only, |q| {
+        BcfDataset::open(path)?.qc_scan(
+            q,
+            BcfOptions {
+                callable: Callable::All,
+                skip_non_snps,
+            },
+        )
+    })?;
     qc_to_pydict(py, qc)
 }
 
@@ -1898,30 +1831,27 @@ fn py_bcf_scan_windows<'py>(
     pass_only: bool,
     skip_non_snps: bool,
 ) -> PyResult<Bound<'py, PyList>> {
-    let windows = py
-        .detach(|| {
-            let ds = BcfDataset::open(path)?;
-            let a: Vec<&str> = pop_a.iter().map(String::as_str).collect();
-            let b: Vec<&str> = pop_b.iter().map(String::as_str).collect();
-            let q = Query {
-                contig,
-                region: Region { start, end, width },
-                populations: [&a, &b],
-                filter: if pass_only { Filter::Pass } else { Filter::All },
-            };
-            let mut windows = Vec::new();
-            ds.scan_windows(
-                &q,
+    run_window_query(
+        py,
+        contig,
+        start,
+        end,
+        width,
+        pop_a,
+        pop_b,
+        pass_only,
+        false,
+        |q, emit| {
+            BcfDataset::open(path)?.scan_windows(
+                q,
                 BcfOptions {
                     callable: Callable::All,
                     skip_non_snps,
                 },
-                |w| windows.push(w),
-            )?;
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(windows)
-        })
-        .map_err(py_err)?;
-    windows_to_pylist(py, windows)
+                emit,
+            )
+        },
+    )
 }
 
 // === Phase 6: tskit .trees kastore loader & branch/site statistics ===
@@ -2129,6 +2059,32 @@ struct PyTreeSequence {
     inner: TreeSequence,
 }
 
+impl PyTreeSequence {
+    fn run_stat_2d<'py, F>(
+        &self,
+        py: Python<'py>,
+        sample_sets: &[Vec<usize>],
+        cols: usize,
+        mode: &str,
+        f: F,
+    ) -> PyResult<Bound<'py, PyArray2<f64>>>
+    where
+        F: FnOnce(&crate::tskit::TreeSequence, &[&[usize]], StatMode) -> crate::Result<Vec<f64>>
+            + Send,
+    {
+        let st = parse_stat_mode(mode)?;
+        let (data, n_win) = py
+            .detach(|| {
+                let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
+                let v = f(&self.inner, &refs, st)?;
+                let n_win = v.len() / cols.max(1);
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
+            })
+            .map_err(py_err)?;
+        to_py_arr2(py, data, n_win, cols)
+    }
+}
+
 #[pymethods]
 impl PyTreeSequence {
     #[new]
@@ -2167,19 +2123,9 @@ impl PyTreeSequence {
         windows: Option<Vec<f64>>,
         span_normalise: bool,
     ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let st = parse_stat_mode(mode)?;
-        let k = sample_sets.len();
-        let (data, n_win) = py
-            .detach(|| {
-                let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
-                let v = self
-                    .inner
-                    .diversity(&refs, st, windows.as_deref(), span_normalise)?;
-                let n_win = v.len() / k.max(1);
-                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
-            })
-            .map_err(py_err)?;
-        to_py_arr2(py, data, n_win, k)
+        self.run_stat_2d(py, &sample_sets, sample_sets.len(), mode, |ts, refs, st| {
+            ts.diversity(refs, st, windows.as_deref(), span_normalise)
+        })
     }
 
     #[pyo3(signature = (sample_sets, indexes, mode="site", windows=None, span_normalise=true))]
@@ -2192,23 +2138,9 @@ impl PyTreeSequence {
         windows: Option<Vec<f64>>,
         span_normalise: bool,
     ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let st = parse_stat_mode(mode)?;
-        let m = indexes.len();
-        let (data, n_win) = py
-            .detach(|| {
-                let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
-                let v = self.inner.divergence(
-                    &refs,
-                    &indexes,
-                    st,
-                    windows.as_deref(),
-                    span_normalise,
-                )?;
-                let n_win = v.len() / m.max(1);
-                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
-            })
-            .map_err(py_err)?;
-        to_py_arr2(py, data, n_win, m)
+        self.run_stat_2d(py, &sample_sets, indexes.len(), mode, |ts, refs, st| {
+            ts.divergence(refs, &indexes, st, windows.as_deref(), span_normalise)
+        })
     }
 
     #[pyo3(signature = (sample_sets, indexes, mode="site", windows=None))]
@@ -2220,17 +2152,9 @@ impl PyTreeSequence {
         mode: &str,
         windows: Option<Vec<f64>>,
     ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let st = parse_stat_mode(mode)?;
-        let m = indexes.len();
-        let (data, n_win) = py
-            .detach(|| {
-                let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
-                let v = self.inner.fst(&refs, &indexes, st, windows.as_deref())?;
-                let n_win = v.len() / m.max(1);
-                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
-            })
-            .map_err(py_err)?;
-        to_py_arr2(py, data, n_win, m)
+        self.run_stat_2d(py, &sample_sets, indexes.len(), mode, |ts, refs, st| {
+            ts.fst(refs, &indexes, st, windows.as_deref())
+        })
     }
 
     #[pyo3(signature = (sample_sets, mode="site", windows=None, span_normalise=true))]
@@ -2242,19 +2166,9 @@ impl PyTreeSequence {
         windows: Option<Vec<f64>>,
         span_normalise: bool,
     ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let st = parse_stat_mode(mode)?;
-        let k = sample_sets.len();
-        let (data, n_win) = py
-            .detach(|| {
-                let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
-                let v =
-                    self.inner
-                        .segregating_sites(&refs, st, windows.as_deref(), span_normalise)?;
-                let n_win = v.len() / k.max(1);
-                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
-            })
-            .map_err(py_err)?;
-        to_py_arr2(py, data, n_win, k)
+        self.run_stat_2d(py, &sample_sets, sample_sets.len(), mode, |ts, refs, st| {
+            ts.segregating_sites(refs, st, windows.as_deref(), span_normalise)
+        })
     }
 
     #[pyo3(signature = (sample_sets, mode="site", windows=None))]
@@ -2265,17 +2179,9 @@ impl PyTreeSequence {
         mode: &str,
         windows: Option<Vec<f64>>,
     ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let st = parse_stat_mode(mode)?;
-        let k = sample_sets.len();
-        let (data, n_win) = py
-            .detach(|| {
-                let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
-                let v = self.inner.tajimas_d(&refs, st, windows.as_deref())?;
-                let n_win = v.len() / k.max(1);
-                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
-            })
-            .map_err(py_err)?;
-        to_py_arr2(py, data, n_win, k)
+        self.run_stat_2d(py, &sample_sets, sample_sets.len(), mode, |ts, refs, st| {
+            ts.tajimas_d(refs, st, windows.as_deref())
+        })
     }
 
     #[pyo3(signature = (sample_sets, indexes, mode="site", windows=None, span_normalise=true))]
@@ -2288,19 +2194,9 @@ impl PyTreeSequence {
         windows: Option<Vec<f64>>,
         span_normalise: bool,
     ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let st = parse_stat_mode(mode)?;
-        let m = indexes.len();
-        let (data, n_win) = py
-            .detach(|| {
-                let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
-                let v = self
-                    .inner
-                    .f2(&refs, &indexes, st, windows.as_deref(), span_normalise)?;
-                let n_win = v.len() / m.max(1);
-                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
-            })
-            .map_err(py_err)?;
-        to_py_arr2(py, data, n_win, m)
+        self.run_stat_2d(py, &sample_sets, indexes.len(), mode, |ts, refs, st| {
+            ts.f2(refs, &indexes, st, windows.as_deref(), span_normalise)
+        })
     }
 
     #[pyo3(signature = (sample_sets, indexes, mode="site", windows=None, span_normalise=true))]
@@ -2313,19 +2209,9 @@ impl PyTreeSequence {
         windows: Option<Vec<f64>>,
         span_normalise: bool,
     ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let st = parse_stat_mode(mode)?;
-        let m = indexes.len();
-        let (data, n_win) = py
-            .detach(|| {
-                let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
-                let v = self
-                    .inner
-                    .f3(&refs, &indexes, st, windows.as_deref(), span_normalise)?;
-                let n_win = v.len() / m.max(1);
-                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
-            })
-            .map_err(py_err)?;
-        to_py_arr2(py, data, n_win, m)
+        self.run_stat_2d(py, &sample_sets, indexes.len(), mode, |ts, refs, st| {
+            ts.f3(refs, &indexes, st, windows.as_deref(), span_normalise)
+        })
     }
 
     #[pyo3(signature = (sample_sets, indexes, mode="site", windows=None, span_normalise=true))]
@@ -2338,19 +2224,9 @@ impl PyTreeSequence {
         windows: Option<Vec<f64>>,
         span_normalise: bool,
     ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-        let st = parse_stat_mode(mode)?;
-        let m = indexes.len();
-        let (data, n_win) = py
-            .detach(|| {
-                let refs: Vec<&[usize]> = sample_sets.iter().map(Vec::as_slice).collect();
-                let v = self
-                    .inner
-                    .f4(&refs, &indexes, st, windows.as_deref(), span_normalise)?;
-                let n_win = v.len() / m.max(1);
-                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((v, n_win))
-            })
-            .map_err(py_err)?;
-        to_py_arr2(py, data, n_win, m)
+        self.run_stat_2d(py, &sample_sets, indexes.len(), mode, |ts, refs, st| {
+            ts.f4(refs, &indexes, st, windows.as_deref(), span_normalise)
+        })
     }
 
     #[pyo3(signature = (sample_set, mode="site", polarised=true, span_normalise=true))]
@@ -2586,6 +2462,22 @@ fn py_read_gff<'py>(
 ///
 /// Returns a dict with `df_complete`, `beta`, `se`, `t_stat`, `p_value`, `n_called`, and `af`.
 /// Reference semantics: `sgkit` `gwas_linear_regression` / `PLINK 2` `--glm` (`10.1186/s13742-015-0047-8`).
+fn unpack_covars<'a>(
+    covars: &'a Option<PyReadonlyArray2<'_, f64>>,
+    n_samples: usize,
+    err_msg: &'static str,
+) -> PyResult<(Option<&'a [f64]>, usize)> {
+    match covars {
+        Some(c) => {
+            if c.shape()[0] != n_samples {
+                return Err(PyValueError::new_err(err_msg));
+            }
+            Ok((Some(c_slice_2d(c)?), c.shape()[1]))
+        }
+        None => Ok((None, 0)),
+    }
+}
+
 #[pyfunction]
 #[pyo3(name = "gwas_linear", signature = (dosages, y, covars=None))]
 fn py_gwas_linear<'py>(
@@ -2603,27 +2495,13 @@ fn py_gwas_linear<'py>(
     }
     let g_data = c_slice_2d(&dosages)?;
     let y_data = c_slice_2d(&y)?;
-    let c_pair = match &covars {
-        Some(c) => {
-            if c.shape()[0] != gs[1] {
-                return Err(PyValueError::new_err(
-                    "covars row count must match dosages sample count",
-                ));
-            }
-            Some((c_slice_2d(c)?, c.shape()[1]))
-        }
-        None => None,
-    };
+    let (cov, n_cov) = unpack_covars(
+        &covars,
+        gs[1],
+        "covars row count must match dosages sample count",
+    )?;
     let res = run_with_progress(py, || {
-        gwas::gwas_linear(
-            g_data,
-            gs[0],
-            gs[1],
-            y_data,
-            ys[1],
-            c_pair.map(|(s, _)| s),
-            c_pair.map(|(_, k)| k).unwrap_or(0),
-        )
+        gwas::gwas_linear(g_data, gs[0], gs[1], y_data, ys[1], cov, n_cov)
     })?;
     let d = PyDict::new(py);
     d.set_item("df_complete", res.df_complete)?;
@@ -2666,27 +2544,13 @@ fn py_gwas_logistic<'py>(
     }
     let g_data = c_slice_2d(&dosages)?;
     let y_data = y.as_slice()?;
-    let c_pair = match &covars {
-        Some(c) => {
-            if c.shape()[0] != gs[1] {
-                return Err(PyValueError::new_err(
-                    "covars row count must match dosages sample count",
-                ));
-            }
-            Some((c_slice_2d(c)?, c.shape()[1]))
-        }
-        None => None,
-    };
+    let (cov, n_cov) = unpack_covars(
+        &covars,
+        gs[1],
+        "covars row count must match dosages sample count",
+    )?;
     let res = run_with_progress(py, || {
-        gwas::gwas_logistic(
-            g_data,
-            gs[0],
-            gs[1],
-            y_data,
-            c_pair.map(|(s, _)| s),
-            c_pair.map(|(_, k)| k).unwrap_or(0),
-            always_firth,
-        )
+        gwas::gwas_logistic(g_data, gs[0], gs[1], y_data, cov, n_cov, always_firth)
     })?;
     let d = PyDict::new(py);
     d.set_item("beta", res.beta.into_pyarray(py))?;
@@ -2811,6 +2675,79 @@ fn py_admixture_em<'py>(
     Ok(d)
 }
 
+#[allow(clippy::type_complexity)]
+fn unpack_ancibd_hap<'a>(
+    hap_probs: &'a PyReadonlyArray2<'_, f64>,
+    positions: &'a PyReadonlyArray1<'_, u64>,
+    map_cm: &'a PyReadonlyArray1<'_, f64>,
+    af: &'a Option<PyReadonlyArray1<'_, f64>>,
+) -> PyResult<(&'a [f64], &'a [u64], &'a [f64], Option<&'a [f64]>, usize)> {
+    let s = hap_probs.shape();
+    if !s[1].is_multiple_of(2) {
+        return Err(PyValueError::new_err(
+            "hap_probs must have 2 * n_samples columns",
+        ));
+    }
+    Ok((
+        c_slice_2d(hap_probs)?,
+        positions.as_slice()?,
+        map_cm.as_slice()?,
+        af.as_ref().map(|a| a.as_slice()).transpose()?,
+        s[1] / 2,
+    ))
+}
+
+#[allow(clippy::type_complexity)]
+fn unpack_ancibd_gp<'a>(
+    gp: &'a PyReadonlyArray3<'_, f64>,
+    positions: &'a PyReadonlyArray1<'_, u64>,
+    map_cm: &'a PyReadonlyArray1<'_, f64>,
+    af: &'a Option<PyReadonlyArray1<'_, f64>>,
+) -> PyResult<(&'a [f64], &'a [u64], &'a [f64], Option<&'a [f64]>, usize)> {
+    let s = gp.shape();
+    if s[2] != 3 {
+        return Err(PyValueError::new_err(
+            "gp must have shape (n_variants, n_samples, 3)",
+        ));
+    }
+    Ok((
+        c_slice_3d(gp)?,
+        positions.as_slice()?,
+        map_cm.as_slice()?,
+        af.as_ref().map(|a| a.as_slice()).transpose()?,
+        s[1],
+    ))
+}
+
+fn fill_ancibd_seg_dict(d: &Bound<'_, PyDict>, seg: &ancibd::AncIbdSegment) -> PyResult<()> {
+    d.set_item("sample_a", seg.sample_a)?;
+    d.set_item("sample_b", seg.sample_b)?;
+    d.set_item("start_idx", seg.start_idx)?;
+    d.set_item("end_idx", seg.end_idx)?;
+    d.set_item("start_pos", seg.start_pos)?;
+    d.set_item("end_pos", seg.end_pos)?;
+    d.set_item("start_cm", seg.start_cm)?;
+    d.set_item("end_cm", seg.end_cm)?;
+    d.set_item("length_cm", seg.length_cm)?;
+    d.set_item("n_snps", seg.n_snps)?;
+    d.set_item("max_post", seg.max_post)?;
+    d.set_item("mean_post", seg.mean_post)?;
+    Ok(())
+}
+
+fn ancibd_segs_to_pylist<'py>(
+    py: Python<'py>,
+    segs: Vec<ancibd::AncIbdSegment>,
+) -> PyResult<Bound<'py, PyList>> {
+    let out = PyList::empty(py);
+    for seg in segs {
+        let d = PyDict::new(py);
+        fill_ancibd_seg_dict(&d, &seg)?;
+        out.append(d)?;
+    }
+    Ok(out)
+}
+
 /// Detect ancient DNA IBD segments from phased haplotype allele probabilities `hap_probs` of shape `(n_variants, 2 * n_samples)`.
 ///
 /// Citation: Ringbauer et al. (2024), "Accurate detection of identity-by-descent segments in human ancient DNA", DOI: `10.1038/s41588-023-01582-w`.
@@ -2833,17 +2770,7 @@ fn py_ancibd_hap<'py>(
     min_cm: f64,
     min_snps: usize,
 ) -> PyResult<Bound<'py, PyList>> {
-    let s = hap_probs.shape();
-    if !s[1].is_multiple_of(2) {
-        return Err(PyValueError::new_err(
-            "hap_probs must have 2 * n_samples columns",
-        ));
-    }
-    let n_samples = s[1] / 2;
-    let hp = c_slice_2d(&hap_probs)?;
-    let pos = positions.as_slice()?;
-    let cm = map_cm.as_slice()?;
-    let af_s = af.as_ref().map(|a| a.as_slice()).transpose()?;
+    let (hp, pos, cm, af_s, n_samples) = unpack_ancibd_hap(&hap_probs, &positions, &map_cm, &af)?;
     let opts = ancibd::AncIbdOptions {
         ibd_in,
         ibd_out,
@@ -2858,24 +2785,7 @@ fn py_ancibd_hap<'py>(
     let segs = run_with_progress(py, || {
         ancibd::ancibd_hap(hp, pos, cm, af_s, n_samples, opts)
     })?;
-    let out = PyList::empty(py);
-    for seg in segs {
-        let d = PyDict::new(py);
-        d.set_item("sample_a", seg.sample_a)?;
-        d.set_item("sample_b", seg.sample_b)?;
-        d.set_item("start_idx", seg.start_idx)?;
-        d.set_item("end_idx", seg.end_idx)?;
-        d.set_item("start_pos", seg.start_pos)?;
-        d.set_item("end_pos", seg.end_pos)?;
-        d.set_item("start_cm", seg.start_cm)?;
-        d.set_item("end_cm", seg.end_cm)?;
-        d.set_item("length_cm", seg.length_cm)?;
-        d.set_item("n_snps", seg.n_snps)?;
-        d.set_item("max_post", seg.max_post)?;
-        d.set_item("mean_post", seg.mean_post)?;
-        out.append(d)?;
-    }
-    Ok(out)
+    ancibd_segs_to_pylist(py, segs)
 }
 
 /// Detect ancient DNA IBD segments from genotype posterior probabilities `gp` of shape `(n_variants, n_samples, 3)`.
@@ -2900,17 +2810,7 @@ fn py_ancibd_gp<'py>(
     min_cm: f64,
     min_snps: usize,
 ) -> PyResult<Bound<'py, PyList>> {
-    let s = gp.shape();
-    if s[2] != 3 {
-        return Err(PyValueError::new_err(
-            "gp must have shape (n_variants, n_samples, 3)",
-        ));
-    }
-    let n_samples = s[1];
-    let gp_s = c_slice_3d(&gp)?;
-    let pos = positions.as_slice()?;
-    let cm = map_cm.as_slice()?;
-    let af_s = af.as_ref().map(|a| a.as_slice()).transpose()?;
+    let (gp_s, pos, cm, af_s, n_samples) = unpack_ancibd_gp(&gp, &positions, &map_cm, &af)?;
     let opts = ancibd::AncIbdOptions {
         ibd_in,
         ibd_out,
@@ -2925,24 +2825,7 @@ fn py_ancibd_gp<'py>(
     let segs = run_with_progress(py, || {
         ancibd::ancibd_gp(gp_s, pos, cm, af_s, n_samples, opts)
     })?;
-    let out = PyList::empty(py);
-    for seg in segs {
-        let d = PyDict::new(py);
-        d.set_item("sample_a", seg.sample_a)?;
-        d.set_item("sample_b", seg.sample_b)?;
-        d.set_item("start_idx", seg.start_idx)?;
-        d.set_item("end_idx", seg.end_idx)?;
-        d.set_item("start_pos", seg.start_pos)?;
-        d.set_item("end_pos", seg.end_pos)?;
-        d.set_item("start_cm", seg.start_cm)?;
-        d.set_item("end_cm", seg.end_cm)?;
-        d.set_item("length_cm", seg.length_cm)?;
-        d.set_item("n_snps", seg.n_snps)?;
-        d.set_item("max_post", seg.max_post)?;
-        d.set_item("mean_post", seg.mean_post)?;
-        out.append(d)?;
-    }
-    Ok(out)
+    ancibd_segs_to_pylist(py, segs)
 }
 
 /// Compute per-variant HMM posterior IBD probabilities for sample pair `(i, j)` from phased haplotype probabilities `hap_probs`.
@@ -2965,17 +2848,7 @@ fn py_ancibd_posteriors_hap<'py>(
     error_rate: f64,
     min_af: f64,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-    let s = hap_probs.shape();
-    if !s[1].is_multiple_of(2) {
-        return Err(PyValueError::new_err(
-            "hap_probs must have 2 * n_samples columns",
-        ));
-    }
-    let n_samples = s[1] / 2;
-    let hp = c_slice_2d(&hap_probs)?;
-    let pos = positions.as_slice()?;
-    let cm = map_cm.as_slice()?;
-    let af_s = af.as_ref().map(|a| a.as_slice()).transpose()?;
+    let (hp, pos, cm, af_s, n_samples) = unpack_ancibd_hap(&hap_probs, &positions, &map_cm, &af)?;
     let opts = ancibd::AncIbdOptions {
         ibd_in,
         ibd_out,
@@ -3032,17 +2905,7 @@ fn py_ancibd_gp_ibd2<'py>(
     min_cm: f64,
     min_snps: usize,
 ) -> PyResult<Bound<'py, PyList>> {
-    let s = gp.shape();
-    if s[2] != 3 {
-        return Err(py_err(
-            "gp must have shape (n_variants, n_samples, 3)".into(),
-        ));
-    }
-    let n_samples = s[1];
-    let gp_s = c_slice_3d(&gp)?;
-    let pos = positions.as_slice()?;
-    let cm = map_cm.as_slice()?;
-    let af_s = af.as_ref().map(|a| a.as_slice()).transpose()?;
+    let (gp_s, pos, cm, af_s, n_samples) = unpack_ancibd_gp(&gp, &positions, &map_cm, &af)?;
     let opts = ancibd_diploid::AncIbdDiploidOptions {
         r01,
         r10,
@@ -3064,18 +2927,23 @@ fn py_ancibd_gp_ibd2<'py>(
     for seg in segs {
         let d = PyDict::new(py);
         d.set_item("kind", seg.kind.as_str())?;
-        d.set_item("sample_a", seg.sample_a)?;
-        d.set_item("sample_b", seg.sample_b)?;
-        d.set_item("start_idx", seg.start_idx)?;
-        d.set_item("end_idx", seg.end_idx)?;
-        d.set_item("start_pos", seg.start_pos)?;
-        d.set_item("end_pos", seg.end_pos)?;
-        d.set_item("start_cm", seg.start_cm)?;
-        d.set_item("end_cm", seg.end_cm)?;
-        d.set_item("length_cm", seg.length_cm)?;
-        d.set_item("n_snps", seg.n_snps)?;
-        d.set_item("max_post", seg.max_post)?;
-        d.set_item("mean_post", seg.mean_post)?;
+        fill_ancibd_seg_dict(
+            &d,
+            &ancibd::AncIbdSegment {
+                sample_a: seg.sample_a,
+                sample_b: seg.sample_b,
+                start_idx: seg.start_idx,
+                end_idx: seg.end_idx,
+                start_pos: seg.start_pos,
+                end_pos: seg.end_pos,
+                start_cm: seg.start_cm,
+                end_cm: seg.end_cm,
+                length_cm: seg.length_cm,
+                n_snps: seg.n_snps,
+                max_post: seg.max_post,
+                mean_post: seg.mean_post,
+            },
+        )?;
         out.append(d)?;
     }
     Ok(out)
@@ -3112,17 +2980,7 @@ fn py_ancibd_gp_posteriors<'py>(
     error_rate: f64,
     min_af: f64,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
-    let s = gp.shape();
-    if s[2] != 3 {
-        return Err(py_err(
-            "gp must have shape (n_variants, n_samples, 3)".into(),
-        ));
-    }
-    let n_samples = s[1];
-    let gp_s = c_slice_3d(&gp)?;
-    let pos = positions.as_slice()?;
-    let cm = map_cm.as_slice()?;
-    let af_s = af.as_ref().map(|a| a.as_slice()).transpose()?;
+    let (gp_s, pos, cm, af_s, n_samples) = unpack_ancibd_gp(&gp, &positions, &map_cm, &af)?;
     let opts = ancibd_diploid::AncIbdDiploidOptions {
         r01,
         r10,
@@ -3140,9 +2998,7 @@ fn py_ancibd_gp_posteriors<'py>(
         })
         .map_err(py_err)?;
     let nv = post.len();
-    let flat: Vec<f64> = post.into_iter().flatten().collect();
-    let arr = PyArray1::from_vec(py, flat);
-    arr.reshape([nv, 3])
+    to_py_arr2(py, post.into_iter().flatten().collect(), nv, 3)
 }
 
 /// Compute condensed pairwise mismatch rates (PMR) and overlapping called-site counts from pseudohaploid calls `(n_variants, n_samples)`.
@@ -3299,6 +3155,41 @@ fn set_test_to_dict<'py>(py: Python<'py>, r: rare::SetTestResult) -> PyResult<Bo
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_rare_set_test<'py, F>(
+    py: Python<'py>,
+    dosages: PyReadonlyArray2<'py, i8>,
+    y: PyReadonlyArray1<'py, f64>,
+    covars: Option<PyReadonlyArray2<'py, f64>>,
+    weights: Option<PyReadonlyArray1<'py, f64>>,
+    maf_max: f64,
+    f: F,
+) -> PyResult<Bound<'py, PyDict>>
+where
+    F: FnOnce(
+            &[i8],
+            usize,
+            usize,
+            &[f64],
+            Option<&[f64]>,
+            usize,
+            Option<&[f64]>,
+            f64,
+        ) -> crate::Result<rare::SetTestResult>
+        + Send,
+{
+    let shape = dosages.shape();
+    let (nv, ns) = (shape[0], shape[1]);
+    let g = c_slice_2d(&dosages)?;
+    let yv = y.as_slice()?;
+    let (cov, n_cov) = unpack_covars(&covars, ns, "covars rows must match n_samples")?;
+    let ws = weights.as_ref().map(|w| w.as_slice()).transpose()?;
+    let res = py
+        .detach(move || f(g, nv, ns, yv, cov, n_cov, ws, maf_max))
+        .map_err(py_err)?;
+    set_test_to_dict(py, res)
+}
+
 /// Run a weighted rare-variant burden association test for variants with `MAF <= maf_max`, adjusting for optional covariates.
 #[pyfunction]
 #[pyo3(name = "burden_test", signature = (dosages, y, covars=None, weights=None, maf_max=0.05))]
@@ -3311,25 +3202,7 @@ fn py_burden_test<'py>(
     weights: Option<PyReadonlyArray1<'py, f64>>,
     maf_max: f64,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let shape = dosages.shape();
-    let (nv, ns) = (shape[0], shape[1]);
-    let g = c_slice_2d(&dosages)?;
-    let yv = y.as_slice()?;
-    let (cov, n_cov) = match &covars {
-        Some(c) => {
-            let cs = c.shape();
-            if cs[0] != ns {
-                return Err(PyValueError::new_err("covars rows must match n_samples"));
-            }
-            (Some(c_slice_2d(c)?), cs[1])
-        }
-        None => (None, 0),
-    };
-    let ws = weights.as_ref().map(|w| w.as_slice()).transpose()?;
-    let res = py
-        .detach(move || rare::burden_test(g, nv, ns, yv, cov, n_cov, ws, maf_max))
-        .map_err(py_err)?;
-    set_test_to_dict(py, res)
+    run_rare_set_test(py, dosages, y, covars, weights, maf_max, rare::burden_test)
 }
 
 /// Run the Sequence Kernel Association Test (SKAT) for rare variants with `MAF <= maf_max`, adjusting for optional covariates.
@@ -3346,25 +3219,7 @@ fn py_skat_test<'py>(
     weights: Option<PyReadonlyArray1<'py, f64>>,
     maf_max: f64,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let shape = dosages.shape();
-    let (nv, ns) = (shape[0], shape[1]);
-    let g = c_slice_2d(&dosages)?;
-    let yv = y.as_slice()?;
-    let (cov, n_cov) = match &covars {
-        Some(c) => {
-            let cs = c.shape();
-            if cs[0] != ns {
-                return Err(PyValueError::new_err("covars rows must match n_samples"));
-            }
-            (Some(c_slice_2d(c)?), cs[1])
-        }
-        None => (None, 0),
-    };
-    let ws = weights.as_ref().map(|w| w.as_slice()).transpose()?;
-    let res = py
-        .detach(move || rare::skat_test(g, nv, ns, yv, cov, n_cov, ws, maf_max))
-        .map_err(py_err)?;
-    set_test_to_dict(py, res)
+    run_rare_set_test(py, dosages, y, covars, weights, maf_max, rare::skat_test)
 }
 
 /// Scan GFF3 gene intervals on `contig` and run burden, SKAT, and ACAT-combined rare-variant tests per gene.
@@ -3394,16 +3249,7 @@ fn py_scan_genes<'py>(
     }
     let g = c_slice_2d(&dosages)?;
     let yv = y.as_slice()?;
-    let (cov, n_cov) = match &covars {
-        Some(c) => {
-            let cs = c.shape();
-            if cs[0] != ns {
-                return Err(PyValueError::new_err("covars rows must match n_samples"));
-            }
-            (Some(c_slice_2d(c)?), cs[1])
-        }
-        None => (None, 0),
-    };
+    let (cov, n_cov) = unpack_covars(&covars, ns, "covars rows must match n_samples")?;
     let contig_owned = contig.to_owned();
     let gff_owned = gff_path.to_owned();
     let results = py
@@ -3514,26 +3360,9 @@ fn py_read_pgen_dosages<'py>(
     Bound<'py, PyArray1<u64>>,
     Bound<'py, PyArray2<i8>>,
 )> {
-    let region = Region {
-        start,
-        end,
-        width: checked_width(start, end)?,
-    };
-    let blk = py
-        .detach(|| {
-            let ds = PgenDataset::open(path)?;
-            let srefs: Option<Vec<&str>> = samples
-                .as_ref()
-                .map(|v| v.iter().map(String::as_str).collect());
-            let q = RegionQuery {
-                contig,
-                region,
-                samples: srefs.as_deref(),
-                filter: Filter::All,
-            };
-            ds.load_dosages(&q, Callable::All)
-        })
-        .map_err(py_err)?;
+    let blk = run_region_query(py, contig, start, end, samples, false, |q| {
+        PgenDataset::open(path)?.load_dosages(q, Callable::All)
+    })?;
     dosages_to_pytuple(py, blk)
 }
 

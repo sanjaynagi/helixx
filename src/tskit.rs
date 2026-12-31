@@ -169,63 +169,57 @@ impl<'a> Kastore<'a> {
         Ok(self.bytes[d.array_start..d.array_start + d.array_len].to_vec())
     }
 
-    fn get_i32(&self, key: &str) -> Result<Vec<i32>> {
-        let d = self.req(key)?;
-        if d.dtype != DTYPE_INT32 {
-            return Err(format!("key '{key}' expected int32, got {}", d.dtype).into());
+    fn decode_le<T, const N: usize>(
+        &self,
+        d: ItemDescriptor<'_>,
+        dtype: u8,
+        type_name: &str,
+        key: &str,
+        from_le: impl Fn([u8; N]) -> T,
+    ) -> Result<Vec<T>> {
+        if d.dtype != dtype {
+            return Err(format!("key '{key}' expected {type_name}, got {}", d.dtype).into());
         }
-        let raw = &self.bytes[d.array_start..d.array_start + d.array_len * 4];
-        Ok(raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&b| i32::from_le_bytes(b))
-            .collect())
+        let raw = &self.bytes[d.array_start..d.array_start + d.array_len * N];
+        Ok(raw.as_chunks::<N>().0.iter().map(|&b| from_le(b)).collect())
+    }
+
+    fn get_i32(&self, key: &str) -> Result<Vec<i32>> {
+        self.decode_le(
+            self.req(key)?,
+            DTYPE_INT32,
+            "int32",
+            key,
+            i32::from_le_bytes,
+        )
     }
 
     fn get_i32_opt(&self, key: &str) -> Result<Option<Vec<i32>>> {
         let Some(d) = self.find(key) else {
             return Ok(None);
         };
-        if d.dtype != DTYPE_INT32 {
-            return Err(format!("key '{key}' expected int32, got {}", d.dtype).into());
-        }
-        let raw = &self.bytes[d.array_start..d.array_start + d.array_len * 4];
-        Ok(Some(
-            raw.as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&b| i32::from_le_bytes(b))
-                .collect(),
-        ))
+        self.decode_le(d, DTYPE_INT32, "int32", key, i32::from_le_bytes)
+            .map(Some)
     }
 
     fn get_u32(&self, key: &str) -> Result<Vec<u32>> {
-        let d = self.req(key)?;
-        if d.dtype != DTYPE_UINT32 {
-            return Err(format!("key '{key}' expected uint32, got {}", d.dtype).into());
-        }
-        let raw = &self.bytes[d.array_start..d.array_start + d.array_len * 4];
-        Ok(raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&b| u32::from_le_bytes(b))
-            .collect())
+        self.decode_le(
+            self.req(key)?,
+            DTYPE_UINT32,
+            "uint32",
+            key,
+            u32::from_le_bytes,
+        )
     }
 
     fn get_f64(&self, key: &str) -> Result<Vec<f64>> {
-        let d = self.req(key)?;
-        if d.dtype != DTYPE_FLOAT64 {
-            return Err(format!("key '{key}' expected float64, got {}", d.dtype).into());
-        }
-        let raw = &self.bytes[d.array_start..d.array_start + d.array_len * 8];
-        Ok(raw
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|&b| f64::from_le_bytes(b))
-            .collect())
+        self.decode_le(
+            self.req(key)?,
+            DTYPE_FLOAT64,
+            "float64",
+            key,
+            f64::from_le_bytes,
+        )
     }
 }
 
@@ -690,17 +684,7 @@ impl TreeSequence {
 
         while j_in < n_edges || j_out < n_edges || t_left < self.sequence_length {
             // Next edge boundary
-            let next_out = if j_out < n_edges {
-                self.edge_right[self.edge_removal_order[j_out] as usize]
-            } else {
-                self.sequence_length
-            };
-            let next_in = if j_in < n_edges {
-                self.edge_left[self.edge_insertion_order[j_in] as usize]
-            } else {
-                self.sequence_length
-            };
-            let next_edge = next_out.min(next_in).min(self.sequence_length);
+            let next_edge = self.next_edge_boundary(j_out, j_in);
 
             // Process removals at `t_left`
             while j_out < n_edges
@@ -793,20 +777,7 @@ impl TreeSequence {
             }
 
             // Recompute next boundary after advancing j_in / j_out
-            let next_out2 = if j_out < n_edges {
-                self.edge_right[self.edge_removal_order[j_out] as usize]
-            } else {
-                self.sequence_length
-            };
-            let next_in2 = if j_in < n_edges {
-                self.edge_left[self.edge_insertion_order[j_in] as usize]
-            } else {
-                self.sequence_length
-            };
-            let t_right = next_out2
-                .min(next_in2)
-                .min(self.sequence_length)
-                .max(next_edge);
+            let t_right = self.next_edge_boundary(j_out, j_in).max(next_edge);
             if t_right <= t_left {
                 if t_left >= self.sequence_length {
                     break;
@@ -975,26 +946,23 @@ impl TreeSequence {
     }
 
     /// Ultra-fast zero-`node_contrib` single-population branch diversity using `u32` weights
-    /// (`4 B/node` — fits in L2 cache!) and early zero-weight subtree skipping.
-    fn diversity_branch_one(
+    /// Shared zero-`node_contrib` incremental branch sweep for packed `[u32; K]` weights.
+    fn sweep_branch_u32<const K: usize>(
         &self,
-        sample_set: &[usize],
+        sets: [&[usize]; K],
         wins: &[f64],
+        scale: f64,
         span_normalise: bool,
+        eval: impl Fn([u32; K]) -> f64,
     ) -> Vec<f64> {
-        let n = sample_set.len() as u64;
-        if n < 2 {
-            return vec![f64::NAN; wins.len() - 1];
-        }
         let n_nodes = self.num_nodes();
         let n_edges = self.num_edges();
         let n_win = wins.len() - 1;
-        let inv_den = 2.0 / (n * (n - 1)) as f64;
-        let nf = n as f64;
-
-        let mut weights = vec![0u32; n_nodes];
-        for &u in sample_set {
-            weights[u] += 1;
+        let mut weights = vec![[0u32; K]; n_nodes];
+        for (s, set) in sets.iter().enumerate() {
+            for &u in *set {
+                weights[u][s] += 1;
+            }
         }
         let mut parent = vec![-1i32; n_nodes];
         let mut branch_len = vec![0.0f64; n_nodes];
@@ -1014,23 +982,23 @@ impl TreeSequence {
                 let p = self.edge_parent[e] as usize;
                 let c = self.edge_child[e] as usize;
                 let wc = weights[c];
-                if wc != 0 {
-                    let wcf = wc as f64;
+                if wc != [0; K] {
                     let c_bl = branch_len[c];
                     if c_bl != 0.0 {
-                        state_sum -= c_bl * wcf * (nf - wcf);
+                        state_sum -= c_bl * eval(wc);
                     }
                     let mut cur = p as i32;
                     while cur != -1 {
                         let u = cur as usize;
                         let old = weights[u];
-                        let new = old - wc;
+                        let mut new = old;
+                        for s in 0..K {
+                            new[s] -= wc[s];
+                        }
                         weights[u] = new;
                         let bl = branch_len[u];
                         if bl != 0.0 {
-                            let of = old as f64;
-                            let nw = new as f64;
-                            state_sum += bl * (nw * (nf - nw) - of * (nf - of));
+                            state_sum += bl * (eval(new) - eval(old));
                         }
                         cur = parent[u];
                     }
@@ -1049,20 +1017,20 @@ impl TreeSequence {
                 let wc = weights[c];
                 let new_bl = self.node_time[p] - self.node_time[c];
                 branch_len[c] = new_bl;
-                if wc != 0 {
-                    let wcf = wc as f64;
-                    state_sum += new_bl * wcf * (nf - wcf);
+                if wc != [0; K] {
+                    state_sum += new_bl * eval(wc);
                     let mut cur = p as i32;
                     while cur != -1 {
                         let u = cur as usize;
                         let old = weights[u];
-                        let new = old + wc;
+                        let mut new = old;
+                        for s in 0..K {
+                            new[s] += wc[s];
+                        }
                         weights[u] = new;
                         let bl = branch_len[u];
                         if bl != 0.0 {
-                            let of = old as f64;
-                            let nw = new as f64;
-                            state_sum += bl * (nw * (nf - nw) - of * (nf - of));
+                            state_sum += bl * (eval(new) - eval(old));
                         }
                         cur = parent[u];
                     }
@@ -1098,14 +1066,201 @@ impl TreeSequence {
         }
         if span_normalise {
             for w_i in 0..n_win {
-                out[w_i] *= inv_den / (wins[w_i + 1] - wins[w_i]);
+                out[w_i] *= scale / (wins[w_i + 1] - wins[w_i]);
             }
-        } else {
+        } else if scale != 1.0 {
             for v in &mut out {
-                *v *= inv_den;
+                *v *= scale;
             }
         }
         out
+    }
+
+    /// Shared zero-`branch_len` site sweep for packed `[u32; K]` weights and stack allele tables.
+    fn sweep_site_u32<const K: usize>(
+        &self,
+        sets: [&[usize]; K],
+        wins: &[f64],
+        scale: f64,
+        span_normalise: bool,
+        eval_single: impl Fn([u32; K]) -> f64,
+        eval_alleles: impl Fn(&[[u32; K]]) -> f64,
+    ) -> Vec<f64> {
+        let totals: [u32; K] = std::array::from_fn(|s| sets[s].len() as u32);
+        let n_nodes = self.num_nodes();
+        let n_edges = self.num_edges();
+        let n_sites = self.num_sites();
+        let n_win = wins.len() - 1;
+        let mut weights = vec![[0u32; K]; n_nodes];
+        for (s, set) in sets.iter().enumerate() {
+            for &u in *set {
+                weights[u][s] += 1;
+            }
+        }
+        let mut parent = vec![-1i32; n_nodes];
+        let mut out = vec![0.0f64; n_win];
+        let mut j_in = 0usize;
+        let mut j_out = 0usize;
+        let mut site_idx = 0usize;
+        let mut win_idx = 0usize;
+        let mut t_left = 0.0f64;
+        let mut fb = AlleleScratch::<K>::new();
+
+        while j_in < n_edges || j_out < n_edges || t_left < self.sequence_length {
+            while j_out < n_edges
+                && self.edge_right[self.edge_removal_order[j_out] as usize] == t_left
+            {
+                let e = self.edge_removal_order[j_out] as usize;
+                j_out += 1;
+                let p = self.edge_parent[e] as usize;
+                let c = self.edge_child[e] as usize;
+                let wc = weights[c];
+                if wc != [0; K] {
+                    let mut cur = p as i32;
+                    while cur != -1 {
+                        let u = cur as usize;
+                        let wu = &mut weights[u];
+                        for s in 0..K {
+                            wu[s] -= wc[s];
+                        }
+                        cur = parent[u];
+                    }
+                }
+                parent[c] = -1;
+            }
+            while j_in < n_edges
+                && self.edge_left[self.edge_insertion_order[j_in] as usize] == t_left
+            {
+                let e = self.edge_insertion_order[j_in] as usize;
+                j_in += 1;
+                let p = self.edge_parent[e] as usize;
+                let c = self.edge_child[e] as usize;
+                parent[c] = p as i32;
+                let wc = weights[c];
+                if wc != [0; K] {
+                    let mut cur = p as i32;
+                    while cur != -1 {
+                        let u = cur as usize;
+                        let wu = &mut weights[u];
+                        for s in 0..K {
+                            wu[s] += wc[s];
+                        }
+                        cur = parent[u];
+                    }
+                }
+            }
+            let t_right = self.next_edge_boundary(j_out, j_in);
+            if t_right <= t_left {
+                if t_left >= self.sequence_length {
+                    break;
+                }
+                continue;
+            }
+            while site_idx < n_sites && self.site_position[site_idx] < t_right {
+                let pos = self.site_position[site_idx];
+                while win_idx < n_win && wins[win_idx + 1] <= pos {
+                    win_idx += 1;
+                }
+                let m_start = self.site_mut_offset[site_idx];
+                let m_count = self.site_mut_offset[site_idx + 1] - m_start;
+                if m_count > 0 && win_idx < n_win {
+                    let anc0 = self.site_ancestral_bytes(site_idx);
+                    if m_count == 1 {
+                        if anc0 != self.mutation_derived_bytes(m_start) {
+                            out[win_idx] +=
+                                eval_single(weights[self.mutation_node[m_start] as usize]);
+                        }
+                    } else {
+                        let mut resolved_fast = false;
+                        if anc0.len() == 1 && m_count <= 256 {
+                            let mut b_cache = [0u8; 8];
+                            let mut ac = [[0u32; K]; 8];
+                            b_cache[0] = anc0[0];
+                            ac[0] = totals;
+                            let mut na = 1usize;
+                            let mut ai_stk = [0u8; 256];
+                            let mut ok = true;
+                            for lm in 0..m_count {
+                                let mid = m_start + lm;
+                                let der = self.mutation_derived_bytes(mid);
+                                if der.len() != 1 {
+                                    ok = false;
+                                    break;
+                                }
+                                let db = der[0];
+                                let aid = match b_cache[..na].iter().position(|&cb| cb == db) {
+                                    Some(i) => i,
+                                    None if na < 8 => {
+                                        b_cache[na] = db;
+                                        na += 1;
+                                        na - 1
+                                    }
+                                    None => {
+                                        ok = false;
+                                        break;
+                                    }
+                                };
+                                ai_stk[lm] = aid as u8;
+                                let mp = self.mutation_parent[mid];
+                                let paid = if mp == -1 {
+                                    0
+                                } else {
+                                    ai_stk[(mp as usize) - m_start] as usize
+                                };
+                                if aid != paid {
+                                    let wu = weights[self.mutation_node[mid] as usize];
+                                    for s in 0..K {
+                                        ac[aid][s] += wu[s];
+                                        ac[paid][s] -= wu[s];
+                                    }
+                                }
+                            }
+                            if ok {
+                                out[win_idx] += eval_alleles(&ac[..na]);
+                                resolved_fast = true;
+                            }
+                        }
+                        if !resolved_fast {
+                            self.resolve_site_alleles_u32::<K>(
+                                m_start, m_count, anc0, totals, &weights, &mut fb,
+                            );
+                            out[win_idx] += eval_alleles(&fb.counts);
+                        }
+                    }
+                }
+                site_idx += 1;
+            }
+            t_left = t_right;
+        }
+        if span_normalise {
+            for w_i in 0..n_win {
+                out[w_i] *= scale / (wins[w_i + 1] - wins[w_i]);
+            }
+        } else if scale != 1.0 {
+            for v in &mut out {
+                *v *= scale;
+            }
+        }
+        out
+    }
+
+    /// (`4 B/node` — fits in L2 cache!) and early zero-weight subtree skipping.
+    fn diversity_branch_one(
+        &self,
+        sample_set: &[usize],
+        wins: &[f64],
+        span_normalise: bool,
+    ) -> Vec<f64> {
+        let n = sample_set.len() as u64;
+        if n < 2 {
+            return vec![f64::NAN; wins.len() - 1];
+        }
+        let inv_den = 2.0 / (n * (n - 1)) as f64;
+        let nf = n as f64;
+        self.sweep_branch_u32::<1>([sample_set], wins, inv_den, span_normalise, |[w]| {
+            let wf = w as f64;
+            wf * (nf - wf)
+        })
     }
 
     /// General fallback for sites with `> 8` or multi-byte alleles (`diversity_site_one` / `f4_site_one`).
@@ -1182,187 +1337,25 @@ impl TreeSequence {
         if n < 2 {
             return vec![f64::NAN; wins.len() - 1];
         }
-        let n_nodes = self.num_nodes();
-        let n_edges = self.num_edges();
-        let n_sites = self.num_sites();
-        let n_win = wins.len() - 1;
         let inv_den = 1.0 / (n * (n - 1)) as f64;
-        let nu = n as u32;
-
-        let mut weights = vec![0u32; n_nodes];
-        for &u in sample_set {
-            weights[u] += 1;
-        }
-        let mut parent = vec![-1i32; n_nodes];
-        let mut out = vec![0.0f64; n_win];
-        let mut j_in = 0usize;
-        let mut j_out = 0usize;
-        let mut site_idx = 0usize;
-        let mut win_idx = 0usize;
-        let mut t_left = 0.0f64;
-
-        let mut fb = AlleleScratch::<1>::new();
-
-        while j_in < n_edges || j_out < n_edges || t_left < self.sequence_length {
-            while j_out < n_edges
-                && self.edge_right[self.edge_removal_order[j_out] as usize] == t_left
-            {
-                let e = self.edge_removal_order[j_out] as usize;
-                j_out += 1;
-                let p = self.edge_parent[e] as usize;
-                let c = self.edge_child[e] as usize;
-                let wc = weights[c];
-                if wc != 0 {
-                    let mut cur = p as i32;
-                    while cur != -1 {
-                        let u = cur as usize;
-                        weights[u] -= wc;
-                        cur = parent[u];
-                    }
+        self.sweep_site_u32::<1>(
+            [sample_set],
+            wins,
+            inv_den,
+            span_normalise,
+            |[w]| {
+                let wu = w as u64;
+                2.0 * (wu * (n - wu)) as f64
+            },
+            |counts| {
+                let mut sum = 0u64;
+                for &[c] in counts {
+                    let cu = c as u64;
+                    sum += cu * (n - cu);
                 }
-                parent[c] = -1;
-            }
-            while j_in < n_edges
-                && self.edge_left[self.edge_insertion_order[j_in] as usize] == t_left
-            {
-                let e = self.edge_insertion_order[j_in] as usize;
-                j_in += 1;
-                let p = self.edge_parent[e] as usize;
-                let c = self.edge_child[e] as usize;
-                parent[c] = p as i32;
-                let wc = weights[c];
-                if wc != 0 {
-                    let mut cur = p as i32;
-                    while cur != -1 {
-                        let u = cur as usize;
-                        weights[u] += wc;
-                        cur = parent[u];
-                    }
-                }
-            }
-            let t_right = self.next_edge_boundary(j_out, j_in);
-            if t_right <= t_left {
-                if t_left >= self.sequence_length {
-                    break;
-                }
-                continue;
-            }
-            while site_idx < n_sites && self.site_position[site_idx] < t_right {
-                let pos = self.site_position[site_idx];
-                while win_idx < n_win && wins[win_idx + 1] <= pos {
-                    win_idx += 1;
-                }
-                let m_start = self.site_mut_offset[site_idx];
-                let m_end = self.site_mut_offset[site_idx + 1];
-                let m_count = m_end - m_start;
-                if m_count > 0 && win_idx < n_win {
-                    let anc0 = self.site_ancestral_bytes(site_idx);
-                    if m_count == 1 {
-                        let der = self.mutation_derived_bytes(m_start);
-                        if anc0 != der {
-                            let w = weights[self.mutation_node[m_start] as usize] as u64;
-                            out[win_idx] += 2.0 * (w * (n - w)) as f64;
-                        }
-                    } else if anc0.len() == 1 && m_count <= 256 {
-                        let mut b_cache = [0u8; 8];
-                        let mut ac = [0u32; 8];
-                        b_cache[0] = anc0[0];
-                        ac[0] = nu;
-                        let mut na = 1usize;
-                        let mut ai_stk = [0u8; 256];
-                        let mut ok_fast = true;
-                        for lm in 0..m_count {
-                            let mid = m_start + lm;
-                            let der = self.mutation_derived_bytes(mid);
-                            if der.len() != 1 {
-                                ok_fast = false;
-                                break;
-                            }
-                            let db = der[0];
-                            let mut aid = usize::MAX;
-                            for (i, &cb) in b_cache[..na].iter().enumerate() {
-                                if cb == db {
-                                    aid = i;
-                                    break;
-                                }
-                            }
-                            if aid == usize::MAX {
-                                if na < 8 {
-                                    aid = na;
-                                    b_cache[na] = db;
-                                    na += 1;
-                                } else {
-                                    ok_fast = false;
-                                    break;
-                                }
-                            }
-                            ai_stk[lm] = aid as u8;
-                            let mp = self.mutation_parent[mid];
-                            let paid = if mp == -1 {
-                                0
-                            } else {
-                                ai_stk[(mp as usize) - m_start] as usize
-                            };
-                            if aid != paid {
-                                let wu = weights[self.mutation_node[mid] as usize];
-                                ac[aid] += wu;
-                                ac[paid] -= wu;
-                            }
-                        }
-                        if ok_fast {
-                            let mut sum = 0u64;
-                            for &c in &ac[..na] {
-                                let cu = c as u64;
-                                sum += cu * (n - cu);
-                            }
-                            out[win_idx] += sum as f64;
-                        } else {
-                            self.resolve_site_alleles_u32::<1>(
-                                m_start,
-                                m_count,
-                                anc0,
-                                [nu],
-                                weights.as_chunks::<1>().0,
-                                &mut fb,
-                            );
-                            let mut sum = 0u64;
-                            for &[c] in &fb.counts {
-                                let cu = c as u64;
-                                sum += cu * (n - cu);
-                            }
-                            out[win_idx] += sum as f64;
-                        }
-                    } else {
-                        self.resolve_site_alleles_u32::<1>(
-                            m_start,
-                            m_count,
-                            anc0,
-                            [nu],
-                            weights.as_chunks::<1>().0,
-                            &mut fb,
-                        );
-                        let mut sum = 0u64;
-                        for &[c] in &fb.counts {
-                            let cu = c as u64;
-                            sum += cu * (n - cu);
-                        }
-                        out[win_idx] += sum as f64;
-                    }
-                }
-                site_idx += 1;
-            }
-            t_left = t_right;
-        }
-        if span_normalise {
-            for w_i in 0..n_win {
-                out[w_i] *= inv_den / (wins[w_i + 1] - wins[w_i]);
-            }
-        } else {
-            for v in &mut out {
-                *v *= inv_den;
-            }
-        }
-        out
+                sum as f64
+            },
+        )
     }
 
     /// Nucleotide diversity ($\pi$) per sample set across windows.
@@ -1436,12 +1429,6 @@ impl TreeSequence {
         for &(a, b) in indexes {
             if a >= k || b >= k {
                 return Err("divergence index out of bounds".into());
-            }
-        }
-        let k = sample_sets.len();
-        for &(a, b) in indexes {
-            if a >= k || b >= k {
-                return Err("sample set index out of bounds in f2".into());
             }
         }
         let is_branch = mode == StatMode::Branch;
@@ -1608,17 +1595,7 @@ impl TreeSequence {
                             cur = parent[u];
                         }
                     }
-                    let next_out = if j_out < n_edges {
-                        self.edge_right[self.edge_removal_order[j_out] as usize]
-                    } else {
-                        self.sequence_length
-                    };
-                    let next_in = if j_in < n_edges {
-                        self.edge_left[self.edge_insertion_order[j_in] as usize]
-                    } else {
-                        self.sequence_length
-                    };
-                    let t_right = next_out.min(next_in).min(self.sequence_length);
+                    let t_right = self.next_edge_boundary(j_out, j_in);
                     if t_right <= t_left {
                         if t_left >= self.sequence_length {
                             break;
@@ -1871,148 +1848,20 @@ impl TreeSequence {
         wins: &[f64],
         span_normalise: bool,
     ) -> Vec<f64> {
-        let na = a.len();
-        let nb = b.len();
-        let nc = c_set.len();
-        let nd = d.len();
+        let (na, nb, nc, nd) = (a.len(), b.len(), c_set.len(), d.len());
         if na == 0 || nb == 0 || nc == 0 || nd == 0 {
             return vec![f64::NAN; wins.len() - 1];
         }
-        let n_nodes = self.num_nodes();
-        let n_edges = self.num_edges();
-        let n_win = wins.len() - 1;
-        let inv_a = 1.0 / na as f64;
-        let inv_b = 1.0 / nb as f64;
-        let inv_c = 1.0 / nc as f64;
-        let inv_d = 1.0 / nd as f64;
-        let f4_val = |w: [u32; 4]| -> f64 {
+        let (inv_a, inv_b, inv_c, inv_d) = (
+            1.0 / na as f64,
+            1.0 / nb as f64,
+            1.0 / nc as f64,
+            1.0 / nd as f64,
+        );
+        self.sweep_branch_u32::<4>([a, b, c_set, d], wins, 1.0, span_normalise, |w| {
             (w[0] as f64 * inv_a - w[1] as f64 * inv_b)
                 * (w[2] as f64 * inv_c - w[3] as f64 * inv_d)
-        };
-
-        let mut weights = vec![[0u32; 4]; n_nodes];
-        for &u in a {
-            weights[u][0] += 1;
-        }
-        for &u in b {
-            weights[u][1] += 1;
-        }
-        for &u in c_set {
-            weights[u][2] += 1;
-        }
-        for &u in d {
-            weights[u][3] += 1;
-        }
-        let mut parent = vec![-1i32; n_nodes];
-        let mut branch_len = vec![0.0f64; n_nodes];
-        let mut out = vec![0.0f64; n_win];
-        let mut state_sum = 0.0f64;
-        let mut j_in = 0usize;
-        let mut j_out = 0usize;
-        let mut win_idx = 0usize;
-        let mut t_left = 0.0f64;
-
-        while j_in < n_edges || j_out < n_edges || t_left < self.sequence_length {
-            while j_out < n_edges
-                && self.edge_right[self.edge_removal_order[j_out] as usize] == t_left
-            {
-                let e = self.edge_removal_order[j_out] as usize;
-                j_out += 1;
-                let p = self.edge_parent[e] as usize;
-                let c = self.edge_child[e] as usize;
-                let wc = weights[c];
-                if wc != [0; 4] {
-                    let c_bl = branch_len[c];
-                    if c_bl != 0.0 {
-                        state_sum -= c_bl * f4_val(wc);
-                    }
-                    let mut cur = p as i32;
-                    while cur != -1 {
-                        let u = cur as usize;
-                        let old = weights[u];
-                        let new = [
-                            old[0] - wc[0],
-                            old[1] - wc[1],
-                            old[2] - wc[2],
-                            old[3] - wc[3],
-                        ];
-                        weights[u] = new;
-                        let bl = branch_len[u];
-                        if bl != 0.0 {
-                            state_sum += bl * (f4_val(new) - f4_val(old));
-                        }
-                        cur = parent[u];
-                    }
-                }
-                parent[c] = -1;
-                branch_len[c] = 0.0;
-            }
-            while j_in < n_edges
-                && self.edge_left[self.edge_insertion_order[j_in] as usize] == t_left
-            {
-                let e = self.edge_insertion_order[j_in] as usize;
-                j_in += 1;
-                let p = self.edge_parent[e] as usize;
-                let c = self.edge_child[e] as usize;
-                parent[c] = p as i32;
-                let wc = weights[c];
-                let new_bl = self.node_time[p] - self.node_time[c];
-                branch_len[c] = new_bl;
-                if wc != [0; 4] {
-                    state_sum += new_bl * f4_val(wc);
-                    let mut cur = p as i32;
-                    while cur != -1 {
-                        let u = cur as usize;
-                        let old = weights[u];
-                        let new = [
-                            old[0] + wc[0],
-                            old[1] + wc[1],
-                            old[2] + wc[2],
-                            old[3] + wc[3],
-                        ];
-                        weights[u] = new;
-                        let bl = branch_len[u];
-                        if bl != 0.0 {
-                            state_sum += bl * (f4_val(new) - f4_val(old));
-                        }
-                        cur = parent[u];
-                    }
-                }
-            }
-            let t_right = self.next_edge_boundary(j_out, j_in);
-            if t_right <= t_left {
-                if t_left >= self.sequence_length {
-                    break;
-                }
-                continue;
-            }
-            let mut seg_l = t_left;
-            while win_idx < n_win && wins[win_idx + 1] <= seg_l {
-                win_idx += 1;
-            }
-            let mut w_i = win_idx;
-            while w_i < n_win && wins[w_i] < t_right {
-                let seg_r = t_right.min(wins[w_i + 1]);
-                let span = seg_r - seg_l;
-                if span > 0.0 {
-                    out[w_i] += span * state_sum;
-                }
-                seg_l = seg_r;
-                if seg_l >= wins[w_i + 1] {
-                    w_i += 1;
-                    win_idx = w_i;
-                } else {
-                    break;
-                }
-            }
-            t_left = t_right;
-        }
-        if span_normalise {
-            for w_i in 0..n_win {
-                out[w_i] /= wins[w_i + 1] - wins[w_i];
-            }
-        }
-        out
+        })
     }
 
     /// Fast `f4` site sweep using packed `[u32; 4]` weights, zero `branch_len`, zero divisions,
@@ -2026,215 +1875,39 @@ impl TreeSequence {
         wins: &[f64],
         span_normalise: bool,
     ) -> Vec<f64> {
-        let na = a.len();
-        let nb = b.len();
-        let nc = c_set.len();
-        let nd = d.len();
+        let (na, nb, nc, nd) = (a.len(), b.len(), c_set.len(), d.len());
         if na == 0 || nb == 0 || nc == 0 || nd == 0 {
             return vec![f64::NAN; wins.len() - 1];
         }
-        let n_nodes = self.num_nodes();
-        let n_edges = self.num_edges();
-        let n_sites = self.num_sites();
-        let n_win = wins.len() - 1;
-        let inv_a = 1.0 / na as f64;
-        let inv_b = 1.0 / nb as f64;
-        let inv_c = 1.0 / nc as f64;
-        let inv_d = 1.0 / nd as f64;
-        let totals = [na as u32, nb as u32, nc as u32, nd as u32];
-        let eval_f4 = |x: [u32; 4]| -> f64 {
-            let pa = x[0] as f64 * inv_a;
-            let pb = x[1] as f64 * inv_b;
-            let pc = x[2] as f64 * inv_c;
-            let pd = x[3] as f64 * inv_d;
-            pa * (1.0 - pb) * (pc - pd)
-        };
-
-        let mut weights = vec![[0u32; 4]; n_nodes];
-        for &u in a {
-            weights[u][0] += 1;
-        }
-        for &u in b {
-            weights[u][1] += 1;
-        }
-        for &u in c_set {
-            weights[u][2] += 1;
-        }
-        for &u in d {
-            weights[u][3] += 1;
-        }
-        let mut parent = vec![-1i32; n_nodes];
-        let mut out = vec![0.0f64; n_win];
-        let mut j_in = 0usize;
-        let mut j_out = 0usize;
-        let mut site_idx = 0usize;
-        let mut win_idx = 0usize;
-        let mut t_left = 0.0f64;
-        let mut fb = AlleleScratch::<4>::new();
-
-        while j_in < n_edges || j_out < n_edges || t_left < self.sequence_length {
-            while j_out < n_edges
-                && self.edge_right[self.edge_removal_order[j_out] as usize] == t_left
-            {
-                let e = self.edge_removal_order[j_out] as usize;
-                j_out += 1;
-                let p = self.edge_parent[e] as usize;
-                let c = self.edge_child[e] as usize;
-                let wc = weights[c];
-                if wc != [0; 4] {
-                    let mut cur = p as i32;
-                    while cur != -1 {
-                        let u = cur as usize;
-                        let wu = &mut weights[u];
-                        wu[0] -= wc[0];
-                        wu[1] -= wc[1];
-                        wu[2] -= wc[2];
-                        wu[3] -= wc[3];
-                        cur = parent[u];
+        let (inv_a, inv_b, inv_c, inv_d) = (
+            1.0 / na as f64,
+            1.0 / nb as f64,
+            1.0 / nc as f64,
+            1.0 / nd as f64,
+        );
+        self.sweep_site_u32::<4>(
+            [a, b, c_set, d],
+            wins,
+            1.0,
+            span_normalise,
+            |wu| {
+                (wu[0] as f64 * inv_a - wu[1] as f64 * inv_b)
+                    * (wu[2] as f64 * inv_c - wu[3] as f64 * inv_d)
+            },
+            |counts| {
+                let mut sum = 0.0f64;
+                for &cnt in counts {
+                    if cnt != [0; 4] {
+                        let pa = cnt[0] as f64 * inv_a;
+                        let pb = cnt[1] as f64 * inv_b;
+                        let pc = cnt[2] as f64 * inv_c;
+                        let pd = cnt[3] as f64 * inv_d;
+                        sum += pa * (1.0 - pb) * (pc - pd);
                     }
                 }
-                parent[c] = -1;
-            }
-            while j_in < n_edges
-                && self.edge_left[self.edge_insertion_order[j_in] as usize] == t_left
-            {
-                let e = self.edge_insertion_order[j_in] as usize;
-                j_in += 1;
-                let p = self.edge_parent[e] as usize;
-                let c = self.edge_child[e] as usize;
-                parent[c] = p as i32;
-                let wc = weights[c];
-                if wc != [0; 4] {
-                    let mut cur = p as i32;
-                    while cur != -1 {
-                        let u = cur as usize;
-                        let wu = &mut weights[u];
-                        wu[0] += wc[0];
-                        wu[1] += wc[1];
-                        wu[2] += wc[2];
-                        wu[3] += wc[3];
-                        cur = parent[u];
-                    }
-                }
-            }
-            let t_right = self.next_edge_boundary(j_out, j_in);
-            if t_right <= t_left {
-                if t_left >= self.sequence_length {
-                    break;
-                }
-                continue;
-            }
-            while site_idx < n_sites && self.site_position[site_idx] < t_right {
-                let pos = self.site_position[site_idx];
-                while win_idx < n_win && wins[win_idx + 1] <= pos {
-                    win_idx += 1;
-                }
-                let m_start = self.site_mut_offset[site_idx];
-                let m_end = self.site_mut_offset[site_idx + 1];
-                let m_count = m_end - m_start;
-                if m_count > 0 && win_idx < n_win {
-                    let anc0 = self.site_ancestral_bytes(site_idx);
-                    if m_count == 1 {
-                        let der = self.mutation_derived_bytes(m_start);
-                        if anc0 != der {
-                            let wu = weights[self.mutation_node[m_start] as usize];
-                            let pa = wu[0] as f64 * inv_a;
-                            let pb = wu[1] as f64 * inv_b;
-                            let pc = wu[2] as f64 * inv_c;
-                            let pd = wu[3] as f64 * inv_d;
-                            out[win_idx] += (pa - pb) * (pc - pd);
-                        }
-                    } else if anc0.len() == 1 && m_count <= 256 {
-                        let mut b_cache = [0u8; 8];
-                        let mut ac = [[0u32; 4]; 8];
-                        b_cache[0] = anc0[0];
-                        ac[0] = totals;
-                        let mut na_al = 1usize;
-                        let mut ai_stk = [0u8; 256];
-                        let mut ok_fast = true;
-                        for lm in 0..m_count {
-                            let mid = m_start + lm;
-                            let der = self.mutation_derived_bytes(mid);
-                            if der.len() != 1 {
-                                ok_fast = false;
-                                break;
-                            }
-                            let db = der[0];
-                            let mut aid = usize::MAX;
-                            for (i, &cb) in b_cache[..na_al].iter().enumerate() {
-                                if cb == db {
-                                    aid = i;
-                                    break;
-                                }
-                            }
-                            if aid == usize::MAX {
-                                if na_al < 8 {
-                                    aid = na_al;
-                                    b_cache[na_al] = db;
-                                    na_al += 1;
-                                } else {
-                                    ok_fast = false;
-                                    break;
-                                }
-                            }
-                            ai_stk[lm] = aid as u8;
-                            let mp = self.mutation_parent[mid];
-                            let paid = if mp == -1 {
-                                0
-                            } else {
-                                ai_stk[(mp as usize) - m_start] as usize
-                            };
-                            if aid != paid {
-                                let wu = weights[self.mutation_node[mid] as usize];
-                                for s in 0..4 {
-                                    ac[aid][s] += wu[s];
-                                    ac[paid][s] -= wu[s];
-                                }
-                            }
-                        }
-                        if ok_fast {
-                            let mut sum = 0.0f64;
-                            for &cnt in &ac[..na_al] {
-                                if cnt != [0; 4] {
-                                    sum += eval_f4(cnt);
-                                }
-                            }
-                            out[win_idx] += sum;
-                        } else {
-                            self.resolve_site_alleles_u32::<4>(
-                                m_start, m_count, anc0, totals, &weights, &mut fb,
-                            );
-                            let mut sum = 0.0f64;
-                            for &cnt in &fb.counts {
-                                if cnt != [0; 4] {
-                                    sum += eval_f4(cnt);
-                                }
-                            }
-                            out[win_idx] += sum;
-                        }
-                    } else {
-                        self.resolve_site_alleles_u32::<4>(
-                            m_start, m_count, anc0, totals, &weights, &mut fb,
-                        );
-                        let mut sum = 0.0f64;
-                        for &cnt in &fb.counts {
-                            if cnt != [0; 4] {
-                                sum += eval_f4(cnt);
-                            }
-                        }
-                        out[win_idx] += sum;
-                    }
-                }
-                site_idx += 1;
-            }
-            t_left = t_right;
-        }
-        if span_normalise {
-            for w_i in 0..n_win {
-                out[w_i] /= wins[w_i + 1] - wins[w_i];
-            }
-        }
-        out
+                sum
+            },
+        )
     }
 
     /// Patterson's `f4(A, B; C, D)` for each quadruple `(a, b, c, d)` in `indexes`.
@@ -2246,25 +1919,19 @@ impl TreeSequence {
         windows: Option<&[f64]>,
         span_normalise: bool,
     ) -> Result<Vec<f64>> {
+        let k = sample_sets.len();
+        for &(a, b, c, d) in indexes {
+            if a >= k || b >= k || c >= k || d >= k {
+                return Err("sample set index out of bounds in f4".into());
+            }
+        }
         let is_branch = mode == StatMode::Branch;
         if sample_sets
             .iter()
             .all(|s| s.len() <= u32::MAX as usize && s.iter().all(|&u| u < self.num_nodes()))
-            && indexes.iter().all(|&(a, b, c, d)| {
-                a < sample_sets.len()
-                    && b < sample_sets.len()
-                    && c < sample_sets.len()
-                    && d < sample_sets.len()
-            })
         {
             let wins = self.normalize_windows(windows)?;
             let n_win = wins.len() - 1;
-            let k = sample_sets.len();
-            for &(a, b, c, d) in indexes {
-                if a >= k || b >= k || c >= k || d >= k {
-                    return Err("sample set index out of bounds in f4".into());
-                }
-            }
             let m = indexes.len();
             let cols: Vec<Vec<f64>> = indexes
                 .iter()
@@ -2297,12 +1964,6 @@ impl TreeSequence {
                 }
             }
             return Ok(out);
-        }
-        let k = sample_sets.len();
-        for &(a, b, c, d) in indexes {
-            if a >= k || b >= k || c >= k || d >= k {
-                return Err("sample set index out of bounds in f4".into());
-            }
         }
         self.general_stat(
             sample_sets,
@@ -2838,7 +2499,6 @@ impl TreeSequence {
                     let mut ab: Vec<&[u8]> = vec![self.site_ancestral_bytes(site_idx)];
                     let mut ac: Vec<u64> = vec![n];
                     let mut ai: Vec<usize> = Vec::with_capacity(m_count);
-                    let mut wm = vec![0u64; m_count];
                     for lm in 0..m_count {
                         let mid = m_start + lm;
                         let u = self.mutation_node[mid] as usize;
@@ -2854,15 +2514,12 @@ impl TreeSequence {
                         };
                         ai.push(id);
                         let wu = weights[u];
-                        wm[lm] = wu;
                         ac[id] += wu;
                         let mp = self.mutation_parent[mid];
                         let pid = if mp == -1 {
                             0
                         } else {
-                            let plm = (mp as usize) - m_start;
-                            wm[plm] -= wu;
-                            ai[plm]
+                            ai[(mp as usize) - m_start]
                         };
                         ac[pid] -= wu;
                     }

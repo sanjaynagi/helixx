@@ -80,18 +80,9 @@ def read_dosages(
         raise ValueError(f"contig, start, and end are required when reading {fmt} files")
     if fmt == "vcz":
         return _vcz_read_dosages(path, contig, start, end, samples=samples, pass_only=pass_only)
-    if fmt == "vcf":
-        return read_vcf_dosages(
-            path,
-            contig,
-            start,
-            end,
-            samples=samples,
-            pass_only=pass_only,
-            skip_non_snps=skip_non_snps,
-        )
-    if fmt == "bcf":
-        return read_bcf_dosages(
+    if fmt in ("vcf", "bcf"):
+        fn = read_vcf_dosages if fmt == "vcf" else read_bcf_dosages
+        return fn(
             path,
             contig,
             start,
@@ -136,20 +127,9 @@ def scan_windows(
             pass_only=pass_only,
             workers=workers,
         )
-    if fmt == "vcf":
-        return vcf_scan_windows(
-            path,
-            contig,
-            start,
-            end,
-            width,
-            pop_a,
-            pop_b,
-            pass_only=pass_only,
-            skip_non_snps=skip_non_snps,
-        )
-    if fmt == "bcf":
-        return bcf_scan_windows(
+    if fmt in ("vcf", "bcf"):
+        fn = vcf_scan_windows if fmt == "vcf" else bcf_scan_windows
+        return fn(
             path,
             contig,
             start,
@@ -181,18 +161,9 @@ def qc_scan(
     fmt = _detect_format(path)
     if fmt == "vcz":
         return _vcz_qc_scan(path, contig, start, end, samples=samples, pass_only=pass_only)
-    if fmt == "vcf":
-        return vcf_qc_scan(
-            path,
-            contig,
-            start,
-            end,
-            samples=samples,
-            pass_only=pass_only,
-            skip_non_snps=skip_non_snps,
-        )
-    if fmt == "bcf":
-        return bcf_qc_scan(
+    if fmt in ("vcf", "bcf"):
+        fn = vcf_qc_scan if fmt == "vcf" else bcf_qc_scan
+        return fn(
             path,
             contig,
             start,

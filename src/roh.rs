@@ -147,27 +147,8 @@ fn step_dp3(
     lt: &[f64; 9],
 ) -> ([f64; 3], u8) {
     let g = gap - 1;
-    let (bv0, bp0, bv1, bp1, bv2, bp2) = if (g as usize) < small_trans.len() {
-        let m = &small_trans[g as usize];
-        let c00 = dp[0] + m[0];
-        let c10 = dp[1] + m[3];
-        let c20 = dp[2] + m[6];
-        let (bv0, bp0) = if c10 > c00 { (c10, 1u8) } else { (c00, 0u8) };
-        let (bv0, bp0) = if c20 > bv0 { (c20, 2u8) } else { (bv0, bp0) };
-
-        let c01 = dp[0] + m[1];
-        let c11 = dp[1] + m[4];
-        let c21 = dp[2] + m[7];
-        let (bv1, bp1) = if c11 > c01 { (c11, 1u8) } else { (c01, 0u8) };
-        let (bv1, bp1) = if c21 > bv1 { (c21, 2u8) } else { (bv1, bp1) };
-
-        let c02 = dp[0] + m[2];
-        let c12 = dp[1] + m[5];
-        let c22 = dp[2] + m[8];
-        let (bv2, bp2) = if c12 > c02 { (c12, 1u8) } else { (c02, 0u8) };
-        let (bv2, bp2) = if c22 > bv2 { (c22, 2u8) } else { (bv2, bp2) };
-
-        (bv0, bp0, bv1, bp1, bv2, bp2)
+    let (v, o) = if (g as usize) < small_trans.len() {
+        vec_tmul_3x3_origin(dp, [0, 1, 2], &small_trans[g as usize])
     } else {
         let mut v = dp;
         let mut o = [0u8, 1u8, 2u8];
@@ -177,11 +158,10 @@ fn step_dp3(
             (v, o) = vec_tmul_3x3_origin(v, o, &pows[bit]);
             rem &= rem - 1;
         }
-        (v, o) = vec_tmul_3x3_origin(v, o, lt);
-        (v[0], o[0], v[1], o[1], v[2], o[2])
+        vec_tmul_3x3_origin(v, o, lt)
     };
-    let packed = bp0 | (bp1 << 2) | (bp2 << 4);
-    ([bv0 + emit[0], bv1 + emit[1], bv2 + emit[2]], packed)
+    let packed = o[0] | (o[1] << 2) | (o[2] << 4);
+    ([v[0] + emit[0], v[1] + emit[1], v[2] + emit[2]], packed)
 }
 
 #[inline(always)]
@@ -217,17 +197,8 @@ fn step_dp2(
     lt: &[f64; 4],
 ) -> ([f64; 2], u64) {
     let g = gap - 1;
-    let (bv0, bp0, bv1, bp1) = if (g as usize) < small_trans.len() {
-        let m = &small_trans[g as usize];
-        let c00 = dp[0] + m[0];
-        let c10 = dp[1] + m[2];
-        let (bv0, bp0) = if c10 > c00 { (c10, 1u64) } else { (c00, 0u64) };
-
-        let c01 = dp[0] + m[1];
-        let c11 = dp[1] + m[3];
-        let (bv1, bp1) = if c11 > c01 { (c11, 1u64) } else { (c01, 0u64) };
-
-        (bv0, bp0, bv1, bp1)
+    let (v, o) = if (g as usize) < small_trans.len() {
+        vec_tmul_2x2_origin(dp, [0, 1], &small_trans[g as usize])
     } else {
         let mut v = dp;
         let mut o = [0u8, 1u8];
@@ -237,11 +208,66 @@ fn step_dp2(
             (v, o) = vec_tmul_2x2_origin(v, o, &pows[bit]);
             rem &= rem - 1;
         }
-        (v, o) = vec_tmul_2x2_origin(v, o, lt);
-        (v[0], o[0] as u64, v[1], o[1] as u64)
+        vec_tmul_2x2_origin(v, o, lt)
     };
-    let bits = bp0 | (bp1 << 1);
-    ([bv0 + emit[0], bv1 + emit[1]], bits)
+    let bits = (o[0] as u64) | ((o[1] as u64) << 1);
+    ([v[0] + emit[0], v[1] + emit[1]], bits)
+}
+
+fn build_small_and_pows<const N: usize>(
+    hom_step: &[f64],
+    log_t: &[f64],
+    cache_len: usize,
+    max_bits: usize,
+    mul: impl Fn(&[f64; N], &[f64; N]) -> [f64; N],
+) -> ([f64; N], Vec<[f64; N]>, Vec<[f64; N]>) {
+    let base: [f64; N] = hom_step[..N].try_into().unwrap();
+    let lt: [f64; N] = log_t[..N].try_into().unwrap();
+    let mut small_trans = Vec::with_capacity(cache_len);
+    small_trans.push(lt);
+    for g in 1..cache_len {
+        small_trans.push(mul(&base, &small_trans[g - 1]));
+    }
+    let mut pows = Vec::with_capacity(max_bits.max(1));
+    pows.push(base);
+    for k in 1..max_bits {
+        let prev = pows[k - 1];
+        pows.push(mul(&prev, &prev));
+    }
+    (lt, small_trans, pows)
+}
+
+#[inline(always)]
+fn scan_het_events(
+    dosages: &[i8],
+    positions: &[u64],
+    contig_size: u64,
+    mut on_event: impl FnMut(u64, u64, bool),
+) -> Result<(bool, u64)> {
+    let mut first_is_het = false;
+    let mut last_ev_pos = 1u64;
+    let mut prev = 0u64;
+    for (&g, &pos) in dosages.iter().zip(positions) {
+        if pos <= prev {
+            return Err("positions must be 1-based and strictly increasing".into());
+        }
+        prev = pos;
+        if pos > contig_size {
+            continue;
+        }
+        if g == 1 {
+            if pos == 1 {
+                first_is_het = true;
+                on_event(1, 0, true);
+            } else {
+                on_event(pos, last_ev_pos, false);
+                last_ev_pos = pos;
+            }
+        } else if g > 2 {
+            return Err("find_roh expects diploid dosages in 0, 1, 2, or <0".into());
+        }
+    }
+    Ok((first_is_het, last_ev_pos))
 }
 
 #[inline(always)]
@@ -423,62 +449,21 @@ pub fn find_roh(dosages: &[i8], positions: &[u64], options: RohOptions<'_>) -> R
     // Fuses position/dosage validation, het-event collection, and Viterbi DP into a single
     // pass over `(dosages, positions)`. Packs all 3 two-bit backpointers per event into 1 byte.
     if s == 3 {
-        let base: [f64; 9] = [
-            hom_step[0],
-            hom_step[1],
-            hom_step[2],
-            hom_step[3],
-            hom_step[4],
-            hom_step[5],
-            hom_step[6],
-            hom_step[7],
-            hom_step[8],
-        ];
-        let lt: [f64; 9] = [
-            log_t[0], log_t[1], log_t[2], log_t[3], log_t[4], log_t[5], log_t[6], log_t[7],
-            log_t[8],
-        ];
-        let mut small_trans = Vec::with_capacity(cache_len);
-        small_trans.push(lt);
-        for g in 1..cache_len {
-            let prev = small_trans[g - 1];
-            small_trans.push(tmul_3x3(&base, &prev));
-        }
-        let mut pows = Vec::with_capacity(max_bits.max(1));
-        pows.push(base);
-        for k in 1..max_bits {
-            let prev = pows[k - 1];
-            pows.push(tmul_3x3(&prev, &prev));
-        }
-
+        let (lt, small_trans, pows) =
+            build_small_and_pows::<9>(&hom_step, &log_t, cache_len, max_bits, tmul_3x3);
         let log_hom3 = [log_hom[0], log_hom[1], log_hom[2]];
         let log_het3 = [log_het[0], log_het[1], log_het[2]];
         let log_start = -(3.0f64).ln();
-
         let mut dp3 = [
             log_start + log_hom3[0],
             log_start + log_hom3[1],
             log_start + log_hom3[2],
         ];
-        let mut event_pos: Vec<u64> = Vec::new();
-        let mut back: Vec<u8> = Vec::new();
-        event_pos.push(1);
-        back.push(0);
-        let mut first_is_het = false;
-        let mut last_ev_pos = 1u64;
-        let mut prev = 0u64;
-
-        for (&g, &pos) in dosages.iter().zip(positions) {
-            if pos <= prev {
-                return Err("positions must be 1-based and strictly increasing".into());
-            }
-            prev = pos;
-            if pos > contig_size {
-                continue;
-            }
-            if g == 1 {
-                if pos == 1 {
-                    first_is_het = true;
+        let mut event_pos: Vec<u64> = vec![1];
+        let mut back: Vec<u8> = vec![0];
+        let (first_is_het, last_ev_pos) =
+            scan_het_events(dosages, positions, contig_size, |pos, last, is_first| {
+                if is_first {
                     dp3 = [
                         log_start + log_het3[0],
                         log_start + log_het3[1],
@@ -486,16 +471,12 @@ pub fn find_roh(dosages: &[i8], positions: &[u64], options: RohOptions<'_>) -> R
                     ];
                 } else {
                     let (ndp, packed) =
-                        step_dp3(dp3, pos - last_ev_pos, log_het3, &small_trans, &pows, &lt);
+                        step_dp3(dp3, pos - last, log_het3, &small_trans, &pows, &lt);
                     dp3 = ndp;
                     event_pos.push(pos);
                     back.push(packed);
-                    last_ev_pos = pos;
                 }
-            } else if g > 2 {
-                return Err("find_roh expects diploid dosages in 0, 1, 2, or <0".into());
-            }
-        }
+            })?;
         if last_ev_pos != contig_size {
             let (ndp, packed) = step_dp3(
                 dp3,
@@ -509,7 +490,6 @@ pub fn find_roh(dosages: &[i8], positions: &[u64], options: RohOptions<'_>) -> R
             event_pos.push(contig_size);
             back.push(packed);
         }
-
         let mut best_last = 0usize;
         let mut best_score = dp3[0];
         if dp3[1] > best_score {
@@ -536,64 +516,35 @@ pub fn find_roh(dosages: &[i8], positions: &[u64], options: RohOptions<'_>) -> R
     // Fuses validation, event collection, and DP into a single pass with bit-packed `Vec<u64>`
     // backpointers (2 bits per event = 32 events per u64 word).
     if s == 2 {
-        let base: [f64; 4] = [hom_step[0], hom_step[1], hom_step[2], hom_step[3]];
-        let lt: [f64; 4] = [log_t[0], log_t[1], log_t[2], log_t[3]];
-        let mut small_trans = Vec::with_capacity(cache_len);
-        small_trans.push(lt);
-        for g in 1..cache_len {
-            let prev = small_trans[g - 1];
-            small_trans.push(tmul_2x2(&base, &prev));
-        }
-        let mut pows = Vec::with_capacity(max_bits.max(1));
-        pows.push(base);
-        for k in 1..max_bits {
-            let prev = pows[k - 1];
-            pows.push(tmul_2x2(&prev, &prev));
-        }
-
+        let (lt, small_trans, pows) =
+            build_small_and_pows::<4>(&hom_step, &log_t, cache_len, max_bits, tmul_2x2);
         let log_hom2 = [log_hom[0], log_hom[1]];
         let log_het2 = [log_het[0], log_het[1]];
         let log_start = -(2.0f64).ln();
-
         let mut dp2 = [log_start + log_hom2[0], log_start + log_hom2[1]];
-        let mut event_pos: Vec<u64> = Vec::new();
+        let mut event_pos: Vec<u64> = vec![1];
         let mut back_words: Vec<u64> = vec![0u64];
-        event_pos.push(1);
         let mut n_ev = 1usize;
-        let mut first_is_het = false;
-        let mut last_ev_pos = 1u64;
-        let mut prev = 0u64;
-
-        for (&g, &pos) in dosages.iter().zip(positions) {
-            if pos <= prev {
-                return Err("positions must be 1-based and strictly increasing".into());
+        let mut push_bits = |bits: u64| {
+            let slot = n_ev & 31;
+            if slot == 0 {
+                back_words.push(bits);
+            } else {
+                *back_words.last_mut().unwrap() |= bits << (slot * 2);
             }
-            prev = pos;
-            if pos > contig_size {
-                continue;
-            }
-            if g == 1 {
-                if pos == 1 {
-                    first_is_het = true;
+            n_ev += 1;
+        };
+        let (first_is_het, last_ev_pos) =
+            scan_het_events(dosages, positions, contig_size, |pos, last, is_first| {
+                if is_first {
                     dp2 = [log_start + log_het2[0], log_start + log_het2[1]];
                 } else {
-                    let (ndp, bits) =
-                        step_dp2(dp2, pos - last_ev_pos, log_het2, &small_trans, &pows, &lt);
+                    let (ndp, bits) = step_dp2(dp2, pos - last, log_het2, &small_trans, &pows, &lt);
                     dp2 = ndp;
-                    let slot = n_ev & 31;
-                    if slot == 0 {
-                        back_words.push(bits);
-                    } else {
-                        *back_words.last_mut().unwrap() |= bits << (slot * 2);
-                    }
+                    push_bits(bits);
                     event_pos.push(pos);
-                    n_ev += 1;
-                    last_ev_pos = pos;
                 }
-            } else if g > 2 {
-                return Err("find_roh expects diploid dosages in 0, 1, 2, or <0".into());
-            }
-        }
+            })?;
         if last_ev_pos != contig_size {
             let (ndp, bits) = step_dp2(
                 dp2,
@@ -604,15 +555,9 @@ pub fn find_roh(dosages: &[i8], positions: &[u64], options: RohOptions<'_>) -> R
                 &lt,
             );
             dp2 = ndp;
-            let slot = n_ev & 31;
-            if slot == 0 {
-                back_words.push(bits);
-            } else {
-                *back_words.last_mut().unwrap() |= bits << (slot * 2);
-            }
+            push_bits(bits);
             event_pos.push(contig_size);
         }
-
         let best_last = usize::from(dp2[1] > dp2[0]);
         return Ok(backtrack_segments(
             &event_pos,
@@ -631,32 +576,13 @@ pub fn find_roh(dosages: &[i8], positions: &[u64], options: RohOptions<'_>) -> R
     }
 
     // General path for `S >= 4`.
-    // Collect event positions: start at pos 1, each het position in (1, contig_size),
-    // and end at contig_size.
-    let mut event_pos: Vec<u64> = Vec::new();
-    event_pos.push(1);
-    let mut first_is_het = false;
-    let mut last_ev_pos = 1u64;
-    let mut prev = 0u64;
-    for (&g, &pos) in dosages.iter().zip(positions) {
-        if pos <= prev {
-            return Err("positions must be 1-based and strictly increasing".into());
-        }
-        prev = pos;
-        if pos > contig_size {
-            continue;
-        }
-        if g == 1 {
-            if pos == 1 {
-                first_is_het = true;
-            } else {
+    let mut event_pos: Vec<u64> = vec![1];
+    let (first_is_het, last_ev_pos) =
+        scan_het_events(dosages, positions, contig_size, |pos, _, is_first| {
+            if !is_first {
                 event_pos.push(pos);
-                last_ev_pos = pos;
             }
-        } else if g > 2 {
-            return Err("find_roh expects diploid dosages in 0, 1, 2, or <0".into());
-        }
-    }
+        })?;
     let last_is_het = if last_ev_pos != contig_size {
         event_pos.push(contig_size);
         false

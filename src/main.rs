@@ -91,6 +91,17 @@ struct Args {
     bools: Vec<String>,
 }
 
+const BOOL_FLAGS: &[&str] = &[
+    "help",
+    "quiet",
+    "merge",
+    "no-ibd2",
+    "phased",
+    "logistic",
+    "firth",
+    "impute-mean",
+];
+
 impl Args {
     fn parse(raw: &[String]) -> Result<Self> {
         let mut out = Self::default();
@@ -99,17 +110,7 @@ impl Args {
             let tok = &raw[i];
             if let Some(name) = tok.strip_prefix("--") {
                 if let Some((k, v)) = name.split_once('=') {
-                    if matches!(
-                        k,
-                        "help"
-                            | "quiet"
-                            | "merge"
-                            | "no-ibd2"
-                            | "phased"
-                            | "logistic"
-                            | "firth"
-                            | "impute-mean"
-                    ) {
+                    if BOOL_FLAGS.contains(&k) {
                         match v.to_ascii_lowercase().as_str() {
                             "true" | "1" | "yes" => out.bools.push(k.to_owned()),
                             "false" | "0" | "no" => {}
@@ -123,17 +124,7 @@ impl Args {
                     } else {
                         out.flags.insert(k.to_owned(), v.to_owned());
                     }
-                } else if matches!(
-                    name,
-                    "help"
-                        | "quiet"
-                        | "merge"
-                        | "no-ibd2"
-                        | "phased"
-                        | "logistic"
-                        | "firth"
-                        | "impute-mean"
-                ) {
+                } else if BOOL_FLAGS.contains(&name) {
                     out.bools.push(name.to_owned());
                 } else {
                     let val = raw
@@ -162,31 +153,25 @@ impl Args {
         self.flags.get(flag).map(String::as_str)
     }
 
-    fn get_u64(&self, flag: &str, default: u64) -> Result<u64> {
+    fn get_parsed<T: std::str::FromStr>(&self, flag: &str, default: T, kind: &str) -> Result<T> {
         match self.get(flag) {
             Some(s) => s
-                .parse::<u64>()
-                .map_err(|_| format!("invalid integer for --{flag}: {s}").into()),
+                .parse::<T>()
+                .map_err(|_| format!("invalid {kind} for --{flag}: {s}").into()),
             None => Ok(default),
         }
+    }
+
+    fn get_u64(&self, flag: &str, default: u64) -> Result<u64> {
+        self.get_parsed(flag, default, "integer")
     }
 
     fn get_usize(&self, flag: &str, default: usize) -> Result<usize> {
-        match self.get(flag) {
-            Some(s) => s
-                .parse::<usize>()
-                .map_err(|_| format!("invalid integer for --{flag}: {s}").into()),
-            None => Ok(default),
-        }
+        self.get_parsed(flag, default, "integer")
     }
 
     fn get_f64(&self, flag: &str, default: f64) -> Result<f64> {
-        match self.get(flag) {
-            Some(s) => s
-                .parse::<f64>()
-                .map_err(|_| format!("invalid float for --{flag}: {s}").into()),
-            None => Ok(default),
-        }
+        self.get_parsed(flag, default, "float")
     }
 
     fn list(&self, flag: &str) -> Option<Vec<String>> {
@@ -1062,6 +1047,22 @@ fn run_tskit(input: &str, args: &Args) -> Result<()> {
     Ok(())
 }
 
+fn print_merged_intervals(contig: &str, merged: &[(u64, u64)], is_json: bool) -> Result<()> {
+    if is_json {
+        let rows: Vec<Value> = merged
+            .iter()
+            .map(|&(s, e)| json!({"contig": contig, "start": s, "end": e}))
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+    } else {
+        println!("contig\tstart\tend");
+        for &(s, e) in merged {
+            println!("{contig}\t{s}\t{e}");
+        }
+    }
+    Ok(())
+}
+
 fn run_intervals(input: &str, args: &Args) -> Result<()> {
     let lower = input.to_ascii_lowercase();
     let contig_filter = args.get("contig");
@@ -1081,19 +1082,7 @@ fn run_intervals(input: &str, args: &Args) -> Result<()> {
         if merge {
             let c = contig_filter.ok_or("--merge on GFF/GTF requires --contig")?;
             let merged = intervals::feature_callable_for_contig(&feats, c);
-            if is_json {
-                let rows: Vec<Value> = merged
-                    .iter()
-                    .map(|&(s, e)| json!({"contig": c, "start": s, "end": e}))
-                    .collect();
-                println!("{}", serde_json::to_string_pretty(&rows)?);
-            } else {
-                println!("contig\tstart\tend");
-                for (s, e) in merged {
-                    println!("{c}\t{s}\t{e}");
-                }
-            }
-            return Ok(());
+            return print_merged_intervals(c, &merged, is_json);
         }
         if is_json {
             let rows: Vec<Value> = filtered
@@ -1133,19 +1122,7 @@ fn run_intervals(input: &str, args: &Args) -> Result<()> {
     if merge {
         let c = contig_filter.ok_or("--merge on BED requires --contig")?;
         let merged = intervals::callable_for_contig(&ivs, c);
-        if is_json {
-            let rows: Vec<Value> = merged
-                .iter()
-                .map(|&(s, e)| json!({"contig": c, "start": s, "end": e}))
-                .collect();
-            println!("{}", serde_json::to_string_pretty(&rows)?);
-        } else {
-            println!("contig\tstart\tend");
-            for (s, e) in merged {
-                println!("{c}\t{s}\t{e}");
-            }
-        }
-        return Ok(());
+        return print_merged_intervals(c, &merged, is_json);
     }
     let filtered: Vec<_> = ivs
         .iter()

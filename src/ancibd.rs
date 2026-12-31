@@ -385,21 +385,6 @@ fn encode_hap_inv(u: f64, lc: LocusPackConst, err: f64, one_minus_err: f64) -> [
 /// `[sqrt(q) * L0_e / m, sqrt(p) * L1_e / m]` (or `[sqrt(q), sqrt(p)]` for missing/non-finite
 /// inputs) where `L = [(1-u)/q, u/p]` divides out the allele-frequency prior via Bayes' rule.
 ///
-/// Guarantees that uninformative posteriors (`u == p`) yield emission ratio exactly `1.0`
-/// for any `p` and any `err`, and hard calls at `err == 0` yield exact HWE ratios `1/q, 1/p, 0`.
-#[inline(always)]
-fn encode_hap(u: f64, p: f64, q: f64, sq_p: f64, sq_q: f64, err: f64) -> [f64; 2] {
-    let lc = LocusPackConst {
-        p,
-        q,
-        inv_p: 1.0 / p,
-        inv_q: 1.0 / q,
-        sq_p,
-        sq_q,
-    };
-    encode_hap_inv(u, lc, err, 1.0 - err)
-}
-
 /// Per-locus constants shared across all samples during packing.
 #[derive(Clone, Copy)]
 struct LocusPackConst {
@@ -411,50 +396,34 @@ struct LocusPackConst {
     sq_q: f64,
 }
 
-fn precompute_pack_consts(af: &[f64]) -> Vec<LocusPackConst> {
-    af.iter()
-        .map(|&p| {
-            let q = 1.0 - p;
-            LocusPackConst {
-                p,
-                q,
-                inv_p: 1.0 / p,
-                inv_q: 1.0 / q,
-                sq_p: p.sqrt(),
-                sq_q: q.sqrt(),
-            }
-        })
-        .collect()
+impl LocusPackConst {
+    #[inline(always)]
+    fn new(p: f64) -> Self {
+        let q = 1.0 - p;
+        Self {
+            p,
+            q,
+            inv_p: 1.0 / p,
+            inv_q: 1.0 / q,
+            sq_p: p.sqrt(),
+            sq_q: q.sqrt(),
+        }
+    }
 }
 
-/// Pack `(n_variants, 2 * n_samples)` row-major haplotype probabilities into sample-major
-/// `(n_samples, n_variants)` of `[u0_a0, u0_a1, u1_a0, u1_a1]`.
-fn pack_hap_sample_major(
-    hap_probs: &[f64],
-    af: &[f64],
+fn precompute_pack_consts(af: &[f64]) -> Vec<LocusPackConst> {
+    af.iter().map(|&p| LocusPackConst::new(p)).collect()
+}
+
+pub(crate) fn pack_sample_major<T: Default + Clone + Send>(
     n_samples: usize,
-    err: f64,
-) -> Vec<[f64; 4]> {
-    let nv = af.len();
+    nv: usize,
+    pack_sample: impl Fn(usize, &mut [T]) + Sync,
+) -> Vec<T> {
     if nv == 0 || n_samples == 0 {
         return Vec::new();
     }
-    let stride = 2 * n_samples;
-    let c = 1.0 - err;
-    let consts = precompute_pack_consts(af);
-    let mut packed = vec![[0.0f64; 4]; n_samples * nv];
-
-    let pack_sample = |s: usize, dst: &mut [[f64; 4]]| {
-        let base = 2 * s;
-        for l in 0..nv {
-            let lc = consts[l];
-            let idx = l * stride + base;
-            let [a0, a1] = encode_hap_inv(hap_probs[idx], lc, err, c);
-            let [b0, b1] = encode_hap_inv(hap_probs[idx + 1], lc, err, c);
-            dst[l] = [a0, a1, b0, b1];
-        }
-    };
-
+    let mut packed = vec![T::default(); n_samples * nv];
     #[cfg(feature = "parallel")]
     if n_samples >= 4 {
         use rayon::prelude::*;
@@ -468,6 +437,29 @@ fn pack_hap_sample_major(
         pack_sample(s, dst);
     }
     packed
+}
+
+/// Pack `(n_variants, 2 * n_samples)` row-major haplotype probabilities into sample-major
+/// `(n_samples, n_variants)` of `[u0_a0, u0_a1, u1_a0, u1_a1]`.
+fn pack_hap_sample_major(
+    hap_probs: &[f64],
+    af: &[f64],
+    n_samples: usize,
+    err: f64,
+) -> Vec<[f64; 4]> {
+    let nv = af.len();
+    let stride = 2 * n_samples;
+    let c = 1.0 - err;
+    let consts = precompute_pack_consts(af);
+    pack_sample_major(n_samples, nv, |s, dst| {
+        let base = 2 * s;
+        for (l, (&lc, slot)) in consts.iter().zip(dst.iter_mut()).enumerate() {
+            let idx = l * stride + base;
+            let [a0, a1] = encode_hap_inv(hap_probs[idx], lc, err, c);
+            let [b0, b1] = encode_hap_inv(hap_probs[idx + 1], lc, err, c);
+            *slot = [a0, a1, b0, b1];
+        }
+    })
 }
 
 /// Pack `(n_variants, 3 * n_samples)` row-major diploid posterior `GP` triples into sample-major
@@ -481,49 +473,28 @@ fn pack_gp_sample_major(gp: &[f64], af: &[f64], n_samples: usize, err: f64) -> V
     let stride = 3 * n_samples;
     let c = 1.0 - err;
     let consts = precompute_pack_consts(af);
-    let mut packed = vec![[0.0f64; 2]; n_samples * nv];
-
-    let pack_sample = |s: usize, dst: &mut [[f64; 2]]| {
+    pack_sample_major(n_samples, nv, |s, dst| {
         let base = 3 * s;
-        for l in 0..nv {
-            let lc = consts[l];
+        for (l, (&lc, slot)) in consts.iter().zip(dst.iter_mut()).enumerate() {
             let idx = l * stride + base;
-            let g0 = gp[idx];
-            let g1 = gp[idx + 1];
-            let g2 = gp[idx + 2];
+            let (g0, g1, g2) = (gp[idx], gp[idx + 1], gp[idx + 2]);
+            let gs = g0 + g1 + g2;
             if !g0.is_finite()
                 || !g1.is_finite()
                 || !g2.is_finite()
                 || g0 < 0.0
                 || g1 < 0.0
                 || g2 < 0.0
+                || !gs.is_finite()
+                || gs <= 0.0
             {
-                dst[l] = [lc.sq_q, lc.sq_p];
-                continue;
-            }
-            let gs = g0 + g1 + g2;
-            if !gs.is_finite() || gs <= 0.0 {
-                dst[l] = [lc.sq_q, lc.sq_p];
+                *slot = [lc.sq_q, lc.sq_p];
                 continue;
             }
             let a_alt = (0.5 * g1 + g2) / gs;
-            dst[l] = encode_hap_inv(a_alt, lc, err, c);
+            *slot = encode_hap_inv(a_alt, lc, err, c);
         }
-    };
-
-    #[cfg(feature = "parallel")]
-    if n_samples >= 4 {
-        use rayon::prelude::*;
-        packed
-            .par_chunks_mut(nv)
-            .enumerate()
-            .for_each(|(s, dst)| pack_sample(s, dst));
-        return packed;
-    }
-    for (s, dst) in packed.chunks_mut(nv).enumerate() {
-        pack_sample(s, dst);
-    }
-    packed
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -1434,12 +1405,18 @@ fn resolve_af_from_hap(
     for l in 0..n_variants {
         let row = &hap_probs[l * stride..(l + 1) * stride];
         #[cfg(target_arch = "aarch64")]
-        let p = mean_valid_hap_values(row);
+        {
+            out.push(mean_valid_hap_values(row).clamp(min_af, upper));
+            continue;
+        }
         #[cfg(target_arch = "x86_64")]
-        let p = if use_avx2 {
+        if use_avx2 {
             // SAFETY: runtime-verified `avx2` support above.
-            unsafe { mean_valid_hap_values_avx2(row) }
-        } else {
+            out.push(unsafe { mean_valid_hap_values_avx2(row) }.clamp(min_af, upper));
+            continue;
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
             let mut s = 0.0f64;
             let mut c = 0usize;
             for &u in row {
@@ -1448,21 +1425,9 @@ fn resolve_af_from_hap(
                     c += 1;
                 }
             }
-            if c > 0 { s / c as f64 } else { 0.5 }
-        };
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        let p = {
-            let mut s = 0.0f64;
-            let mut c = 0usize;
-            for &u in row {
-                if u.is_finite() && (0.0..=1.0).contains(&u) {
-                    s += u;
-                    c += 1;
-                }
-            }
-            if c > 0 { s / c as f64 } else { 0.5 }
-        };
-        out.push(p.clamp(min_af, upper));
+            let p = if c > 0 { s / c as f64 } else { 0.5 };
+            out.push(p.clamp(min_af, upper));
+        }
     }
     Ok(out)
 }
@@ -1538,7 +1503,7 @@ fn resolve_af_gp_row_neon(row: &[f64]) -> (f64, usize) {
 /// Resolve per-variant allele frequencies from diploid genotype posteriors `gp`
 /// (using 4x unrolled NEON `vld3q_f64` on `aarch64`, discovered with `ideavolve`,
 /// task `ancibd_resolve_af_gp`, 1.76x holdout).
-fn resolve_af_from_gp(
+pub(crate) fn resolve_af_from_gp(
     gp: &[f64],
     n_variants: usize,
     n_samples: usize,
@@ -1611,23 +1576,186 @@ pub fn ancibd_posteriors_hap(
     // Pack only the 2 requested samples in O(M).
     let mut si = Vec::with_capacity(nv);
     let mut sj = Vec::with_capacity(nv);
-    for l in 0..nv {
-        let p = af_vec[l];
-        let q = 1.0 - p;
-        let sq_p = p.sqrt();
-        let sq_q = q.sqrt();
+    let c = 1.0 - options.error_rate;
+    for (l, &p) in af_vec.iter().enumerate() {
+        let lc = LocusPackConst::new(p);
         let row = &hap_probs[l * stride..(l + 1) * stride];
-        let [a0, a1] = encode_hap(row[2 * i], p, q, sq_p, sq_q, options.error_rate);
-        let [b0, b1] = encode_hap(row[2 * i + 1], p, q, sq_p, sq_q, options.error_rate);
+        let [a0, a1] = encode_hap_inv(row[2 * i], lc, options.error_rate, c);
+        let [b0, b1] = encode_hap_inv(row[2 * i + 1], lc, options.error_rate, c);
         si.push([a0, a1, b0, b1]);
-        let [c0, c1] = encode_hap(row[2 * j], p, q, sq_p, sq_q, options.error_rate);
-        let [d0, d1] = encode_hap(row[2 * j + 1], p, q, sq_p, sq_q, options.error_rate);
+        let [c0, c1] = encode_hap_inv(row[2 * j], lc, options.error_rate, c);
+        let [d0, d1] = encode_hap_inv(row[2 * j + 1], lc, options.error_rate, c);
         sj.push([c0, c1, d0, d1]);
     }
     let mut alpha = vec![[0.0f64; 5]; nv];
     let mut post = vec![0.0f64; nv];
     forward_backward_hap_packed(&si, &sj, &trans, prior, &mut alpha, &mut post);
     Ok(post)
+}
+
+struct PairScratch<E, E2> {
+    alpha: Vec<[f64; 5]>,
+    emit: Vec<E>,
+    alpha_x2: Vec<[[f64; 2]; 5]>,
+    emit_x2: Vec<E2>,
+    post: Vec<f64>,
+    hits0: Vec<(usize, f64)>,
+    hits1: Vec<(usize, f64)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_ancibd_pairs<T, E, E2>(
+    packed: &[T],
+    positions: &[u64],
+    map_cm: &[f64],
+    n_samples: usize,
+    options: &AncIbdOptions,
+    trans: &[SymTransition],
+    prior: [f64; 5],
+    label: &str,
+    hits_x2: impl Fn(
+        &[T],
+        &[T],
+        &[T],
+        &[SymTransition],
+        [f64; 5],
+        f64,
+        &mut [[[f64; 2]; 5]],
+        &mut [E2],
+        &mut Vec<(usize, f64)>,
+        &mut Vec<(usize, f64)>,
+    ) + Sync,
+    hits_one: impl Fn(
+        &[T],
+        &[T],
+        &[SymTransition],
+        [f64; 5],
+        f64,
+        &mut [[f64; 5]],
+        &mut [E],
+        &mut Vec<(usize, f64)>,
+    ) + Sync,
+    full_post: impl Fn(&[T], &[T], &[SymTransition], [f64; 5], &mut [[f64; 5]], &mut [f64]) + Sync,
+) -> Vec<AncIbdSegment>
+where
+    T: Sync,
+    E: Default + Clone + Send,
+    E2: Default + Clone + Send,
+{
+    let nv = positions.len();
+    let total_pairs = n_samples.saturating_mul(n_samples.saturating_sub(1)) / 2;
+    let pb = crate::progress::Task::bar(total_pairs as u64, label, "pairs");
+
+    let make_scratch = || PairScratch {
+        alpha: vec![[0.0f64; 5]; nv],
+        emit: vec![E::default(); nv],
+        alpha_x2: vec![[[0.0f64; 2]; 5]; nv],
+        emit_x2: vec![E2::default(); nv],
+        post: Vec::new(),
+        hits0: Vec::new(),
+        hits1: Vec::new(),
+    };
+
+    let flush_pair = |i: usize,
+                      j: usize,
+                      si: &[T],
+                      sj: &[T],
+                      hits: &[(usize, f64)],
+                      alpha: &mut [[f64; 5]],
+                      post: &mut Vec<f64>,
+                      local: &mut Vec<AncIbdSegment>| {
+        if !hits.is_empty()
+            && call_segments_from_hits(i, j, hits, positions, map_cm, options, local)
+        {
+            post.resize(nv, 0.0);
+            full_post(si, sj, trans, prior, alpha, post);
+            call_segments(i, j, post, positions, map_cm, options, local);
+        }
+    };
+
+    let run_i = |scratch: &mut PairScratch<E, E2>, i: usize| -> Vec<AncIbdSegment> {
+        let mut local = Vec::new();
+        let si = &packed[i * nv..(i + 1) * nv];
+        let mut j = i + 1;
+        while j + 1 < n_samples {
+            let sj0 = &packed[j * nv..(j + 1) * nv];
+            let sj1 = &packed[(j + 1) * nv..(j + 2) * nv];
+            hits_x2(
+                si,
+                sj0,
+                sj1,
+                trans,
+                prior,
+                options.post_thresh,
+                &mut scratch.alpha_x2,
+                &mut scratch.emit_x2,
+                &mut scratch.hits0,
+                &mut scratch.hits1,
+            );
+            flush_pair(
+                i,
+                j,
+                si,
+                sj0,
+                &scratch.hits0,
+                &mut scratch.alpha,
+                &mut scratch.post,
+                &mut local,
+            );
+            flush_pair(
+                i,
+                j + 1,
+                si,
+                sj1,
+                &scratch.hits1,
+                &mut scratch.alpha,
+                &mut scratch.post,
+                &mut local,
+            );
+            j += 2;
+        }
+        if j < n_samples {
+            let sj = &packed[j * nv..(j + 1) * nv];
+            hits_one(
+                si,
+                sj,
+                trans,
+                prior,
+                options.post_thresh,
+                &mut scratch.alpha,
+                &mut scratch.emit,
+                &mut scratch.hits0,
+            );
+            flush_pair(
+                i,
+                j,
+                si,
+                sj,
+                &scratch.hits0,
+                &mut scratch.alpha,
+                &mut scratch.post,
+                &mut local,
+            );
+        }
+        pb.inc((n_samples - 1 - i) as u64);
+        local
+    };
+
+    #[cfg(feature = "parallel")]
+    if n_samples >= 4 {
+        use rayon::prelude::*;
+        let chunks: Vec<Vec<AncIbdSegment>> = (0..n_samples - 1)
+            .into_par_iter()
+            .map_init(make_scratch, run_i)
+            .collect();
+        return chunks.into_iter().flatten().collect();
+    }
+    let mut scratch = make_scratch();
+    let mut out = Vec::new();
+    for i in 0..n_samples - 1 {
+        out.extend(run_i(&mut scratch, i));
+    }
+    out
 }
 
 /// Run **ancIBD** across all diploid pairs from phased haplotype alternate-allele probabilities
@@ -1656,125 +1784,19 @@ pub fn ancibd_hap(
     let trans = precompute_transitions(map_cm, &options);
     let prior = stationary_prior(&options);
     let packed = pack_hap_sample_major(hap_probs, &af_vec, n_samples, options.error_rate);
-
-    let total_pairs = n_samples.saturating_mul(n_samples.saturating_sub(1)) / 2;
-    let pb = crate::progress::Task::bar(total_pairs as u64, "ancibd_hap", "pairs");
-
-    struct HapScratch {
-        alpha: Vec<[f64; 5]>,
-        emit: Vec<[f64; 4]>,
-        alpha_x2: Vec<[[f64; 2]; 5]>,
-        emit_x2: Vec<[[f64; 2]; 4]>,
-        hits0: Vec<(usize, f64)>,
-        hits1: Vec<(usize, f64)>,
-    }
-    let make_scratch = || HapScratch {
-        alpha: vec![[0.0f64; 5]; nv],
-        emit: vec![[0.0f64; 4]; nv],
-        alpha_x2: vec![[[0.0f64; 2]; 5]; nv],
-        emit_x2: vec![[[0.0f64; 2]; 4]; nv],
-        hits0: Vec::new(),
-        hits1: Vec::new(),
-    };
-
-    let run_i = |scratch: &mut HapScratch, i: usize| -> Vec<AncIbdSegment> {
-        let mut local = Vec::new();
-        let si = &packed[i * nv..(i + 1) * nv];
-        let mut j = i + 1;
-        while j + 1 < n_samples {
-            let sj0 = &packed[j * nv..(j + 1) * nv];
-            let sj1 = &packed[(j + 1) * nv..(j + 2) * nv];
-            forward_backward_hap_hits_x2(
-                si,
-                sj0,
-                sj1,
-                &trans,
-                prior,
-                options.post_thresh,
-                &mut scratch.alpha_x2,
-                &mut scratch.emit_x2,
-                &mut scratch.hits0,
-                &mut scratch.hits1,
-            );
-            if !scratch.hits0.is_empty()
-                && call_segments_from_hits(
-                    i,
-                    j,
-                    &scratch.hits0,
-                    positions,
-                    map_cm,
-                    &options,
-                    &mut local,
-                )
-            {
-                let mut post = vec![0.0f64; nv];
-                forward_backward_hap_packed(si, sj0, &trans, prior, &mut scratch.alpha, &mut post);
-                call_segments(i, j, &post, positions, map_cm, &options, &mut local);
-            }
-            if !scratch.hits1.is_empty()
-                && call_segments_from_hits(
-                    i,
-                    j + 1,
-                    &scratch.hits1,
-                    positions,
-                    map_cm,
-                    &options,
-                    &mut local,
-                )
-            {
-                let mut post = vec![0.0f64; nv];
-                forward_backward_hap_packed(si, sj1, &trans, prior, &mut scratch.alpha, &mut post);
-                call_segments(i, j + 1, &post, positions, map_cm, &options, &mut local);
-            }
-            j += 2;
-        }
-        if j < n_samples {
-            let sj = &packed[j * nv..(j + 1) * nv];
-            forward_backward_hap_hits(
-                si,
-                sj,
-                &trans,
-                prior,
-                options.post_thresh,
-                &mut scratch.alpha,
-                &mut scratch.emit,
-                &mut scratch.hits0,
-            );
-            if !scratch.hits0.is_empty()
-                && call_segments_from_hits(
-                    i,
-                    j,
-                    &scratch.hits0,
-                    positions,
-                    map_cm,
-                    &options,
-                    &mut local,
-                )
-            {
-                let mut post = vec![0.0f64; nv];
-                forward_backward_hap_packed(si, sj, &trans, prior, &mut scratch.alpha, &mut post);
-                call_segments(i, j, &post, positions, map_cm, &options, &mut local);
-            }
-        }
-        pb.inc((n_samples - 1 - i) as u64);
-        local
-    };
-
-    #[cfg(feature = "parallel")]
-    if n_samples >= 4 {
-        use rayon::prelude::*;
-        let chunks: Vec<Vec<AncIbdSegment>> = (0..n_samples - 1)
-            .into_par_iter()
-            .map_init(make_scratch, run_i)
-            .collect();
-        return Ok(chunks.into_iter().flatten().collect());
-    }
-    let mut scratch = make_scratch();
-    let mut out = Vec::new();
-    for i in 0..n_samples - 1 {
-        out.extend(run_i(&mut scratch, i));
-    }
-    Ok(out)
+    Ok(run_ancibd_pairs(
+        &packed,
+        positions,
+        map_cm,
+        n_samples,
+        &options,
+        &trans,
+        prior,
+        "ancibd_hap",
+        forward_backward_hap_hits_x2,
+        forward_backward_hap_hits,
+        forward_backward_hap_packed,
+    ))
 }
 
 /// Run **ancIBD** across all diploid pairs from unphased diploid genotype posterior triples
@@ -1803,125 +1825,19 @@ pub fn ancibd_gp(
     let trans = precompute_transitions(map_cm, &options);
     let prior = stationary_prior(&options);
     let packed = pack_gp_sample_major(gp, &af_vec, n_samples, options.error_rate);
-
-    let total_pairs = n_samples.saturating_mul(n_samples.saturating_sub(1)) / 2;
-    let pb = crate::progress::Task::bar(total_pairs as u64, "ancibd_gp", "pairs");
-
-    struct GpScratch {
-        alpha: Vec<[f64; 5]>,
-        emit: Vec<f64>,
-        alpha_x2: Vec<[[f64; 2]; 5]>,
-        emit_x2: Vec<[f64; 2]>,
-        hits0: Vec<(usize, f64)>,
-        hits1: Vec<(usize, f64)>,
-    }
-    let make_scratch = || GpScratch {
-        alpha: vec![[0.0f64; 5]; nv],
-        emit: vec![0.0f64; nv],
-        alpha_x2: vec![[[0.0f64; 2]; 5]; nv],
-        emit_x2: vec![[0.0f64; 2]; nv],
-        hits0: Vec::new(),
-        hits1: Vec::new(),
-    };
-
-    let run_i = |scratch: &mut GpScratch, i: usize| -> Vec<AncIbdSegment> {
-        let mut local = Vec::new();
-        let si = &packed[i * nv..(i + 1) * nv];
-        let mut j = i + 1;
-        while j + 1 < n_samples {
-            let sj0 = &packed[j * nv..(j + 1) * nv];
-            let sj1 = &packed[(j + 1) * nv..(j + 2) * nv];
-            forward_backward_gp_hits_x2(
-                si,
-                sj0,
-                sj1,
-                &trans,
-                prior,
-                options.post_thresh,
-                &mut scratch.alpha_x2,
-                &mut scratch.emit_x2,
-                &mut scratch.hits0,
-                &mut scratch.hits1,
-            );
-            if !scratch.hits0.is_empty()
-                && call_segments_from_hits(
-                    i,
-                    j,
-                    &scratch.hits0,
-                    positions,
-                    map_cm,
-                    &options,
-                    &mut local,
-                )
-            {
-                let mut post = vec![0.0f64; nv];
-                forward_backward_gp_packed(si, sj0, &trans, prior, &mut scratch.alpha, &mut post);
-                call_segments(i, j, &post, positions, map_cm, &options, &mut local);
-            }
-            if !scratch.hits1.is_empty()
-                && call_segments_from_hits(
-                    i,
-                    j + 1,
-                    &scratch.hits1,
-                    positions,
-                    map_cm,
-                    &options,
-                    &mut local,
-                )
-            {
-                let mut post = vec![0.0f64; nv];
-                forward_backward_gp_packed(si, sj1, &trans, prior, &mut scratch.alpha, &mut post);
-                call_segments(i, j + 1, &post, positions, map_cm, &options, &mut local);
-            }
-            j += 2;
-        }
-        if j < n_samples {
-            let sj = &packed[j * nv..(j + 1) * nv];
-            forward_backward_gp_hits(
-                si,
-                sj,
-                &trans,
-                prior,
-                options.post_thresh,
-                &mut scratch.alpha,
-                &mut scratch.emit,
-                &mut scratch.hits0,
-            );
-            if !scratch.hits0.is_empty()
-                && call_segments_from_hits(
-                    i,
-                    j,
-                    &scratch.hits0,
-                    positions,
-                    map_cm,
-                    &options,
-                    &mut local,
-                )
-            {
-                let mut post = vec![0.0f64; nv];
-                forward_backward_gp_packed(si, sj, &trans, prior, &mut scratch.alpha, &mut post);
-                call_segments(i, j, &post, positions, map_cm, &options, &mut local);
-            }
-        }
-        pb.inc((n_samples - 1 - i) as u64);
-        local
-    };
-
-    #[cfg(feature = "parallel")]
-    if n_samples >= 4 {
-        use rayon::prelude::*;
-        let chunks: Vec<Vec<AncIbdSegment>> = (0..n_samples - 1)
-            .into_par_iter()
-            .map_init(make_scratch, run_i)
-            .collect();
-        return Ok(chunks.into_iter().flatten().collect());
-    }
-    let mut scratch = make_scratch();
-    let mut out = Vec::new();
-    for i in 0..n_samples - 1 {
-        out.extend(run_i(&mut scratch, i));
-    }
-    Ok(out)
+    Ok(run_ancibd_pairs(
+        &packed,
+        positions,
+        map_cm,
+        n_samples,
+        &options,
+        &trans,
+        prior,
+        "ancibd_gp",
+        forward_backward_gp_hits_x2,
+        forward_backward_gp_hits,
+        forward_backward_gp_packed,
+    ))
 }
 
 #[cfg(test)]

@@ -70,8 +70,8 @@
 //! Both segment classes are independently merged across gaps `<= max_gap_cm` and
 //! filtered by `n_snps >= min_snps` and `length_cm >= min_cm`.
 //! For mutually exclusive `IBD1`-only tracks, use [`ancibd_gp_posteriors`].
-use crate::Result;
 use crate::ancibd::{SegmentRules, scan_segment_spans, validate_coords_and_map};
+use crate::{Result, ancibd::resolve_af_from_gp};
 
 /// Segment class returned by [`ancibd_gp_ibd2`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -257,10 +257,8 @@ impl Trans3 {
                 }
             }
         }
-        for _ in 0..s {
-            res = mat3_mul(&res, &res);
-            // Keep stochastic rows strictly non-negative and normalized across squarings.
-            for row in &mut res {
+        let normalize_rows = |m: &mut [[f64; 3]; 3]| {
+            for row in m.iter_mut() {
                 let mut sum = 0.0f64;
                 for x in row.iter_mut() {
                     *x = x.max(0.0);
@@ -273,20 +271,13 @@ impl Trans3 {
                     }
                 }
             }
+        };
+        for _ in 0..s {
+            res = mat3_mul(&res, &res);
+            // Keep stochastic rows strictly non-negative and normalized across squarings.
+            normalize_rows(&mut res);
         }
-        for row in &mut res {
-            let mut sum = 0.0f64;
-            for x in row.iter_mut() {
-                *x = x.max(0.0);
-                sum += *x;
-            }
-            if sum > 0.0 {
-                let inv = 1.0 / sum;
-                for x in row.iter_mut() {
-                    *x *= inv;
-                }
-            }
-        }
+        normalize_rows(&mut res);
         Self { m: res }
     }
 
@@ -353,50 +344,6 @@ pub(crate) fn stationary_prior(opts: &AncIbdDiploidOptions) -> [f64; 3] {
     }
 }
 
-fn resolve_af_from_gp(
-    gp: &[f64],
-    n_variants: usize,
-    n_samples: usize,
-    af_opt: Option<&[f64]>,
-    min_af: f64,
-) -> Result<Vec<f64>> {
-    if let Some(af) = af_opt {
-        if af.len() != n_variants || af.iter().any(|x| !x.is_finite()) {
-            return Err("af must match positions length and be finite".into());
-        }
-        return Ok(af.iter().map(|&p| p.clamp(min_af, 1.0 - min_af)).collect());
-    }
-    let stride = 3 * n_samples;
-    let upper = 1.0 - min_af;
-    let mut out = Vec::with_capacity(n_variants);
-    for l in 0..n_variants {
-        let row = &gp[l * stride..(l + 1) * stride];
-        let mut sum = 0.0f64;
-        let mut count = 0usize;
-        let mut i = 0usize;
-        while i + 3 <= row.len() {
-            let (p0, p1, p2) = (row[i], row[i + 1], row[i + 2]);
-            let tot = p0 + p1 + p2;
-            if p0.is_finite()
-                && p1.is_finite()
-                && p2.is_finite()
-                && p0 >= 0.0
-                && p1 >= 0.0
-                && p2 >= 0.0
-                && tot > 0.0
-                && tot.is_finite()
-            {
-                sum += (p1 + 2.0 * p2) / (2.0 * tot);
-                count += 1;
-            }
-            i += 3;
-        }
-        let p = if count > 0 { sum / count as f64 } else { 0.5 };
-        out.push(p.clamp(min_af, upper));
-    }
-    Ok(out)
-}
-
 fn precompute_transitions(map_cm: &[f64], opts: &AncIbdDiploidOptions) -> Vec<Trans3> {
     let m = map_cm.len();
     let mut trans = Vec::with_capacity(m);
@@ -452,67 +399,42 @@ fn precompute_locus_consts(af: &[f64]) -> Vec<LocusConsts> {
 /// * `E2 = a[0]*b[0] + a[1]*b[1] + a[2]*b[2]`
 fn pack_gp_diploid(gp: &[f64], af: &[f64], n_samples: usize, err: f64) -> Vec<[f64; 5]> {
     let nv = af.len();
-    if nv == 0 || n_samples == 0 {
-        return Vec::new();
-    }
     let stride = 3 * n_samples;
     let c = 1.0 - err;
     let consts = precompute_locus_consts(af);
-    let mut packed = vec![[0.0f64; 5]; n_samples * nv];
-
-    let pack_sample = |s: usize, dst: &mut [[f64; 5]]| {
+    crate::ancibd::pack_sample_major(n_samples, nv, |s, dst| {
         let base = 3 * s;
-        for l in 0..nv {
-            let lc = consts[l];
+        for (l, (&lc, slot)) in consts.iter().zip(dst.iter_mut()).enumerate() {
             let idx = l * stride + base;
-            let g0 = gp[idx];
-            let g1 = gp[idx + 1];
-            let g2 = gp[idx + 2];
+            let (g0, g1, g2) = (gp[idx], gp[idx + 1], gp[idx + 2]);
+            let gs = g0 + g1 + g2;
             if !g0.is_finite()
                 || !g1.is_finite()
                 || !g2.is_finite()
                 || g0 < 0.0
                 || g1 < 0.0
                 || g2 < 0.0
+                || !gs.is_finite()
+                || gs <= 0.0
             {
-                dst[l] = [lc.q, lc.sq_2pq, lc.p, lc.sq_q, lc.sq_p];
-                continue;
-            }
-            let gs = g0 + g1 + g2;
-            if !gs.is_finite() || gs <= 0.0 {
-                dst[l] = [lc.q, lc.sq_2pq, lc.p, lc.sq_q, lc.sq_p];
+                *slot = [lc.q, lc.sq_2pq, lc.p, lc.sq_q, lc.sq_p];
                 continue;
             }
             let inv_gs = 1.0 / gs;
-            let w0 = g0 * inv_gs;
-            let w1 = g1 * inv_gs;
-            let w2 = g2 * inv_gs;
+            let (w0, w1, w2) = (g0 * inv_gs, g1 * inv_gs, g2 * inv_gs);
             let a_ref = w0 + 0.5 * w1;
             let a_alt = 0.5 * w1 + w2;
             // Exact likelihood-ratio vectors with symmetric HWE-mixing error `e`:
             // `L̃[g] = (1 - e) * (w[g] / P[g]) + e`.
-            let x0 = c * w0 * lc.inv_q + err * lc.q;
-            let x1 = c * w1 * lc.inv_sq_2pq + err * lc.sq_2pq;
-            let x2 = c * w2 * lc.inv_p + err * lc.p;
-            let u = (c * a_ref * lc.inv_q + err) * lc.sq_q;
-            let v = (c * a_alt * lc.inv_p + err) * lc.sq_p;
-            dst[l] = [x0, x1, x2, u, v];
+            *slot = [
+                c * w0 * lc.inv_q + err * lc.q,
+                c * w1 * lc.inv_sq_2pq + err * lc.sq_2pq,
+                c * w2 * lc.inv_p + err * lc.p,
+                (c * a_ref * lc.inv_q + err) * lc.sq_q,
+                (c * a_alt * lc.inv_p + err) * lc.sq_p,
+            ];
         }
-    };
-
-    #[cfg(feature = "parallel")]
-    if n_samples >= 4 {
-        use rayon::prelude::*;
-        packed
-            .par_chunks_mut(nv)
-            .enumerate()
-            .for_each(|(s, dst)| pack_sample(s, dst));
-        return packed;
-    }
-    for (s, dst) in packed.chunks_mut(nv).enumerate() {
-        pack_sample(s, dst);
-    }
-    packed
+    })
 }
 
 #[inline(always)]
