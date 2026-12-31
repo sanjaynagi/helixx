@@ -317,7 +317,7 @@ pub fn prs_ridge(
 /// When `impute_mean` is `true`, missing calls (`< 0`) contribute `w_j * mean(g_j)`;
 /// otherwise missing calls contribute `0`.
 ///
-/// Optimized from `ideavolve` task `statgen_prs_score` (1.39× overall, 2.14× without mean imputation).
+/// Each sample strip accumulates variants in input order, independently of the thread count.
 pub fn prs_score(
     dosages: &[i8],
     n_variants: usize,
@@ -325,6 +325,9 @@ pub fn prs_score(
     weights: &[f64],
     impute_mean: bool,
 ) -> Result<Vec<f64>> {
+    #[cfg(feature = "parallel")]
+    use rayon::prelude::*;
+
     let expected = n_variants
         .checked_mul(n_samples)
         .ok_or("dosage matrix shape overflow")?;
@@ -334,125 +337,286 @@ pub fn prs_score(
     if weights.len() != n_variants {
         return Err("weights length must match n_variants".into());
     }
-    let mut scores = vec![0.0f64; n_samples];
-    const UNROLL: usize = 8;
-
+    // Stop at the first bad weight, but let any earlier dosage error take precedence.
+    let mut variants = Vec::new();
+    let mut bad_weight = false;
     for (v, &w) in weights.iter().enumerate() {
         if !w.is_finite() {
-            return Err("prs_score weights must be finite".into());
+            bad_weight = true;
+            break;
         }
-        if w == 0.0 {
-            continue;
-        }
-        let row = &dosages[v * n_samples..(v + 1) * n_samples];
-        if impute_mean {
-            let mut called = 0usize;
-            let mut sum = 0u64;
-            for &g in row {
-                if g > 2 {
-                    return Err("prs_score expects diploid dosages in 0, 1, 2, or <0".into());
-                }
-                if g >= 0 {
-                    called += 1;
-                    sum += g as u64;
-                }
-            }
-            let fill = if called == 0 {
-                0.0
-            } else {
-                (sum as f64 / called as f64) * w
-            };
-            let mut i = 0usize;
-            let limit = n_samples / UNROLL * UNROLL;
-            while i < limit {
-                for off in 0..UNROLL {
-                    let g = row[i + off];
-                    scores[i + off] += if g < 0 { fill } else { g as f64 * w };
-                }
-                i += UNROLL;
-            }
-            while i < n_samples {
-                let g = row[i];
-                scores[i] += if g < 0 { fill } else { g as f64 * w };
-                i += 1;
-            }
-        } else {
-            #[cfg(target_arch = "aarch64")]
-            {
-                use std::arch::aarch64::{vcgtq_s8, vdupq_n_s8, vld1q_s8, vmaxvq_u8};
-                let mut i = 0usize;
-                let limit = n_samples / 16 * 16;
-                // SAFETY: NEON is mandatory on aarch64. `i + 16 <= limit <= row.len()`.
-                unsafe {
-                    let two = vdupq_n_s8(2);
-                    while i < limit {
-                        let invalid = vcgtq_s8(vld1q_s8(row.as_ptr().add(i)), two);
-                        if vmaxvq_u8(invalid) != 0 {
-                            return Err(
-                                "prs_score expects diploid dosages in 0, 1, 2, or <0".into()
-                            );
-                        }
-                        i += 16;
-                    }
-                }
-                for &g in &row[i..] {
-                    if g > 2 {
-                        return Err("prs_score expects diploid dosages in 0, 1, 2, or <0".into());
-                    }
-                }
-            }
-            #[cfg(target_arch = "x86_64")]
-            {
-                #[target_feature(enable = "avx2")]
-                unsafe fn validate_avx2(row: &[i8]) -> bool {
-                    use core::arch::x86_64::*;
-                    let two = _mm256_set1_epi8(2);
-                    let mut i = 0usize;
-                    let ptr = row.as_ptr();
-                    while row.len() - i >= 32 {
-                        // SAFETY: `row.len() - i >= 32` guarantees 32 readable bytes.
-                        let invalid = _mm256_cmpgt_epi8(
-                            unsafe { _mm256_loadu_si256(ptr.add(i).cast()) },
-                            two,
-                        );
-                        if _mm256_movemask_epi8(invalid) != 0 {
-                            return false;
-                        }
-                        i += 32;
-                    }
-                    row[i..].iter().all(|&g| g <= 2)
-                }
-                let ok = if is_x86_feature_detected!("avx2") {
-                    // SAFETY: runtime-verified `avx2` support above.
-                    unsafe { validate_avx2(row) }
-                } else {
-                    row.iter().all(|&g| g <= 2)
-                };
-                if !ok {
-                    return Err("prs_score expects diploid dosages in 0, 1, 2, or <0".into());
-                }
-            }
-            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-            {
-                for &g in row {
-                    if g > 2 {
-                        return Err("prs_score expects diploid dosages in 0, 1, 2, or <0".into());
-                    }
-                }
-            }
-            let mut i = 0usize;
-            let limit = n_samples / UNROLL * UNROLL;
-            while i < limit {
-                for off in 0..UNROLL {
-                    scores[i + off] += row[i + off].max(0) as f64 * w;
-                }
-                i += UNROLL;
-            }
-            while i < n_samples {
-                scores[i] += row[i].max(0) as f64 * w;
-                i += 1;
-            }
+        if w != 0.0 && n_samples != 0 {
+            variants.push(ScoreVariant {
+                row: &dosages[v * n_samples..(v + 1) * n_samples],
+                weight: w,
+                fill: 0.0,
+            });
         }
     }
+
+    // 64 KiB of scores per worker, reused across all active rows.
+    const STRIP: usize = 8192;
+    // Avoid scheduling tiny matrices, even when a row spans multiple strips.
+    let parallel =
+        cfg!(feature = "parallel") && n_samples > STRIP && variants.len() * n_samples >= 256 * 1024;
+
+    if impute_mean {
+        let set_fill = |variant: &mut ScoreVariant<'_>| {
+            let (called, sum) = score_stats(variant.row);
+            if called != 0 {
+                variant.fill = (sum as f64 / called as f64) * variant.weight;
+            }
+        };
+        if parallel {
+            #[cfg(feature = "parallel")]
+            variants.par_iter_mut().for_each(set_fill);
+        } else {
+            variants.iter_mut().for_each(set_fill);
+        }
+    }
+
+    let mut scores = vec![0.0; n_samples];
+    let score_strip = |(strip, dst): (usize, &mut [f64])| -> Result<()> {
+        let start = strip * STRIP;
+        for variant in &variants {
+            let row = &variant.row[start..start + dst.len()];
+            if !score_add(dst, row, variant.weight, variant.fill) {
+                return Err("prs_score expects diploid dosages in 0, 1, 2, or <0".into());
+            }
+        }
+        Ok(())
+    };
+    if parallel {
+        #[cfg(feature = "parallel")]
+        scores
+            .par_chunks_mut(STRIP)
+            .enumerate()
+            .try_for_each(score_strip)?;
+    } else {
+        scores
+            .chunks_mut(STRIP)
+            .enumerate()
+            .try_for_each(score_strip)?;
+    }
+    if bad_weight {
+        return Err("prs_score weights must be finite".into());
+    }
     Ok(scores)
+}
+
+struct ScoreVariant<'a> {
+    row: &'a [i8],
+    weight: f64,
+    fill: f64,
+}
+
+// Validation is fused with scoring in both modes. Bound the sum by 2 * row.len()
+// even on malformed input, so the preliminary imputation pass cannot overflow.
+fn score_stats(row: &[i8]) -> (u64, u64) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support was checked above.
+        return unsafe { score_stats_avx2(row) };
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        score_stats_neon(row)
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    score_stats_scalar(row)
+}
+
+fn score_stats_scalar(row: &[i8]) -> (u64, u64) {
+    let (mut called, mut sum) = (0, 0);
+    for &g in row {
+        called += u64::from(g >= 0);
+        sum += g.clamp(0, 2) as u64;
+    }
+    (called, sum)
+}
+
+fn score_add(dst: &mut [f64], row: &[i8], weight: f64, fill: f64) -> bool {
+    debug_assert_eq!(dst.len(), row.len());
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support was checked above.
+        return unsafe { score_add_avx2(dst, row, weight, fill) };
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        score_add_neon(dst, row, weight, fill)
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    score_add_scalar(dst, row, weight, fill)
+}
+
+fn score_add_scalar(dst: &mut [f64], row: &[i8], weight: f64, fill: f64) -> bool {
+    for (score, &g) in dst.iter_mut().zip(row) {
+        if g > 2 {
+            return false;
+        }
+        *score += if g < 0 { fill } else { g as f64 * weight };
+    }
+    true
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+fn score_stats_neon(row: &[i8]) -> (u64, u64) {
+    use std::arch::aarch64::*;
+    let (blocks, tail) = row.as_chunks::<16>();
+    let (mut called, mut sum) = score_stats_scalar(tail);
+    // SAFETY: NEON is enabled and each block contains 16 readable bytes.
+    unsafe {
+        for block in blocks {
+            let g = vld1q_s8(block.as_ptr());
+            let valid = vminq_s8(vmaxq_s8(g, vdupq_n_s8(0)), vdupq_n_s8(2));
+            called += 16 - u64::from(vaddlvq_u8(vshrq_n_u8::<7>(vreinterpretq_u8_s8(g))));
+            sum += u64::from(vaddlvq_u8(vreinterpretq_u8_s8(valid)));
+        }
+    }
+    (called, sum)
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+fn score_add_neon(dst: &mut [f64], row: &[i8], weight: f64, fill: f64) -> bool {
+    use std::arch::aarch64::*;
+    let (blocks, tail) = row.as_chunks::<16>();
+    let (scores, rest) = dst.as_chunks_mut::<16>();
+    // Each byte indexes one of four exact f64 contributions. Unsigned min maps
+    // every negative dosage to entry 3. Check the original signed values separately.
+    let table = [0.0, weight, 2.0 * weight, fill];
+    // SAFETY: NEON is enabled. The table has 32 bytes, and each paired block
+    // has 16 dosages and 16 exclusive scores, accessed two scores at a time.
+    unsafe {
+        let values = vld1q_u8_x2(table.as_ptr().cast());
+        let offsets = vld1q_u8([0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7].as_ptr());
+        let mut largest = vdupq_n_s8(0);
+        for (block, out) in blocks.iter().zip(scores) {
+            let g = vld1q_s8(block.as_ptr());
+            largest = vmaxq_s8(largest, g);
+            let bases = vshlq_n_u8::<3>(vminq_u8(vreinterpretq_u8_s8(g), vdupq_n_u8(3)));
+            for (i, pair) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let lanes = vcombine_u8(vdup_n_u8((2 * i) as u8), vdup_n_u8((2 * i + 1) as u8));
+                let indices = vaddq_u8(vqtbl1q_u8(bases, lanes), offsets);
+                let add = vreinterpretq_f64_u8(vqtbl2q_u8(values, indices));
+                let ptr = pair.as_mut_ptr();
+                vst1q_f64(ptr, vaddq_f64(vld1q_f64(ptr), add));
+            }
+        }
+        vmaxvq_s8(largest) <= 2 && score_add_scalar(rest, tail, weight, fill)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn score_stats_avx2(row: &[i8]) -> (u64, u64) {
+    use std::arch::x86_64::*;
+    let (blocks, tail) = row.as_chunks::<32>();
+    let (called, sum) = score_stats_scalar(tail);
+    let zero = _mm256_setzero_si256();
+    let mut counts = zero;
+    let mut totals = zero;
+    for block in blocks {
+        // SAFETY: each block contains 32 readable bytes, alignment is immaterial.
+        let g = unsafe { _mm256_loadu_si256(block.as_ptr().cast()) };
+        let valid = _mm256_min_epi8(_mm256_max_epi8(g, zero), _mm256_set1_epi8(2));
+        // AVX2 does not imply POPCNT. Sum one byte per called genotype.
+        let present = _mm256_andnot_si256(_mm256_cmpgt_epi8(zero, g), _mm256_set1_epi8(1));
+        counts = _mm256_add_epi64(counts, _mm256_sad_epu8(present, zero));
+        totals = _mm256_add_epi64(totals, _mm256_sad_epu8(valid, zero));
+    }
+    let reduce = |v| {
+        let mut lanes = [0u64; 4];
+        // SAFETY: lanes contains 32 writable bytes.
+        unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast(), v) };
+        lanes.iter().sum::<u64>()
+    };
+    (called + reduce(counts), sum + reduce(totals))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn score_add_avx2(dst: &mut [f64], row: &[i8], weight: f64, fill: f64) -> bool {
+    use std::arch::x86_64::*;
+    let (blocks, tail) = row.as_chunks::<16>();
+    let (scores, rest) = dst.as_chunks_mut::<16>();
+    let values = _mm256_castpd_si256(_mm256_setr_pd(0.0, weight, 2.0 * weight, fill));
+    let mut largest = _mm_setzero_si128();
+    // Each double occupies two adjacent 32-bit lanes in the lookup table.
+    // VPERMD uses only the low three bits of each index.
+    let lanes = _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3);
+    for (block, out) in blocks.iter().zip(scores) {
+        // SAFETY: each block contains 16 readable bytes.
+        let g = unsafe { _mm_loadu_si128(block.as_ptr().cast()) };
+        largest = _mm_max_epi8(largest, g);
+        let ids = _mm_min_epu8(g, _mm_set1_epi8(3));
+        let bases = _mm256_broadcastsi128_si256(_mm_add_epi8(ids, ids));
+        for (i, group) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let mask = _mm256_add_epi32(lanes, _mm256_set1_epi32((4 * i) as i32));
+            let indices = _mm256_or_si256(
+                _mm256_shuffle_epi8(bases, mask),
+                _mm256_set1_epi64x(1 << 32),
+            );
+            let add = _mm256_castsi256_pd(_mm256_permutevar8x32_epi32(values, indices));
+            let ptr = group.as_mut_ptr();
+            // SAFETY: group contains four exclusive f64s. Both operations are unaligned.
+            unsafe { _mm256_storeu_pd(ptr, _mm256_add_pd(_mm256_loadu_pd(ptr), add)) };
+        }
+    }
+    _mm_movemask_epi8(_mm_cmpgt_epi8(largest, _mm_set1_epi8(2))) == 0
+        && score_add_scalar(rest, tail, weight, fill)
+}
+
+#[cfg(test)]
+mod score_tests {
+    use super::*;
+
+    #[test]
+    fn strips_match_scalar_in_variant_order() {
+        let n = 2 * 8192 + 19;
+        let weights: Vec<_> = (0..23).map(|i| (i as f64 - 11.0) / 13.0).collect();
+        let mut dosages = vec![i8::MIN; n * weights.len()];
+        for (v, row) in dosages.chunks_exact_mut(n).enumerate().skip(1) {
+            for (i, g) in row.iter_mut().enumerate() {
+                *g = [0, -1, 2, 0, 1, -127, 1][(v + i) % 7];
+            }
+        }
+        dosages[11 * n] = 127; // Zero weight skips even invalid calls.
+        for impute in [false, true] {
+            let mut expected = vec![0.0; n];
+            for (row, &w) in dosages.chunks_exact(n).zip(&weights) {
+                if w == 0.0 {
+                    continue;
+                }
+                let (called, sum) = score_stats_scalar(row);
+                let fill = if impute && called != 0 {
+                    (sum as f64 / called as f64) * w
+                } else {
+                    0.0
+                };
+                assert!(score_add_scalar(&mut expected, row, w, fill));
+            }
+            let got = prs_score(&dosages, weights.len(), n, &weights, impute).unwrap();
+            assert_eq!(got, expected);
+        }
+    }
+
+    #[test]
+    fn errors_follow_variant_order_across_strips() {
+        let n = 8192 + 17;
+        let mut dosages = vec![0; 34 * n];
+        dosages[32 * n - 1] = 3;
+        for impute in [false, true] {
+            let mut weights = [1.0; 34];
+            weights[33] = f64::NAN;
+            let err = prs_score(&dosages, weights.len(), n, &weights, impute).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "prs_score expects diploid dosages in 0, 1, 2, or <0"
+            );
+            weights[31] = -0.0;
+            let err = prs_score(&dosages, weights.len(), n, &weights, impute).unwrap_err();
+            assert_eq!(err.to_string(), "prs_score weights must be finite");
+        }
+    }
 }

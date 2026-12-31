@@ -26,6 +26,7 @@ use std::{
     collections::HashMap,
     fs::File,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    mem::MaybeUninit,
     path::{Path, PathBuf},
 };
 
@@ -84,74 +85,89 @@ unsafe fn decode_16_bytes_neon(raw: *const u8, out: *mut i8) {
     }
 }
 
-/// NEON `vqtbl1q_u8` + `vst4q_u8` 64-dosage 2-bit row decoder
-/// (discovered with `ideavolve`, task `pgen_decode_2bit`).
+/// Expand each byte into two nibble indices. Each lookup produces either
+/// the even or the odd samples, then interleave within AVX2's 128-bit lanes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_2bit_avx2(raw: &[u8], out: &mut [MaybeUninit<i8>]) -> usize {
+    use core::arch::x86_64::*;
+    let even = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0, 1, 2, -1, 0, 1, 2, -1, 0, 1, 2, -1, 0, 1, 2, -1,
+    ));
+    let odd = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, -1, -1, -1, -1,
+    ));
+    let mut done = 0;
+    for (src, dst) in raw
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<64>().0)
+    {
+        // SAFETY: the exact chunks cover one unaligned load and two full stores.
+        unsafe {
+            let x = _mm256_cvtepu8_epi16(_mm_loadu_si128(src.as_ptr().cast()));
+            let indices = _mm256_and_si256(
+                _mm256_or_si256(x, _mm256_slli_epi16::<4>(x)),
+                _mm256_set1_epi8(15),
+            );
+            let a = _mm256_shuffle_epi8(even, indices);
+            let b = _mm256_shuffle_epi8(odd, indices);
+            let lo = _mm256_unpacklo_epi8(a, b);
+            let hi = _mm256_unpackhi_epi8(a, b);
+            _mm256_storeu_si256(
+                dst.as_mut_ptr().cast(),
+                _mm256_permute2x128_si256::<0x20>(lo, hi),
+            );
+            _mm256_storeu_si256(
+                dst.as_mut_ptr().add(32).cast(),
+                _mm256_permute2x128_si256::<0x31>(lo, hi),
+            );
+        }
+        done += 64;
+    }
+    done
+}
+
+/// Write every sample, including a possible partial final byte.
 #[inline]
-fn decode_2bit_row(raw: &[u8], out: &mut [i8]) {
-    let n = out.len();
-    assert!(
-        raw.len() >= n.div_ceil(4),
-        "pgen 2-bit row buffer too short"
-    );
+fn decode_2bit_row(raw: &[u8], out: &mut [MaybeUninit<i8>]) {
+    assert!(raw.len() >= out.len().div_ceil(4));
 
     #[cfg(target_arch = "aarch64")]
-    let vector_bytes = {
-        const BLOCK: usize = 256;
-        let bulk_bytes = (n / BLOCK) * BLOCK;
-        let blocks = bulk_bytes / BLOCK;
-        let vectors_per_block = BLOCK / 64;
-        let mut block = 0usize;
-
-        while block < blocks {
-            let block_start = block * BLOCK;
-            let mut vector = 0usize;
-
-            while vector < vectors_per_block {
-                let output_offset = block_start + vector * 64;
-                // SAFETY: `output_offset + 64 <= bulk_bytes <= n == out.len()`,
-                // and `(output_offset / 4) + 16 <= n / 4 <= raw.len()`.
-                unsafe {
-                    decode_16_bytes_neon(
-                        raw.as_ptr().add(output_offset / 4),
-                        out.as_mut_ptr().add(output_offset),
-                    );
-                }
-                vector += 1;
-            }
-
-            block += 1;
+    let done = {
+        let mut done = 0;
+        for (src, dst) in raw
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .zip(out.as_chunks_mut::<64>().0)
+        {
+            // SAFETY: exact, disjoint chunks provide 16 input and 64 output bytes.
+            unsafe { decode_16_bytes_neon(src.as_ptr(), dst.as_mut_ptr().cast()) };
+            done += 64;
         }
-
-        let mut offset = bulk_bytes;
-        while n - offset >= 64 {
-            // SAFETY: `offset + 64 <= n == out.len()` and `(offset / 4) + 16 <= n / 4 <= raw.len()`.
-            unsafe {
-                decode_16_bytes_neon(raw.as_ptr().add(offset / 4), out.as_mut_ptr().add(offset));
-            }
-            offset += 64;
-        }
-
-        offset
+        done
     };
+    #[cfg(target_arch = "x86_64")]
+    let done = if out.len() >= 64 && is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support was checked above.
+        unsafe { decode_2bit_avx2(raw, out) }
+    } else {
+        0
+    };
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let done = 0;
 
-    #[cfg(not(target_arch = "aarch64"))]
-    let vector_bytes = 0usize;
-
-    let remaining = n - vector_bytes;
-    let raw_start = vector_bytes / 4;
-    let full = remaining / 4;
-
-    for i in 0..full {
-        let vals = PGEN_LUT[raw[raw_start + i] as usize];
-        let base = vector_bytes + i * 4;
-        out[base..base + 4].copy_from_slice(&vals);
+    let raw = &raw[done / 4..];
+    let (full, tail) = out[done..].as_chunks_mut::<4>();
+    for (dst, &byte) in full.iter_mut().zip(raw) {
+        *dst = PGEN_LUT[byte as usize].map(MaybeUninit::new);
     }
-
-    let rem = remaining % 4;
-    if rem != 0 {
-        let vals = PGEN_LUT[raw[raw_start + full] as usize];
-        let start = vector_bytes + full * 4;
-        out[start..start + rem].copy_from_slice(&vals[..rem]);
+    if !tail.is_empty() {
+        for (slot, value) in tail.iter_mut().zip(PGEN_LUT[raw[full.len()] as usize]) {
+            slot.write(value);
+        }
     }
 }
 
@@ -499,7 +515,7 @@ static DECODE_1BIT_TABLE: [[[u64; 256]; 4]; 4] = make_1bit_decode_table();
 /// Decode a PLINK 2 `.pgen` 1-bit variant bitmap into dosages (`0, 1, 2, -1`).
 ///
 /// Optimized from `ideavolve` task `pgen_decode_1bit_row` (19.59× speedup).
-fn decode_1bit_row(raw: &[u8], pair: u8, out: &mut [i8]) -> Result<()> {
+fn decode_1bit_row(raw: &[u8], pair: u8, out: &mut [MaybeUninit<i8>]) -> Result<()> {
     let nbytes = out.len().div_ceil(8);
     if raw.len() < nbytes {
         return Err("truncated PLINK 2 .pgen 1-bit variant record".into());
@@ -584,7 +600,7 @@ fn decode_1bit_row(raw: &[u8], pair: u8, out: &mut [i8]) -> Result<()> {
             let bits = raw[byte_index];
             let start = byte_index * 8;
             for bit_index in 0..8 {
-                out[start + bit_index] = if (bits >> bit_index) & 1 == 0 { v0 } else { v1 };
+                out[start + bit_index].write(if (bits >> bit_index) & 1 == 0 { v0 } else { v1 });
             }
         }
     }
@@ -594,7 +610,7 @@ fn decode_1bit_row(raw: &[u8], pair: u8, out: &mut [i8]) -> Result<()> {
         let bits = raw[full_bytes];
         let start = full_bytes * 8;
         for bit_index in 0..tail {
-            out[start + bit_index] = if (bits >> bit_index) & 1 == 0 { v0 } else { v1 };
+            out[start + bit_index].write(if (bits >> bit_index) & 1 == 0 { v0 } else { v1 });
         }
     }
     Ok(())
@@ -677,66 +693,60 @@ fn invert_dosage_row(out: &mut [i8]) {
     }
 }
 
-/// Decode a single PLINK 2 mode `0x10` variant record into `out`.
-///
-/// `prev_non_ld` must hold the most recent variant whose `vrtype & 0x07` was NOT `0x02` or
-/// `0x03` (verified against `PLINK v2.00a3`: chained LD-compressed records always reference
-/// the latest non-LD record).
-fn decode_var_record(
+fn is_ld(vrtype: u8) -> bool {
+    matches!(vrtype & 7, 2 | 3)
+}
+
+/// Decode the main track before exposing any initialized storage to difflists.
+fn decode_record<'a>(
     vrtype: u8,
     data: &[u8],
-    n_samples: usize,
     prev_non_ld: Option<&[i8]>,
-    out: &mut [i8],
-) -> Result<()> {
+    out: &'a mut [MaybeUninit<i8>],
+) -> Result<&'a mut [i8]> {
     if vrtype & 0x08 != 0 || vrtype & 0xe0 != 0 {
         return Err(format!(
             "unsupported PLINK 2 .pgen vrtype {vrtype:#x} (multiallelic/dosage aux tracks not yet supported)"
         )
         .into());
     }
-    let kind = vrtype & 0x07;
+    let kind = vrtype & 7;
+    let mut pos = 0;
     match kind {
-        0x0 => {
-            let nbytes = n_samples.div_ceil(4);
-            if data.len() < nbytes {
+        0 => {
+            if data.len() < out.len().div_ceil(4) {
                 return Err("truncated PLINK 2 .pgen 2-bit variant record".into());
             }
-            decode_2bit_row(&data[..nbytes], out);
+            decode_2bit_row(data, out);
         }
-        0x1 => {
-            let nbytes = n_samples.div_ceil(8);
-            if data.len() < 1 + nbytes {
+        1 => {
+            pos = 1 + out.len().div_ceil(8);
+            if data.len() < pos {
                 return Err("truncated PLINK 2 .pgen 1-bit variant record".into());
             }
-            decode_1bit_row(&data[1..1 + nbytes], data[0], out)?;
-            let mut pos = 1 + nbytes;
-            apply_difflist(data, &mut pos, out)?;
+            decode_1bit_row(&data[1..pos], data[0], out)?;
         }
-        0x2 => {
-            let prev = prev_non_ld.ok_or("PLINK 2 .pgen LD-copy record without prior anchor")?;
-            out.copy_from_slice(prev);
-            let mut pos = 0usize;
-            apply_difflist(data, &mut pos, out)?;
+        2 | 3 => {
+            let prev = prev_non_ld.ok_or("PLINK 2 .pgen LD record without prior anchor")?;
+            assert_eq!(prev.len(), out.len());
+            for (slot, &value) in out.iter_mut().zip(prev) {
+                slot.write(value);
+            }
         }
-        0x3 => {
-            let prev = prev_non_ld.ok_or("PLINK 2 .pgen LD-invert record without prior anchor")?;
-            out.copy_from_slice(prev);
-            let mut pos = 0usize;
-            apply_difflist(data, &mut pos, out)?;
-            // PLINK 2 stores `vrtype = 0x3` difflist exceptions in pre-inversion polarity
-            // (verified against PLINK v2.00a3: exception 2 decodes to dosage 0 after 0<->2 flip).
-            invert_dosage_row(out);
-        }
-        0x4..=0x7 => {
-            let maj = code_to_dosage(kind - 0x4);
-            out.fill(maj);
-            let mut pos = 0usize;
-            apply_difflist(data, &mut pos, out)?;
-        }
+        4..=7 => out.fill(MaybeUninit::new(code_to_dosage(kind - 4))),
         _ => unreachable!(),
     }
-    Ok(())
+    // SAFETY: each successful branch wrote the entire row, including scalar tails.
+    // MaybeUninit<i8> has identical layout to i8 and we retain exclusive access.
+    let row = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<i8>(), out.len()) };
+    if kind != 0 {
+        apply_difflist(data, &mut pos, row)?;
+    }
+    if kind == 3 {
+        // Exceptions are stored in pre-inversion polarity.
+        invert_dosage_row(row);
+    }
+    Ok(row)
 }
 
 fn resolve_pgen_paths(path: &Path) -> (PathBuf, PathBuf, PathBuf) {
@@ -953,6 +963,104 @@ enum PgenLayout {
         offsets: Vec<u64>,
         lens: Vec<u32>,
     },
+}
+
+struct Record {
+    vrtype: u8,
+    offset: u64,
+    len: usize,
+    // An unselected anchor is needed for decoding but has no output row.
+    hidden: bool,
+}
+
+impl PgenLayout {
+    fn record(&self, idx: usize, n_samples: usize) -> Record {
+        let (vrtype, offset, len) = match self {
+            Self::Fixed { data_offset } => {
+                let len = n_samples.div_ceil(4);
+                (0, data_offset + idx as u64 * len as u64, len)
+            }
+            Self::Variable {
+                vrtypes,
+                offsets,
+                lens,
+            } => (vrtypes[idx], offsets[idx], lens[idx] as usize),
+        };
+        Record {
+            vrtype,
+            offset,
+            len,
+            hidden: false,
+        }
+    }
+}
+
+/// Read adjacent records together, even if a batch contains several sparse runs.
+fn read_records(file: &mut File, records: &[Record], raw: &mut [u8]) -> Result<()> {
+    let mut pos = 0;
+    for run in records.chunk_by(|a, b| a.offset + a.len as u64 == b.offset) {
+        let len = run.iter().map(|r| r.len).sum::<usize>();
+        file.seek(SeekFrom::Start(run[0].offset))?;
+        file.read_exact(&mut raw[pos..pos + len])?;
+        pos += len;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Scratch {
+    anchor: Vec<MaybeUninit<i8>>,
+    row: Vec<MaybeUninit<i8>>,
+}
+
+struct Chain<'a> {
+    records: &'a [Record],
+    raw: &'a [u8],
+    dst: &'a mut [MaybeUninit<i8>],
+}
+
+impl Chain<'_> {
+    /// All LD records in a chain reference its first row, never another LD row.
+    fn decode(self, n_all: usize, subset: Option<&[usize]>, scratch: &mut Scratch) -> Result<()> {
+        let n_out = subset.map_or(n_all, <[usize]>::len);
+        let (first, rest) = self.records.split_first().unwrap();
+        let (head, rows) = self.dst.split_at_mut(if first.hidden { 0 } else { n_out });
+        let mut raw = self.raw;
+        let anchor = first.decode(&mut raw, None, head, n_all, subset, &mut scratch.anchor)?;
+        assert_eq!(rows.len(), rest.len() * n_out);
+        for (record, dst) in rest.iter().zip(rows.chunks_exact_mut(n_out)) {
+            record.decode(&mut raw, Some(anchor), dst, n_all, subset, &mut scratch.row)?;
+        }
+        Ok(())
+    }
+}
+
+impl Record {
+    fn decode<'a>(
+        &self,
+        raw: &mut &[u8],
+        anchor: Option<&[i8]>,
+        dst: &'a mut [MaybeUninit<i8>],
+        n_all: usize,
+        subset: Option<&[usize]>,
+        scratch: &'a mut Vec<MaybeUninit<i8>>,
+    ) -> Result<&'a [i8]> {
+        let (data, rest) = raw.split_at(self.len);
+        *raw = rest;
+        if subset.is_none() && !dst.is_empty() {
+            return Ok(decode_record(self.vrtype, data, anchor, dst)?);
+        }
+        scratch.resize(n_all, MaybeUninit::uninit());
+        let row = decode_record(self.vrtype, data, anchor, scratch)?;
+        if !dst.is_empty() {
+            let ids = subset.unwrap();
+            assert_eq!(ids.len(), dst.len());
+            for (slot, &idx) in dst.iter_mut().zip(ids) {
+                slot.write(row[idx]);
+            }
+        }
+        Ok(row)
+    }
 }
 
 /// Handle to a validated local PLINK 2 `.pgen`/`.pvar`/`.psam` fileset.
@@ -1223,138 +1331,31 @@ impl PgenDataset {
     /// Load diploid biallelic dosages (`0 = hom_ref, 1 = het, 2 = hom_alt, -1 = missing`)
     /// for a contig/region and optional sample subset.
     pub fn load_dosages(&self, q: &RegionQuery<'_>, callable: Callable<'_>) -> Result<DosageBlock> {
-        let selected = resolve_sample_indices(&self.samples, q.samples)?;
+        let n_all = self.n_samples();
+        let selected = q
+            .samples
+            .map(|ids| resolve_sample_indices(&self.samples, Some(ids)))
+            .transpose()?;
+        let subset = selected
+            .as_deref()
+            .filter(|ids| !ids.iter().copied().eq(0..n_all));
         let indices = self.select_variants(q.contig, q.region, callable)?;
-        let n_out_samples = selected.len();
+        let n_out_samples = subset.map_or(n_all, <[usize]>::len);
         let n_out_variants = indices.len();
-        let sample_ids: Vec<String> = selected.iter().map(|&i| self.samples[i].clone()).collect();
-        let positions: Vec<u64> = indices.iter().map(|&i| self.positions[i]).collect();
-
-        if n_out_variants == 0 || n_out_samples == 0 {
-            return Ok(DosageBlock {
-                sample_ids,
-                positions,
-                n_variants: n_out_variants,
-                n_samples: n_out_samples,
-                dosages: Vec::new(),
-            });
-        }
-
-        let n_all = self.samples.len();
-        let mut dosages = Vec::with_capacity(
-            n_out_variants
-                .checked_mul(n_out_samples)
-                .ok_or("dosage matrix overflow")?,
-        );
-        let mut file = BufReader::new(File::open(&self.pgen_path)?);
-        let mut raw = Vec::new();
-        let mut row = vec![0i8; n_all];
-        let mut anchor = vec![0i8; n_all];
-        let mut anchor_idx: Option<usize> = None;
-        let mut cursor: Option<u64> = None;
-
-        match &self.layout {
-            PgenLayout::Fixed { data_offset } => {
-                let is_identity =
-                    selected.len() == n_all && selected.iter().enumerate().all(|(i, &s)| i == s);
-                let bytes_per_snp = n_all.div_ceil(4);
-                raw.resize(bytes_per_snp, 0);
-                let mut next_idx = usize::MAX;
-                for &idx in &indices {
-                    if idx != next_idx {
-                        file.seek(SeekFrom::Start(
-                            data_offset + (idx as u64) * (bytes_per_snp as u64),
-                        ))?;
-                    }
-                    file.read_exact(&mut raw)?;
-                    next_idx = idx + 1;
-                    decode_2bit_row(&raw, &mut row);
-                    if is_identity {
-                        dosages.extend_from_slice(&row);
-                    } else {
-                        for &s in &selected {
-                            dosages.push(row[s]);
-                        }
-                    }
-                }
-            }
-            PgenLayout::Variable {
-                vrtypes,
-                offsets,
-                lens,
-            } => {
-                let is_identity =
-                    selected.len() == n_all && selected.iter().enumerate().all(|(i, &s)| i == s);
-                let mut scan_pos = 0usize;
-                let mut last_non_ld: Option<usize> = None;
-                for &idx in &indices {
-                    let vrt = vrtypes[idx];
-                    let kind = vrt & 0x07;
-                    if matches!(kind, 0x2 | 0x3) {
-                        // Initialize the first anchor via reverse scan, then advance monotonically.
-                        if last_non_ld.is_some() {
-                            for (j, &jt) in vrtypes.iter().enumerate().take(idx).skip(scan_pos) {
-                                if !matches!(jt & 0x07, 0x2 | 0x3) {
-                                    last_non_ld = Some(j);
-                                }
-                            }
-                        } else {
-                            last_non_ld = (0..idx)
-                                .rev()
-                                .find(|&j| !matches!(vrtypes[j] & 0x07, 0x2 | 0x3));
-                        }
-                        scan_pos = scan_pos.max(idx);
-                        let target_anchor = last_non_ld
-                            .ok_or("PLINK 2 .pgen LD record has no preceding non-LD anchor")?;
-                        if anchor_idx != Some(target_anchor) {
-                            let a_len = lens[target_anchor] as usize;
-                            let a_off = offsets[target_anchor];
-                            raw.resize(a_len, 0);
-                            if cursor != Some(a_off) {
-                                file.seek(SeekFrom::Start(a_off))?;
-                            }
-                            file.read_exact(&mut raw)?;
-                            cursor = Some(a_off + a_len as u64);
-                            decode_var_record(
-                                vrtypes[target_anchor],
-                                &raw,
-                                n_all,
-                                None,
-                                &mut anchor,
-                            )?;
-                            anchor_idx = Some(target_anchor);
-                        }
-                        let r_len = lens[idx] as usize;
-                        let r_off = offsets[idx];
-                        raw.resize(r_len, 0);
-                        if cursor != Some(r_off) {
-                            file.seek(SeekFrom::Start(r_off))?;
-                        }
-                        file.read_exact(&mut raw)?;
-                        cursor = Some(r_off + r_len as u64);
-                        decode_var_record(vrt, &raw, n_all, Some(&anchor), &mut row)?;
-                    } else {
-                        let r_len = lens[idx] as usize;
-                        let r_off = offsets[idx];
-                        raw.resize(r_len, 0);
-                        if cursor != Some(r_off) {
-                            file.seek(SeekFrom::Start(r_off))?;
-                        }
-                        file.read_exact(&mut raw)?;
-                        cursor = Some(r_off + r_len as u64);
-                        decode_var_record(vrt, &raw, n_all, None, &mut row)?;
-                        anchor.copy_from_slice(&row);
-                        anchor_idx = Some(idx);
-                    }
-                    if is_identity {
-                        dosages.extend_from_slice(&row);
-                    } else {
-                        for &s in &selected {
-                            dosages.push(row[s]);
-                        }
-                    }
-                }
-            }
+        let sample_ids = match subset {
+            None => self.samples.clone(),
+            Some(ids) => ids.iter().map(|&i| self.samples[i].clone()).collect(),
+        };
+        let positions = indices.iter().map(|&i| self.positions[i]).collect();
+        let len = n_out_variants
+            .checked_mul(n_out_samples)
+            .ok_or("dosage matrix overflow")?;
+        let mut dosages = Vec::with_capacity(len);
+        if len != 0 {
+            self.decode_batches(&indices, subset, &mut dosages.spare_capacity_mut()[..len])?;
+            // SAFETY: successful batches exhaust exactly these rows. Every visible
+            // record initializes a full row or writes every requested sample.
+            unsafe { dosages.set_len(len) };
         }
 
         Ok(DosageBlock {
@@ -1364,6 +1365,89 @@ impl PgenDataset {
             n_samples: n_out_samples,
             dosages,
         })
+    }
+
+    fn decode_batches(
+        &self,
+        indices: &[usize],
+        subset: Option<&[usize]>,
+        mut dst: &mut [MaybeUninit<i8>],
+    ) -> Result<()> {
+        // Bound staging space for both dense and highly compressed records.
+        const RAW_LIMIT: usize = 16 << 20;
+        const ROW_LIMIT: usize = 16_384;
+        let n_all = self.n_samples();
+        let n_out = subset.map_or(n_all, <[usize]>::len);
+        let mut file = File::open(&self.pgen_path)?;
+        let mut raw = Vec::new();
+        let mut records = Vec::new();
+        let mut previous = None;
+        let mut anchor = None;
+        let mut pending = indices.iter().copied().peekable();
+        while pending.peek().is_some() {
+            records.clear();
+            let mut bytes = 0usize;
+            while bytes < RAW_LIMIT && records.len() < ROW_LIMIT {
+                let Some(idx) = pending.next() else { break };
+                let record = self.layout.record(idx, n_all);
+                if is_ld(record.vrtype) {
+                    // Only skipped variants can change the anchor between selected rows.
+                    let start = previous.map_or(0, |prev| prev + 1);
+                    let skipped = (start..idx)
+                        .rev()
+                        .find(|&i| !is_ld(self.layout.record(i, n_all).vrtype));
+                    if records.is_empty() || skipped.is_some() {
+                        anchor = skipped.or(anchor);
+                        let idx = anchor
+                            .ok_or("PLINK 2 .pgen LD record has no preceding non-LD anchor")?;
+                        let mut hidden = self.layout.record(idx, n_all);
+                        hidden.hidden = true;
+                        bytes = bytes.checked_add(hidden.len).ok_or("PGEN batch overflow")?;
+                        records.push(hidden);
+                    }
+                } else {
+                    anchor = Some(idx);
+                }
+                previous = Some(idx);
+                bytes = bytes.checked_add(record.len).ok_or("PGEN batch overflow")?;
+                records.push(record);
+            }
+            if raw.len() < bytes {
+                raw.resize(bytes, 0);
+            }
+            read_records(&mut file, &records, &mut raw[..bytes])?;
+
+            let mut jobs = Vec::new();
+            let mut input = &raw[..bytes];
+            for chain in records.chunk_by(|_, next| is_ld(next.vrtype)) {
+                let len = chain.iter().map(|r| r.len).sum::<usize>();
+                let rows = chain.len() - usize::from(chain[0].hidden);
+                let (data, rest) = input.split_at(len);
+                input = rest;
+                let (out, rest) = dst.split_at_mut(rows * n_out);
+                dst = rest;
+                jobs.push(Chain {
+                    records: chain,
+                    raw: data,
+                    dst: out,
+                });
+            }
+            #[cfg(feature = "parallel")]
+            if jobs.len() > 1 && bytes.max(jobs.len().saturating_mul(n_all)) >= 256 * 1024 {
+                use rayon::prelude::*;
+                jobs.into_par_iter()
+                    .try_for_each_init(Scratch::default, |scratch, job| {
+                        job.decode(n_all, subset, scratch)
+                    })?;
+                continue;
+            }
+            let mut scratch = Scratch::default();
+            for job in jobs {
+                job.decode(n_all, subset, &mut scratch)?;
+            }
+        }
+        assert!(dst.is_empty());
+        Ok(())
     }
 }
 
@@ -1377,6 +1461,88 @@ mod tests {
             v >>= 7;
         }
         dst.push(v as u8);
+    }
+
+    #[test]
+    fn two_bit_all_bytes_and_tails() {
+        let raw: Vec<_> = (0..=255).collect();
+        let mut buf = [MaybeUninit::uninit(); 1025];
+        for len in 0usize..=1024 {
+            let row =
+                decode_record(0, &raw[..len.div_ceil(4)], None, &mut buf[1..][..len]).unwrap();
+            for (i, &value) in row.iter().enumerate() {
+                assert_eq!(value, code_to_dosage(raw[i / 4] >> (2 * (i % 4))));
+            }
+        }
+        assert!(decode_record(0, &raw, None, &mut buf).is_err());
+    }
+
+    #[test]
+    fn ld_anchors_across_batches_and_sparse_selections() {
+        use crate::io::Filter;
+        use std::fmt::Write;
+
+        // The first copy lands at the end of a batch. Its exception must
+        // never become part of the anchor for the next (inverted) copy.
+        const N: usize = 67;
+        const B: usize = 16_384;
+        let mut kinds = vec![4; B - 1];
+        kinds.extend([2, 3, 6, 0x12, 3, 8]);
+        let count = kinds.len();
+        let mut lengths = vec![0; count];
+        lengths[B - 1] = 4;
+        lengths[B + 2] = 2;
+        let mut file = vec![0x6c, 0x1b, 0x10];
+        file.extend((count as u32).to_le_bytes());
+        file.extend((N as u32).to_le_bytes());
+        file.push(4);
+        file.extend(((20 + 2 * count) as u64).to_le_bytes());
+        file.extend(kinds);
+        file.extend(lengths);
+        file.extend([1, 66, 0, 3, 0, 0xff]); // missing at 66, then empty diff + phase
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test");
+        let mut psam = String::from("#IID\n");
+        for i in 0..N {
+            writeln!(psam, "s{i}").unwrap();
+        }
+        let mut pvar = String::from("#CHROM POS ID REF ALT\n");
+        for i in 1..=count {
+            writeln!(pvar, "1 {i} rs{i} A G").unwrap();
+        }
+        std::fs::write(path.with_extension("psam"), psam).unwrap();
+        std::fs::write(path.with_extension("pvar"), pvar).unwrap();
+        std::fs::write(path.with_extension("pgen"), file).unwrap();
+        let ds = PgenDataset::open(path).unwrap();
+        let b = B as u64;
+        let mut q = RegionQuery {
+            contig: "1",
+            region: crate::Region {
+                start: 1,
+                end: b + 4,
+                width: 1,
+            },
+            samples: None,
+            filter: Filter::All,
+        };
+        let all = ds.load_dosages(&q, Callable::All).unwrap();
+        assert_eq!(all.dosages[B * N - 1], -1);
+        assert_eq!(&all.dosages[B * N..(B + 1) * N], &[2; N]);
+        let ranges = [(b, b + 1), (b + 3, b + 4)];
+        for samples in [None, Some(["s66", "s0"].as_slice())] {
+            q.samples = samples;
+            let block = ds.load_dosages(&q, Callable::Intervals(&ranges)).unwrap();
+            let n = block.n_samples;
+            let mut expected = vec![0; n];
+            expected[if samples.is_some() { 0 } else { 66 }] = -1;
+            expected.extend(vec![2; 2 * n]);
+            expected.extend(vec![0; n]);
+            assert_eq!(block.dosages, expected);
+        }
+        // Unsupported aux tracks still fail when selected.
+        q.samples = None;
+        q.region.end += 1;
+        assert!(ds.load_dosages(&q, Callable::All).is_err());
     }
 
     #[test]
@@ -1396,8 +1562,10 @@ mod tests {
                 for len in [0usize, 1, 7, 8, 9, 15, 63, 64, 65, 131] {
                     let nbytes = len.div_ceil(8);
                     let raw: Vec<u8> = (0..nbytes).map(|_| next_u8()).collect();
-                    let mut got = vec![99i8; len];
-                    decode_1bit_row(&raw, pair, &mut got).unwrap();
+                    let mut record = vec![pair];
+                    record.extend_from_slice(&raw);
+                    let mut buf = vec![MaybeUninit::uninit(); len];
+                    let got = decode_record(1, &record, None, &mut buf).unwrap();
                     for (i, &g) in got.iter().enumerate() {
                         let exp = if (raw[i / 8] >> (i % 8)) & 1 == 0 {
                             v0
@@ -1410,8 +1578,8 @@ mod tests {
             }
         }
         // Invalid pair (lo=3, delta=1 -> hi=4) and truncated input must error.
-        assert!(decode_1bit_row(&[0; 2], (3 << 2) | 1, &mut [0; 8]).is_err());
-        assert!(decode_1bit_row(&[0; 1], 0x01, &mut [0; 9]).is_err());
+        assert!(decode_1bit_row(&[0; 2], (3 << 2) | 1, &mut [MaybeUninit::uninit(); 8]).is_err());
+        assert!(decode_1bit_row(&[0; 1], 0x01, &mut [MaybeUninit::uninit(); 9]).is_err());
 
         // invert_dosage_row across all 256 byte values and lengths 0..=160 (incl. unaligned offset).
         for len in 0..=160 {
