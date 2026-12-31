@@ -114,18 +114,7 @@ pub(crate) fn ln_gamma(x: f64) -> f64 {
         return (x - 0.5) * x.ln() - x + LOG_SQRT_2PI + correction;
     }
     if x >= 8.0 {
-        let inv = 1.0 / x;
-        let inv2 = inv * inv;
-        let correction = inv
-            * (1.0 / 12.0
-                + inv2
-                    * (-1.0 / 360.0
-                        + inv2
-                            * (1.0 / 1260.0
-                                + inv2
-                                    * (-1.0 / 1680.0
-                                        + inv2 * (1.0 / 1188.0 + inv2 * (-691.0 / 360_360.0))))));
-        return (x - 0.5) * x.ln() - x + LOG_SQRT_2PI + correction;
+        return (x - 0.5) * x.ln() - x + LOG_SQRT_2PI + stirling_tail6(x);
     }
 
     let y = x + 7.0;
@@ -134,19 +123,21 @@ pub(crate) fn ln_gamma(x: f64) -> f64 {
     let c = (x + 2.0) * (x + 4.0);
     let product = ((a * b) * c) * (x + 3.0);
 
-    let inv = 1.0 / y;
-    let inv2 = inv * inv;
-    let correction = inv
-        * (1.0 / 12.0
-            + inv2
-                * (-1.0 / 360.0
-                    + inv2
-                        * (1.0 / 1260.0
-                            + inv2
-                                * (-1.0 / 1680.0
-                                    + inv2 * (1.0 / 1188.0 + inv2 * (-691.0 / 360_360.0))))));
+    (y - 0.5) * y.ln() - y + LOG_SQRT_2PI + stirling_tail6(y) - product.ln()
+}
 
-    (y - 0.5) * y.ln() - y + LOG_SQRT_2PI + correction - product.ln()
+#[inline(always)]
+fn stirling_tail6(z: f64) -> f64 {
+    let inv = 1.0 / z;
+    let inv2 = inv * inv;
+    inv * (1.0 / 12.0
+        + inv2
+            * (-1.0 / 360.0
+                + inv2
+                    * (1.0 / 1260.0
+                        + inv2
+                            * (-1.0 / 1680.0
+                                + inv2 * (1.0 / 1188.0 + inv2 * (-691.0 / 360_360.0))))))
 }
 
 /// Modified Lentz continued fraction for regularized incomplete beta `I_x(a, b)`.
@@ -540,6 +531,7 @@ fn cholesky_spd(a: &[f64], m: usize) -> Option<Vec<f64>> {
             }
         };
 
+        let mut ran_par = false;
         #[cfg(feature = "parallel")]
         if tail_rows >= 96 {
             use rayon::prelude::*;
@@ -551,16 +543,9 @@ fn cholesky_spd(a: &[f64], m: usize) -> Option<Vec<f64>> {
                     let blen = (tail_rows - ri0).min(4);
                     update_block(ri0, blen, slice);
                 });
-        } else {
-            let mut ri0 = 0usize;
-            while ri0 < tail_rows {
-                let blen = (tail_rows - ri0).min(4);
-                update_block(ri0, blen, &mut l[(k1 + ri0) * m..(k1 + ri0 + blen) * m]);
-                ri0 += blen;
-            }
+            ran_par = true;
         }
-        #[cfg(not(feature = "parallel"))]
-        {
+        if !ran_par {
             let mut ri0 = 0usize;
             while ri0 < tail_rows {
                 let blen = (tail_rows - ri0).min(4);
@@ -592,6 +577,28 @@ fn solve_cholesky(l: &[f64], b: &[f64], m: usize) -> Vec<f64> {
     x
 }
 
+/// Cholesky lower-triangular factor `L` such that `L L^T = A` (reads only lower triangle of `A`).
+#[inline]
+pub(crate) fn cholesky_lower_into(a: &[f64], m: usize, tol: f64, l: &mut [f64]) -> bool {
+    for i in 0..m {
+        for j in 0..=i {
+            let mut s = a[i * m + j];
+            for k in 0..j {
+                s -= l[i * m + k] * l[j * m + k];
+            }
+            if i == j {
+                if !s.is_finite() || s <= tol {
+                    return false;
+                }
+                l[i * m + j] = s.sqrt();
+            } else {
+                l[i * m + j] = s / l[j * m + j];
+            }
+        }
+    }
+    true
+}
+
 /// Zero-allocation symmetric positive-definite matrix inverse into caller scratch buffers.
 /// Uses direct in-place Cholesky for small matrices (`m <= 32`) and falls back to the
 /// blocked parallel Cholesky factorisation for larger matrices.
@@ -608,21 +615,8 @@ fn invert_spd_into(a: &[f64], m: usize, l: &mut [f64], inv: &mut [f64], y: &mut 
         .filter(|x| x.is_finite() && *x > 0.0)
         .fold(0.0f64, f64::max);
     let tol = (1e-30 * max_diag).max(0.0);
-    for i in 0..m {
-        for j in 0..=i {
-            let mut s = a[i * m + j];
-            for k in 0..j {
-                s -= l[i * m + k] * l[j * m + k];
-            }
-            if i == j {
-                if !s.is_finite() || s <= tol {
-                    return false;
-                }
-                l[i * m + j] = s.sqrt();
-            } else {
-                l[i * m + j] = s / l[j * m + j];
-            }
-        }
+    if !cholesky_lower_into(a, m, tol, l) {
+        return false;
     }
     solve_cholesky_inverse(l, inv, y, m);
     true

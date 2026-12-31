@@ -209,75 +209,11 @@ fn count_opp(
     }
 }
 
-/// Accumulate condensed upper triangle (`i < j`) of `A A^T` for row indices in `rows`,
-/// writing into `out` offset by `row_off[rows.start]`.
+/// Accumulate condensed upper triangle (`i < j`) of `A A^T` (`CROSS = false`) or
+/// `A B^T + B A^T` (`CROSS = true`) for row indices in `rows`, writing into `out`
+/// offset by `row_off[rows.start]`.
 #[allow(clippy::too_many_arguments)]
-fn accum_sym_upper_tile(
-    a: &[f64],
-    n_samples: usize,
-    stride: usize,
-    lv: usize,
-    rows: std::ops::Range<usize>,
-    row_off: &[usize],
-    out: &mut [f64],
-    use_avx2: bool,
-) {
-    let base_off = row_off[rows.start];
-    let mut i0 = rows.start;
-    while i0 + 3 < rows.end {
-        let a0 = &a[i0 * stride..i0 * stride + lv];
-        let a1 = &a[(i0 + 1) * stride..(i0 + 1) * stride + lv];
-        let a2 = &a[(i0 + 2) * stride..(i0 + 2) * stride + lv];
-        let a3 = &a[(i0 + 3) * stride..(i0 + 3) * stride + lv];
-        let mut j = i0;
-        while j + 3 < n_samples {
-            let c0 = &a[j * stride..j * stride + lv];
-            let c1 = &a[(j + 1) * stride..(j + 1) * stride + lv];
-            let c2 = &a[(j + 2) * stride..(j + 2) * stride + lv];
-            let c3 = &a[(j + 3) * stride..(j + 3) * stride + lv];
-            // SAFETY: `use_avx2` comes from runtime feature detection and all slices have len `lv`.
-            let tile =
-                unsafe { crate::gram_tile_4x4_dispatch(a0, a1, a2, a3, c0, c1, c2, c3, use_avx2) };
-            for (r, trow) in tile.iter().enumerate() {
-                let i = i0 + r;
-                let base = row_off[i] - base_off;
-                for (c, &val) in trow.iter().enumerate() {
-                    let jj = j + c;
-                    if jj > i {
-                        out[base + (jj - i - 1)] += val;
-                    }
-                }
-            }
-            j += 4;
-        }
-        while j < n_samples {
-            let cj = &a[j * stride..j * stride + lv];
-            for r in 0..4 {
-                let i = i0 + r;
-                if j > i {
-                    let ai = &a[i * stride..i * stride + lv];
-                    out[row_off[i] - base_off + (j - i - 1)] += crate::dot_f64(ai, cj);
-                }
-            }
-            j += 1;
-        }
-        i0 += 4;
-    }
-    while i0 < rows.end {
-        let ai = &a[i0 * stride..i0 * stride + lv];
-        let base = row_off[i0] - base_off;
-        for j in (i0 + 1)..n_samples {
-            let aj = &a[j * stride..j * stride + lv];
-            out[base + (j - i0 - 1)] += crate::dot_f64(ai, aj);
-        }
-        i0 += 1;
-    }
-}
-
-/// Accumulate condensed upper triangle (`i < j`) of `A B^T + B A^T` for row indices in `rows`,
-/// writing into `out` offset by `row_off[rows.start]`.
-#[allow(clippy::too_many_arguments)]
-fn accum_sym_cross_upper_tile(
+fn accum_sym_upper_tile_mode<const CROSS: bool>(
     a: &[f64],
     b: &[f64],
     n_samples: usize,
@@ -313,17 +249,22 @@ fn accum_sym_cross_upper_tile(
             let ab = unsafe {
                 crate::gram_tile_4x4_dispatch(a0, a1, a2, a3, cb0, cb1, cb2, cb3, use_avx2)
             };
-            // SAFETY: `use_avx2` comes from runtime feature detection and all slices have len `lv`.
-            let ba = unsafe {
-                crate::gram_tile_4x4_dispatch(b0, b1, b2, b3, ca0, ca1, ca2, ca3, use_avx2)
+            let ba = if CROSS {
+                // SAFETY: `use_avx2` comes from runtime feature detection and all slices have len `lv`.
+                Some(unsafe {
+                    crate::gram_tile_4x4_dispatch(b0, b1, b2, b3, ca0, ca1, ca2, ca3, use_avx2)
+                })
+            } else {
+                None
             };
-            for r in 0..4 {
+            for (r, ab_row) in ab.iter().enumerate() {
                 let i = i0 + r;
                 let base = row_off[i] - base_off;
-                for c in 0..4 {
+                for (c, &v) in ab_row.iter().enumerate() {
                     let jj = j + c;
                     if jj > i {
-                        out[base + (jj - i - 1)] += ab[r][c] + ba[r][c];
+                        let extra = ba.as_ref().map_or(0.0, |m| m[r][c]);
+                        out[base + (jj - i - 1)] += v + extra;
                     }
                 }
             }
@@ -336,9 +277,12 @@ fn accum_sym_cross_upper_tile(
                 let i = i0 + r;
                 if j > i {
                     let ai = &a[i * stride..i * stride + lv];
-                    let bi = &b[i * stride..i * stride + lv];
-                    out[row_off[i] - base_off + (j - i - 1)] +=
-                        crate::dot_f64(ai, cbj) + crate::dot_f64(bi, caj);
+                    let extra = if CROSS {
+                        crate::dot_f64(&b[i * stride..i * stride + lv], caj)
+                    } else {
+                        0.0
+                    };
+                    out[row_off[i] - base_off + (j - i - 1)] += crate::dot_f64(ai, cbj) + extra;
                 }
             }
             j += 1;
@@ -352,10 +296,42 @@ fn accum_sym_cross_upper_tile(
         for j in (i0 + 1)..n_samples {
             let aj = &a[j * stride..j * stride + lv];
             let bj = &b[j * stride..j * stride + lv];
-            out[base + (j - i0 - 1)] += crate::dot_f64(ai, bj) + crate::dot_f64(bi, aj);
+            let extra = if CROSS { crate::dot_f64(bi, aj) } else { 0.0 };
+            out[base + (j - i0 - 1)] += crate::dot_f64(ai, bj) + extra;
         }
         i0 += 1;
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn accum_sym_upper_tile(
+    a: &[f64],
+    n_samples: usize,
+    stride: usize,
+    lv: usize,
+    rows: std::ops::Range<usize>,
+    row_off: &[usize],
+    out: &mut [f64],
+    use_avx2: bool,
+) {
+    accum_sym_upper_tile_mode::<false>(a, a, n_samples, stride, lv, rows, row_off, out, use_avx2);
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn accum_sym_cross_upper_tile(
+    a: &[f64],
+    b: &[f64],
+    n_samples: usize,
+    stride: usize,
+    lv: usize,
+    rows: std::ops::Range<usize>,
+    row_off: &[usize],
+    out: &mut [f64],
+    use_avx2: bool,
+) {
+    accum_sym_upper_tile_mode::<true>(a, b, n_samples, stride, lv, rows, row_off, out, use_avx2);
 }
 
 struct PairAcc {
@@ -414,28 +390,6 @@ impl PairAcc {
             k2: self.k0_den,
         }
     }
-}
-
-/// Cholesky lower-triangular factor `L` such that `L L^T = A` (reads only lower triangle of `A`).
-#[inline]
-fn factor_lower(a: &[f64], m: usize, l: &mut [f64]) -> bool {
-    for i in 0..m {
-        for j in 0..=i {
-            let mut sum = a[i * m + j];
-            for k in 0..j {
-                sum -= l[i * m + k] * l[j * m + k];
-            }
-            if i == j {
-                if !sum.is_finite() || sum <= 1e-12 {
-                    return false;
-                }
-                l[i * m + j] = sum.sqrt();
-            } else {
-                l[i * m + j] = sum / l[j * m + j];
-            }
-        }
-    }
-    true
 }
 
 /// Forward/backward substitution for `L L^T x = rhs`.
@@ -512,7 +466,7 @@ impl OlsDesign {
             ata_full[i * m + i] += 1e-10;
         }
         let mut full_chol = vec![0.0f64; m * m];
-        let full_spd = factor_lower(&ata_full, m, &mut full_chol);
+        let full_spd = crate::gwas::cholesky_lower_into(&ata_full, m, 1e-12, &mut full_chol);
         Ok(Self {
             design,
             ata_full,
@@ -563,7 +517,7 @@ impl OlsDesign {
                 }
             }
         }
-        if !factor_lower(&sc.ata, m, &mut sc.l) {
+        if !crate::gwas::cholesky_lower_into(&sc.ata, m, 1e-12, &mut sc.l) {
             return Ok(false);
         }
         solve_factored(&sc.l, m, &sc.atb, &mut sc.y, &mut sc.beta);

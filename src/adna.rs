@@ -213,88 +213,50 @@ fn pack_pmr_strip(
 ///
 /// # Safety
 /// Caller must verify `avx2` and `popcnt` support; all slices must have equal length.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2", enable = "popcnt")]
-unsafe fn pmr_pair_avx2(ai: &[u64], vi: &[u64], aj: &[u64], vj: &[u64]) -> (u64, u64) {
-    use std::arch::x86_64::*;
-    let lookup = _mm256_setr_epi8(
-        0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3,
-        3, 4,
-    );
-    let low_mask = _mm256_set1_epi8(0x0f);
-    let zero = _mm256_setzero_si256();
-    let n = ai.len();
-    let mut mm_tot = 0u64;
-    let mut called_tot = 0u64;
-    let mut w = 0usize;
-    while w + 4 <= n {
-        let mut mm_bytes = _mm256_setzero_si256();
-        let mut c_bytes = _mm256_setzero_si256();
-        let mut iters = 0usize;
-        // Max 8 per byte per iter; 31 * 8 = 248 <= u8::MAX.
-        while w + 4 <= n && iters < 31 {
-            // SAFETY: bounds checked by `w + 4 <= n`; unaligned load accepts any alignment.
-            unsafe {
-                let a0 = _mm256_loadu_si256(ai.as_ptr().add(w) as *const __m256i);
-                let v0 = _mm256_loadu_si256(vi.as_ptr().add(w) as *const __m256i);
-                let a1 = _mm256_loadu_si256(aj.as_ptr().add(w) as *const __m256i);
-                let v1 = _mm256_loadu_si256(vj.as_ptr().add(w) as *const __m256i);
-                let both = _mm256_and_si256(v0, v1);
-                let mm = _mm256_and_si256(_mm256_xor_si256(a0, a1), both);
-                let c_lo = _mm256_shuffle_epi8(lookup, _mm256_and_si256(both, low_mask));
-                let c_hi = _mm256_shuffle_epi8(
-                    lookup,
-                    _mm256_and_si256(_mm256_srli_epi16(both, 4), low_mask),
-                );
-                let m_lo = _mm256_shuffle_epi8(lookup, _mm256_and_si256(mm, low_mask));
-                let m_hi = _mm256_shuffle_epi8(
-                    lookup,
-                    _mm256_and_si256(_mm256_srli_epi16(mm, 4), low_mask),
-                );
-                c_bytes = _mm256_add_epi8(c_bytes, _mm256_add_epi8(c_lo, c_hi));
-                mm_bytes = _mm256_add_epi8(mm_bytes, _mm256_add_epi8(m_lo, m_hi));
-            }
-            w += 4;
-            iters += 1;
+#[cfg(not(target_arch = "aarch64"))]
+#[inline(always)]
+fn pmr_pair_scalar_k<const K: usize>(
+    ai: &[u64],
+    vi: &[u64],
+    aj: [&[u64]; K],
+    vj: [&[u64]; K],
+) -> [(u64, u64); K] {
+    let mut called = [0u64; K];
+    let mut mm = [0u64; K];
+    for w in 0..ai.len() {
+        let (a0, v0) = (ai[w], vi[w]);
+        for k in 0..K {
+            let both = v0 & vj[k][w];
+            called[k] += both.count_ones() as u64;
+            mm[k] += ((a0 ^ aj[k][w]) & both).count_ones() as u64;
         }
-        let mut c_lane = [0i64; 4];
-        let mut m_lane = [0i64; 4];
-        // SAFETY: `c_lane` and `m_lane` each hold 32 bytes; unaligned store accepts any alignment.
-        unsafe {
-            _mm256_storeu_si256(
-                c_lane.as_mut_ptr() as *mut __m256i,
-                _mm256_sad_epu8(c_bytes, zero),
-            );
-            _mm256_storeu_si256(
-                m_lane.as_mut_ptr() as *mut __m256i,
-                _mm256_sad_epu8(mm_bytes, zero),
-            );
-        }
-        called_tot += c_lane.iter().map(|&x| x as u64).sum::<u64>();
-        mm_tot += m_lane.iter().map(|&x| x as u64).sum::<u64>();
     }
-    while w < n {
-        let both = vi[w] & vj[w];
-        called_tot += both.count_ones() as u64;
-        mm_tot += ((ai[w] ^ aj[w]) & both).count_ones() as u64;
-        w += 1;
-    }
-    (mm_tot, called_tot)
+    core::array::from_fn(|k| (mm[k], called[k]))
 }
 
-/// 1×4 register-tiled AVX2 4-bit LUT popcnt for PMR pairs on `x86_64`.
-/// Loads sample `i`'s 256-bit vectors once per 4 `j` samples.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "popcnt")]
+unsafe fn pmr_pair_popcnt_k<const K: usize>(
+    ai: &[u64],
+    vi: &[u64],
+    aj: [&[u64]; K],
+    vj: [&[u64]; K],
+) -> [(u64, u64); K] {
+    pmr_pair_scalar_k(ai, vi, aj, vj)
+}
+
+/// 1×K register-tiled AVX2 4-bit LUT popcnt for PMR pairs on `x86_64`.
 ///
 /// # Safety
 /// Caller must verify `avx2` and `popcnt` support; all slices must have equal length.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "popcnt")]
-unsafe fn pmr_pair_avx2_4(
+unsafe fn pmr_pair_avx2_k<const K: usize>(
     ai: &[u64],
     vi: &[u64],
-    aj: [&[u64]; 4],
-    vj: [&[u64]; 4],
-) -> [(u64, u64); 4] {
+    aj: [&[u64]; K],
+    vj: [&[u64]; K],
+) -> [(u64, u64); K] {
     use std::arch::x86_64::*;
     let lookup = _mm256_setr_epi8(
         0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3,
@@ -303,12 +265,12 @@ unsafe fn pmr_pair_avx2_4(
     let low_mask = _mm256_set1_epi8(0x0f);
     let zero = _mm256_setzero_si256();
     let n = ai.len();
-    let mut mm_tot = [0u64; 4];
-    let mut called_tot = [0u64; 4];
+    let mut mm_tot = [0u64; K];
+    let mut called_tot = [0u64; K];
     let mut w = 0usize;
     while w + 4 <= n {
-        let mut mm_b = [_mm256_setzero_si256(); 4];
-        let mut c_b = [_mm256_setzero_si256(); 4];
+        let mut mm_b = [_mm256_setzero_si256(); K];
+        let mut c_b = [_mm256_setzero_si256(); K];
         let mut iters = 0usize;
         // Max 8 per byte per iter; 31 * 8 = 248 <= u8::MAX.
         while w + 4 <= n && iters < 31 {
@@ -316,7 +278,7 @@ unsafe fn pmr_pair_avx2_4(
             unsafe {
                 let a0 = _mm256_loadu_si256(ai.as_ptr().add(w) as *const __m256i);
                 let v0 = _mm256_loadu_si256(vi.as_ptr().add(w) as *const __m256i);
-                for k in 0..4 {
+                for k in 0..K {
                     let a1 = _mm256_loadu_si256(aj[k].as_ptr().add(w) as *const __m256i);
                     let v1 = _mm256_loadu_si256(vj[k].as_ptr().add(w) as *const __m256i);
                     let both = _mm256_and_si256(v0, v1);
@@ -338,7 +300,7 @@ unsafe fn pmr_pair_avx2_4(
             w += 4;
             iters += 1;
         }
-        for k in 0..4 {
+        for k in 0..K {
             let mut c_lane = [0i64; 4];
             let mut m_lane = [0i64; 4];
             // SAFETY: `c_lane` and `m_lane` each hold 32 bytes; unaligned store accepts any alignment.
@@ -357,87 +319,37 @@ unsafe fn pmr_pair_avx2_4(
         }
     }
     while w < n {
-        let a0 = ai[w];
-        let v0 = vi[w];
-        for k in 0..4 {
+        let (a0, v0) = (ai[w], vi[w]);
+        for k in 0..K {
             let both = v0 & vj[k][w];
             called_tot[k] += both.count_ones() as u64;
             mm_tot[k] += ((a0 ^ aj[k][w]) & both).count_ones() as u64;
         }
         w += 1;
     }
-    [
-        (mm_tot[0], called_tot[0]),
-        (mm_tot[1], called_tot[1]),
-        (mm_tot[2], called_tot[2]),
-        (mm_tot[3], called_tot[3]),
-    ]
+    core::array::from_fn(|k| (mm_tot[k], called_tot[k]))
 }
 
-/// NEON `vcntq_u8` popcnt for a single PMR pair on `aarch64`.
+/// 1×K register-tiled NEON `vcntq_u8` popcnt for PMR pairs on `aarch64`.
 ///
 /// # Safety
 /// Requires NEON support (always available on `aarch64`); all slices must have equal length.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn pmr_pair_neon(ai: &[u64], vi: &[u64], aj: &[u64], vj: &[u64]) -> (u64, u64) {
-    use std::arch::aarch64::*;
-    let n = ai.len();
-    let mut mm_tot = 0u64;
-    let mut called_tot = 0u64;
-    let mut w = 0usize;
-    while w + 2 <= n {
-        let mut mm_acc = vdupq_n_u16(0);
-        let mut c_acc = vdupq_n_u16(0);
-        let mut iters = 0usize;
-        // Max 16 per u16 lane per iter; 255 * 16 = 4080 <= u16::MAX.
-        while w + 2 <= n && iters < 255 {
-            // SAFETY: bounds checked by `w + 2 <= n`.
-            unsafe {
-                let a0 = vld1q_u64(ai.as_ptr().add(w));
-                let v0 = vld1q_u64(vi.as_ptr().add(w));
-                let a1 = vld1q_u64(aj.as_ptr().add(w));
-                let v1 = vld1q_u64(vj.as_ptr().add(w));
-                let both = vandq_u64(v0, v1);
-                let mm = vandq_u64(veorq_u64(a0, a1), both);
-                c_acc = vpadalq_u8(c_acc, vcntq_u8(vreinterpretq_u8_u64(both)));
-                mm_acc = vpadalq_u8(mm_acc, vcntq_u8(vreinterpretq_u8_u64(mm)));
-            }
-            w += 2;
-            iters += 1;
-        }
-        called_tot += vaddlvq_u16(c_acc) as u64;
-        mm_tot += vaddlvq_u16(mm_acc) as u64;
-    }
-    while w < n {
-        let both = vi[w] & vj[w];
-        called_tot += both.count_ones() as u64;
-        mm_tot += ((ai[w] ^ aj[w]) & both).count_ones() as u64;
-        w += 1;
-    }
-    (mm_tot, called_tot)
-}
-
-/// 1×4 register-tiled NEON `vcntq_u8` popcnt for PMR pairs on `aarch64`.
-///
-/// # Safety
-/// Requires NEON support (always available on `aarch64`); all slices must have equal length.
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn pmr_pair_neon_4(
+unsafe fn pmr_pair_neon_k<const K: usize>(
     ai: &[u64],
     vi: &[u64],
-    aj: [&[u64]; 4],
-    vj: [&[u64]; 4],
-) -> [(u64, u64); 4] {
+    aj: [&[u64]; K],
+    vj: [&[u64]; K],
+) -> [(u64, u64); K] {
     use std::arch::aarch64::*;
     let n = ai.len();
-    let mut mm_tot = [0u64; 4];
-    let mut called_tot = [0u64; 4];
+    let mut mm_tot = [0u64; K];
+    let mut called_tot = [0u64; K];
     let mut w = 0usize;
     while w + 2 <= n {
-        let mut mm_acc = [vdupq_n_u16(0); 4];
-        let mut c_acc = [vdupq_n_u16(0); 4];
+        let mut mm_acc = [vdupq_n_u16(0); K];
+        let mut c_acc = [vdupq_n_u16(0); K];
         let mut iters = 0usize;
         // Max 16 per u16 lane per iter; 255 * 16 = 4080 <= u16::MAX.
         while w + 2 <= n && iters < 255 {
@@ -445,7 +357,7 @@ unsafe fn pmr_pair_neon_4(
             unsafe {
                 let a0 = vld1q_u64(ai.as_ptr().add(w));
                 let v0 = vld1q_u64(vi.as_ptr().add(w));
-                for k in 0..4 {
+                for k in 0..K {
                     let a1 = vld1q_u64(aj[k].as_ptr().add(w));
                     let v1 = vld1q_u64(vj[k].as_ptr().add(w));
                     let both = vandq_u64(v0, v1);
@@ -457,84 +369,54 @@ unsafe fn pmr_pair_neon_4(
             w += 2;
             iters += 1;
         }
-        for k in 0..4 {
+        for k in 0..K {
             called_tot[k] += vaddlvq_u16(c_acc[k]) as u64;
             mm_tot[k] += vaddlvq_u16(mm_acc[k]) as u64;
         }
     }
     while w < n {
-        let a0 = ai[w];
-        let v0 = vi[w];
-        for k in 0..4 {
+        let (a0, v0) = (ai[w], vi[w]);
+        for k in 0..K {
             let both = v0 & vj[k][w];
             called_tot[k] += both.count_ones() as u64;
             mm_tot[k] += ((a0 ^ aj[k][w]) & both).count_ones() as u64;
         }
         w += 1;
     }
-    [
-        (mm_tot[0], called_tot[0]),
-        (mm_tot[1], called_tot[1]),
-        (mm_tot[2], called_tot[2]),
-        (mm_tot[3], called_tot[3]),
-    ]
+    core::array::from_fn(|k| (mm_tot[k], called_tot[k]))
 }
 
-/// # Safety
-/// Caller must verify `is_x86_feature_detected!("popcnt")`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "popcnt")]
-unsafe fn pmr_pair_popcnt(ai: &[u64], vi: &[u64], aj: &[u64], vj: &[u64]) -> (u64, u64) {
-    let mut called = 0u64;
-    let mut mm = 0u64;
-    for (((&a0, &v0), &a1), &v1) in ai.iter().zip(vi).zip(aj).zip(vj) {
-        let both = v0 & v1;
-        called += both.count_ones() as u64;
-        mm += ((a0 ^ a1) & both).count_ones() as u64;
-    }
-    (mm, called)
-}
-
-/// # Safety
-/// Caller must verify `is_x86_feature_detected!("popcnt")`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "popcnt")]
-unsafe fn pmr_pair_popcnt_4(
+#[inline]
+fn pmr_pair_dispatch<const K: usize>(
     ai: &[u64],
     vi: &[u64],
-    aj: [&[u64]; 4],
-    vj: [&[u64]; 4],
-) -> [(u64, u64); 4] {
-    let mut called = [0u64; 4];
-    let mut mm = [0u64; 4];
-    for w in 0..ai.len() {
-        let a0 = ai[w];
-        let v0 = vi[w];
-        for k in 0..4 {
-            let both = v0 & vj[k][w];
-            called[k] += both.count_ones() as u64;
-            mm[k] += ((a0 ^ aj[k][w]) & both).count_ones() as u64;
+    aj: [&[u64]; K],
+    vj: [&[u64]; K],
+    use_avx2: bool,
+    use_popcnt: bool,
+) -> [(u64, u64); K] {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if use_avx2 {
+            // SAFETY: caller verified `avx2` + `popcnt`.
+            return unsafe { pmr_pair_avx2_k(ai, vi, aj, vj) };
+        }
+        if use_popcnt {
+            // SAFETY: caller verified `popcnt`.
+            return unsafe { pmr_pair_popcnt_k(ai, vi, aj, vj) };
         }
     }
-    [
-        (mm[0], called[0]),
-        (mm[1], called[1]),
-        (mm[2], called[2]),
-        (mm[3], called[3]),
-    ]
-}
-
-#[cfg(not(target_arch = "aarch64"))]
-#[inline]
-fn pmr_pair_scalar(ai: &[u64], vi: &[u64], aj: &[u64], vj: &[u64]) -> (u64, u64) {
-    let mut called = 0u64;
-    let mut mm = 0u64;
-    for (((&a0, &v0), &a1), &v1) in ai.iter().zip(vi).zip(aj).zip(vj) {
-        let both = v0 & v1;
-        called += both.count_ones() as u64;
-        mm += ((a0 ^ a1) & both).count_ones() as u64;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = (use_avx2, use_popcnt);
+        // SAFETY: NEON is always available on `aarch64`.
+        unsafe { pmr_pair_neon_k(ai, vi, aj, vj) }
     }
-    (mm, called)
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (use_avx2, use_popcnt);
+        pmr_pair_scalar_k(ai, vi, aj, vj)
+    }
 }
 
 /// Bit-parallel Pairwise Mismatch Rate (`PMR`) over pseudo-haploid calls (`0`, `1`,
@@ -625,6 +507,8 @@ pub fn pseudohaploid_pmr(
         is_x86_feature_detected!("avx2") && is_x86_feature_detected!("popcnt"),
         is_x86_feature_detected!("popcnt"),
     );
+    #[cfg(not(target_arch = "x86_64"))]
+    let (use_avx2, use_popcnt) = (false, false);
 
     let row_fn = |i: usize| -> (Vec<f64>, Vec<u64>) {
         let ai = &alt[i * nb..(i + 1) * nb];
@@ -634,45 +518,9 @@ pub fn pseudohaploid_pmr(
         let mut c_row = Vec::with_capacity(len);
         let mut j = i + 1;
         while j + 4 <= n_samples {
-            let aj = [
-                &alt[j * nb..(j + 1) * nb],
-                &alt[(j + 1) * nb..(j + 2) * nb],
-                &alt[(j + 2) * nb..(j + 3) * nb],
-                &alt[(j + 3) * nb..(j + 4) * nb],
-            ];
-            let vj = [
-                &valid[j * nb..(j + 1) * nb],
-                &valid[(j + 1) * nb..(j + 2) * nb],
-                &valid[(j + 2) * nb..(j + 3) * nb],
-                &valid[(j + 3) * nb..(j + 4) * nb],
-            ];
-            #[cfg(target_arch = "x86_64")]
-            let res = if use_avx2 {
-                // SAFETY: runtime-verified `avx2` + `popcnt` above.
-                unsafe { pmr_pair_avx2_4(ai, vi, aj, vj) }
-            } else if use_popcnt {
-                // SAFETY: runtime-verified `popcnt` above.
-                unsafe { pmr_pair_popcnt_4(ai, vi, aj, vj) }
-            } else {
-                [
-                    pmr_pair_scalar(ai, vi, aj[0], vj[0]),
-                    pmr_pair_scalar(ai, vi, aj[1], vj[1]),
-                    pmr_pair_scalar(ai, vi, aj[2], vj[2]),
-                    pmr_pair_scalar(ai, vi, aj[3], vj[3]),
-                ]
-            };
-            #[cfg(target_arch = "aarch64")]
-            let res = {
-                // SAFETY: NEON is always available on `aarch64`.
-                unsafe { pmr_pair_neon_4(ai, vi, aj, vj) }
-            };
-            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-            let res = [
-                pmr_pair_scalar(ai, vi, aj[0], vj[0]),
-                pmr_pair_scalar(ai, vi, aj[1], vj[1]),
-                pmr_pair_scalar(ai, vi, aj[2], vj[2]),
-                pmr_pair_scalar(ai, vi, aj[3], vj[3]),
-            ];
+            let aj: [&[u64]; 4] = core::array::from_fn(|k| &alt[(j + k) * nb..(j + k + 1) * nb]);
+            let vj: [&[u64]; 4] = core::array::from_fn(|k| &valid[(j + k) * nb..(j + k + 1) * nb]);
+            let res = pmr_pair_dispatch(ai, vi, aj, vj, use_avx2, use_popcnt);
             for (mm, called) in res {
                 p_row.push(if called > 0 {
                     mm as f64 / called as f64
@@ -686,23 +534,7 @@ pub fn pseudohaploid_pmr(
         while j < n_samples {
             let aj = &alt[j * nb..(j + 1) * nb];
             let vj = &valid[j * nb..(j + 1) * nb];
-            #[cfg(target_arch = "x86_64")]
-            let (mm, called) = if use_avx2 {
-                // SAFETY: runtime-verified `avx2` + `popcnt` above.
-                unsafe { pmr_pair_avx2(ai, vi, aj, vj) }
-            } else if use_popcnt {
-                // SAFETY: runtime-verified `popcnt` above.
-                unsafe { pmr_pair_popcnt(ai, vi, aj, vj) }
-            } else {
-                pmr_pair_scalar(ai, vi, aj, vj)
-            };
-            #[cfg(target_arch = "aarch64")]
-            let (mm, called) = {
-                // SAFETY: NEON is always available on `aarch64`.
-                unsafe { pmr_pair_neon(ai, vi, aj, vj) }
-            };
-            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-            let (mm, called) = pmr_pair_scalar(ai, vi, aj, vj);
+            let [(mm, called)] = pmr_pair_dispatch(ai, vi, [aj], [vj], use_avx2, use_popcnt);
             p_row.push(if called > 0 {
                 mm as f64 / called as f64
             } else {

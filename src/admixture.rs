@@ -1700,7 +1700,7 @@ fn em_step_into<const WITH_LL: bool>(
     let stride = sc.ns_pad;
 
     #[cfg(feature = "parallel")]
-    let ll = if n_variants >= 64 {
+    if n_variants >= 64 {
         use rayon::prelude::*;
         let q_soa = &sc.q_soa;
         let n_threads = rayon::current_num_threads().max(1);
@@ -1748,46 +1748,24 @@ fn em_step_into<const WITH_LL: bool>(
                 },
             );
         normalize_q_from_soa(q, &qa_tot, stride, n_samples, k, q_out);
-        ll_tot
-    } else {
-        sc.qa_soa.fill(0.0);
-        let ll = em_worker_dispatch::<WITH_LL>(
-            dosages,
-            0,
-            n_variants,
-            n_samples,
-            k,
-            f,
-            &sc.q_soa,
-            stride,
-            &mut sc.qa_soa,
-            f_out,
-            &mut sc.u_buf,
-            &mut sc.w_buf,
-        );
-        normalize_q_from_soa(q, &sc.qa_soa, stride, n_samples, k, q_out);
-        ll
-    };
-    #[cfg(not(feature = "parallel"))]
-    let ll = {
-        sc.qa_soa.fill(0.0);
-        let ll = em_worker_dispatch::<WITH_LL>(
-            dosages,
-            0,
-            n_variants,
-            n_samples,
-            k,
-            f,
-            &sc.q_soa,
-            stride,
-            &mut sc.qa_soa,
-            f_out,
-            &mut sc.u_buf,
-            &mut sc.w_buf,
-        );
-        normalize_q_from_soa(q, &sc.qa_soa, stride, n_samples, k, q_out);
-        ll
-    };
+        return ll_tot;
+    }
+    sc.qa_soa.fill(0.0);
+    let ll = em_worker_dispatch::<WITH_LL>(
+        dosages,
+        0,
+        n_variants,
+        n_samples,
+        k,
+        f,
+        &sc.q_soa,
+        stride,
+        &mut sc.qa_soa,
+        f_out,
+        &mut sc.u_buf,
+        &mut sc.w_buf,
+    );
+    normalize_q_from_soa(q, &sc.qa_soa, stride, n_samples, k, q_out);
     ll
 }
 

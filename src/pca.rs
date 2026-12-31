@@ -602,48 +602,8 @@ fn symmv_lower_4(a: &[f64], m: usize, v: &[f64], w: &mut [f64], l: usize) {
             unsafe { symmv_avx2(a, m, v, w, l) };
             return;
         }
-        let mut r = 0usize;
-        while r + 3 < l {
-            let row0 = &a[r * m..r * m + r + 1];
-            let row1 = &a[(r + 1) * m..(r + 1) * m + r + 2];
-            let row2 = &a[(r + 2) * m..(r + 2) * m + r + 3];
-            let row3 = &a[(r + 3) * m..(r + 3) * m + r + 4];
-            let (v0, v1, v2, v3) = (v[r], v[r + 1], v[r + 2], v[r + 3]);
-            let (mut s0, mut s1, mut s2, mut s3) = (0.0, 0.0, 0.0, 0.0);
-            for c in 0..r {
-                let (a0, a1, a2, a3) = (row0[c], row1[c], row2[c], row3[c]);
-                let vc = v[c];
-                s0 += a0 * vc;
-                s1 += a1 * vc;
-                s2 += a2 * vc;
-                s3 += a3 * vc;
-                w[c] += (a0 * v0 + a1 * v1) + (a2 * v2 + a3 * v3);
-            }
-            let a00 = row0[r];
-            let (a10, a11) = (row1[r], row1[r + 1]);
-            let (a20, a21, a22) = (row2[r], row2[r + 1], row2[r + 2]);
-            let (a30, a31, a32, a33) = (row3[r], row3[r + 1], row3[r + 2], row3[r + 3]);
-            w[r] += s0 + a00 * v0 + a10 * v1 + a20 * v2 + a30 * v3;
-            w[r + 1] += s1 + a10 * v0 + a11 * v1 + a21 * v2 + a31 * v3;
-            w[r + 2] += s2 + a20 * v0 + a21 * v1 + a22 * v2 + a32 * v3;
-            w[r + 3] += s3 + a30 * v0 + a31 * v1 + a32 * v2 + a33 * v3;
-            r += 4;
-        }
-        while r < l {
-            let row = &a[r * m..r * m + r + 1];
-            let vr = v[r];
-            let mut sr = 0.0f64;
-            for c in 0..r {
-                let ac = row[c];
-                sr += ac * v[c];
-                w[c] += ac * vr;
-            }
-            w[r] += sr + row[r] * vr;
-            r += 1;
-        }
     }
-
-    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    #[cfg(not(target_arch = "aarch64"))]
     {
         let mut r = 0usize;
         while r + 3 < l {
@@ -1794,25 +1754,6 @@ pub(crate) fn sym_eigen(mut a: Vec<f64>, m: usize) -> (Vec<f64>, Vec<f64>) {
     (evals, evecs)
 }
 
-/// Fast eigenvalues-only solver (`dsytrd(8)` + `tqli_evals_only`, skipping all Q accumulation
-/// and Givens eigenvector updates). Retained for future spectral callers.
-#[allow(dead_code)]
-pub(crate) fn sym_eigenvalues_only(mut a: Vec<f64>, m: usize) -> Vec<f64> {
-    if m == 0 {
-        return Vec::new();
-    }
-    if m == 1 {
-        return vec![a[0].max(0.0)];
-    }
-    let (mut d, mut e, _taus) = dsytrd_blocked(&mut a, m, 8);
-    tqli_evals_only(&mut d, &mut e);
-    d.sort_by(|a, b| b.total_cmp(a));
-    for v in &mut d {
-        *v = v.max(0.0);
-    }
-    d
-}
-
 /// Fast top-`k` symmetric eigensolver (`dsytrd(12)` + `tqli_evals_only` + tridiagonal inverse
 /// iteration with reorthogonalization + compact WY `Q * Z_k`).
 /// Returns `(top_k_evals_desc, evecs_row_major_m_x_k, sum_all_nonneg_evals)`.
@@ -2090,13 +2031,7 @@ pub fn pca(
         (coords, components, singular_values, total_var)
     } else {
         // Gram G = X^T X (n_variants x n_variants).
-        let mut xt = vec![0.0f64; n_variants * n_samples];
-        for s in 0..n_samples {
-            let xs = &x[s * n_variants..(s + 1) * n_variants];
-            for f in 0..n_variants {
-                xt[f * n_samples + s] = xs[f];
-            }
-        }
+        let xt = crate::rare::transpose_blocked(&x, n_samples, n_variants);
         let g = symmetric_gram(&xt, n_variants, n_samples, 1.0);
         let (evals, v_mat, v_cols, total_var) = if n_variants >= 48 && n_components * 4 < n_variants
         {
@@ -2319,16 +2254,7 @@ pub fn randomized_pca(
     }
 
     // Small Gram matrix G = B B^T (l x l)
-    let mut g = vec![0.0f64; l * l];
-    for i in 0..l {
-        let bi = &b[i * n_variants..(i + 1) * n_variants];
-        for j in i..l {
-            let bj = &b[j * n_variants..(j + 1) * n_variants];
-            let dot = dot_f64(bi, bj);
-            g[i * l + j] = dot;
-            g[j * l + i] = dot;
-        }
-    }
+    let g = symmetric_gram(&b, l, n_variants, 1.0);
     let (evals, u_hat) = sym_eigen(g, l);
 
     let mut singular_values = Vec::with_capacity(n_components);

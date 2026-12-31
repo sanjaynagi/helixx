@@ -1030,6 +1030,35 @@ fn skat_from_z(
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn prepare_rare_test(
+    dosages: &[i8],
+    n_variants: usize,
+    n_samples: usize,
+    y: &[f64],
+    covars: Option<&[f64]>,
+    n_cov: usize,
+    weights: Option<&[f64]>,
+    maf_max: f64,
+    extra_df: usize,
+    df_err: &'static str,
+) -> Result<Option<(Vec<f64>, usize, Vec<f64>, f64, usize)>> {
+    if y.len() != n_samples || y.iter().any(|x| !x.is_finite()) {
+        return Err("y must be finite and match n_samples".into());
+    }
+    let q_cols = gwas::orthonormalize_covars(covars, n_samples, n_cov)?;
+    let rank = q_cols.len();
+    if n_samples <= rank + extra_df {
+        return Err(df_err.into());
+    }
+    let (z, kept) = build_rare_z(dosages, n_variants, n_samples, &q_cols, weights, maf_max)?;
+    if kept == 0 {
+        return Ok(None);
+    }
+    let (y_perp, y_ss) = project_y(y, &q_cols);
+    Ok(Some((z, kept, y_perp, y_ss, rank)))
+}
+
 /// Weighted rare-variant **Burden** test (`S_i = sum_j w_j * g_ij`) adjusted for covariates
 /// via exact FWL regression (defaults to `Beta(1, 25)` weights when `weights` is `None`).
 #[allow(clippy::too_many_arguments)]
@@ -1043,19 +1072,21 @@ pub fn burden_test(
     weights: Option<&[f64]>,
     maf_max: f64,
 ) -> Result<SetTestResult> {
-    if y.len() != n_samples || y.iter().any(|x| !x.is_finite()) {
-        return Err("y must be finite and match n_samples".into());
-    }
-    let q_cols = gwas::orthonormalize_covars(covars, n_samples, n_cov)?;
-    let rank = q_cols.len();
-    if n_samples <= rank + 1 {
-        return Err("insufficient samples for burden test degrees of freedom".into());
-    }
-    let (z, kept) = build_rare_z(dosages, n_variants, n_samples, &q_cols, weights, maf_max)?;
-    if kept == 0 {
+    let Some((z, kept, y_perp, y_ss, rank)) = prepare_rare_test(
+        dosages,
+        n_variants,
+        n_samples,
+        y,
+        covars,
+        n_cov,
+        weights,
+        maf_max,
+        1,
+        "insufficient samples for burden test degrees of freedom",
+    )?
+    else {
         return Ok(SetTestResult::undefined(0));
-    }
-    let (y_perp, y_ss) = project_y(y, &q_cols);
+    };
     Ok(burden_from_z(
         &z,
         kept,
@@ -1082,19 +1113,21 @@ pub fn skat_test(
     weights: Option<&[f64]>,
     maf_max: f64,
 ) -> Result<SetTestResult> {
-    if y.len() != n_samples || y.iter().any(|x| !x.is_finite()) {
-        return Err("y must be finite and match n_samples".into());
-    }
-    let q_cols = gwas::orthonormalize_covars(covars, n_samples, n_cov)?;
-    let rank = q_cols.len();
-    if n_samples <= rank {
-        return Err("insufficient samples for SKAT null model".into());
-    }
-    let (z, kept) = build_rare_z(dosages, n_variants, n_samples, &q_cols, weights, maf_max)?;
-    if kept == 0 {
+    let Some((z, kept, y_perp, y_ss, rank)) = prepare_rare_test(
+        dosages,
+        n_variants,
+        n_samples,
+        y,
+        covars,
+        n_cov,
+        weights,
+        maf_max,
+        0,
+        "insufficient samples for SKAT null model",
+    )?
+    else {
         return Ok(SetTestResult::undefined(0));
-    }
-    let (y_perp, y_ss) = project_y(y, &q_cols);
+    };
     let sigma2 = y_ss / (n_samples - rank) as f64;
     Ok(skat_from_z(&z, kept, n_samples, &y_perp, sigma2))
 }
