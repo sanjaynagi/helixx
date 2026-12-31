@@ -1,0 +1,65 @@
+{
+  "suite": "phase6b_xeon_rebench",
+  "git_sha": "1faf8da",
+  "git_describe": "1faf8da",
+  "platform": "Linux-7.0.0-1022-gcp-x86_64-with-glibc2.39",
+  "cpu_model": "Intel(R) Xeon(R) CPU @ 2.80GHz",
+  "simd_flags": [
+    "avx2",
+    "avx512bw",
+    "avx512f",
+    "fma",
+    "popcnt",
+    "sse4_2"
+  ],
+  "cpu_count": 16,
+  "timestamp_utc": "2026-12-31T12:14:21Z",
+  "scaling_ms": {
+    "1": {
+      "grm_vanraden_20kx2k_ms": 3493.44,
+      "grm_yang_20kx2k_ms": 3509.16,
+      "king_20kx2k_ms": 514.23,
+      "ld_2kx2k_ms": 99.36,
+      "pca_10kx2k_ms": 1897.13,
+      "admixture_5kx1k_50it_ms": 5883.39,
+      "pc_relate_5kx1k_ms": 926.63,
+      "gwas_linear_20kx2k_ms": 28.28
+    },
+    "4": {
+      "grm_vanraden_20kx2k_ms": 894.7,
+      "grm_yang_20kx2k_ms": 895.48,
+      "king_20kx2k_ms": 135.91,
+      "ld_2kx2k_ms": 30.32,
+      "pca_10kx2k_ms": 543.03,
+      "admixture_5kx1k_50it_ms": 1523.1,
+      "pc_relate_5kx1k_ms": 396.78,
+      "gwas_linear_20kx2k_ms": 7.4
+    },
+    "8": {
+      "grm_vanraden_20kx2k_ms": 411.47,
+      "grm_yang_20kx2k_ms": 399.4,
+      "king_20kx2k_ms": 71.81,
+      "ld_2kx2k_ms": 20.1,
+      "pca_10kx2k_ms": 308.85,
+      "admixture_5kx1k_50it_ms": 810.25,
+      "pc_relate_5kx1k_ms": 279.46,
+      "gwas_linear_20kx2k_ms": 4.08
+    },
+    "16": {
+      "grm_vanraden_20kx2k_ms": 421.09,
+      "grm_yang_20kx2k_ms": 417.69,
+      "king_20kx2k_ms": 73.25,
+      "ld_2kx2k_ms": 20.19,
+      "pca_10kx2k_ms": 323.83,
+      "admixture_5kx1k_50it_ms": 881.33,
+      "pc_relate_5kx1k_ms": 263.2,
+      "gwas_linear_20kx2k_ms": 4.18
+    }
+  },
+  "scale_50k_gwas_linear": {
+    "shape": "512x50000",
+    "elapsed_ms": 52.82,
+    "rss_before_mb": 45.4,
+    "rss_after_mb": 73.4
+  }
+}
