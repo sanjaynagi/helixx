@@ -386,8 +386,19 @@ def main() -> int:
             t0 = time.perf_counter()
             subprocess.run([selscan, "--xpehh", "--hap", str(tmp / "ceu.hap"), "--ref", str(tmp / "yri.hap"), "--map", str(map_f), "--threads", "4", "--out", str(tmp / "slc_xp")], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             t_sel = (time.perf_counter() - t0) * 1000
-            sel_vals = np.loadtxt(tmp / "slc_xp.xpehh.out", skiprows=1, usecols=(7,))
-            sel_pos = np.loadtxt(tmp / "slc_xp.xpehh.out", skiprows=1, usecols=(1,), dtype=np.int64)
+            xp_out = tmp / "slc_xp.xpehh.out"
+            with xp_out.open() as f:
+                hdr = f.readline().strip().split()
+                i_pos = hdr.index("pos") if "pos" in hdr else 2
+                i_xp = hdr.index("xpehh") if "xpehh" in hdr else len(hdr) - 1
+                sel_pos_list, sel_val_list = [], []
+                for line in f:
+                    parts = line.split()
+                    if len(parts) > max(i_pos, i_xp):
+                        sel_pos_list.append(int(parts[i_pos]))
+                        sel_val_list.append(float(parts[i_xp]))
+            sel_pos = np.array(sel_pos_list, dtype=np.int64)
+            sel_vals = np.array(sel_val_list, dtype=np.float64)
             pos_arr = np.array(pos_list, dtype=np.uint64)
             hc_arr = np.ascontiguousarray(np.array(hc_rows, dtype=np.int8))
             hy_arr = np.ascontiguousarray(np.array(hy_rows, dtype=np.int8))

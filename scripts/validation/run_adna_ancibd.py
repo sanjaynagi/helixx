@@ -136,7 +136,7 @@ def main() -> int:
     ac_afr, ac_eur, ac_nea, ac_ch = ac_of(0, 40), ac_of(40, 80), ac_of(80, 84), ac_of(84, 88)
     d_res = helixx.qp_dstat(pos_d, ac_afr, ac_eur, ac_nea, ac_ch, block_size_bp=5_000_000)
     # D(AFR, EUR; NEA, CHIMP) should be strongly negative or positive depending on sign convention; |Z| > 3!
-    d_val, z_val = float(d_res["d"]), float(d_res["z"])
+    d_val, z_val = float(d_res["estimate"]), float(d_res["z_score"])
     report.add(CheckRecord(
         suite=SUITE, function="qp_dstat (5% Neanderthal pulse)", dataset="D3/D5:msprime_30Mb",
         reference="exact introgression truth", shape=f"{len(pos_d):,} SNPs",
@@ -153,7 +153,7 @@ def main() -> int:
     alt_adm = adm_h.sum(axis=1, dtype=np.uint64)
     ac_adm = np.ascontiguousarray(np.column_stack([adm_n - alt_adm, alt_adm]))
     f3_res = helixx.qp_f3(pos_d, ac_adm, ac_afr, ac_eur, block_size_bp=5_000_000)
-    f3_val, f3_z = float(f3_res["f3"]), float(f3_res["z"])
+    f3_val, f3_z = float(f3_res["estimate"]), float(f3_res["z_score"])
     report.add(CheckRecord(
         suite=SUITE, function="qp_f3 (30/70 admixture)", dataset="D3/D5:msprime_30Mb",
         reference="negative admixture f3 truth", shape=f"{len(pos_d):,} SNPs",
