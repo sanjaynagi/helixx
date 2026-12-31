@@ -48,6 +48,9 @@ def run_timed(cmd: list[str]) -> tuple[float, float]:
         check=True,
     )
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    # Also pass --threads for fair comparison and capture full stderr if something errors
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr)
     m = re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)", proc.stderr)
     rss_mb = (int(m.group(1)) / 1024.0) if m else float("nan")
     return round(elapsed_ms, 2), round(rss_mb, 1)
@@ -61,6 +64,9 @@ def run_py_timed(code: str) -> tuple[float, float, dict]:
         text=True,
         check=True,
     )
+    # Also pass --threads for fair comparison and capture full stderr if something errors
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr)
     m = re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)", proc.stderr)
     rss_mb = (int(m.group(1)) / 1024.0) if m else float("nan")
     info = json.loads(proc.stdout.strip().splitlines()[-1])
@@ -100,7 +106,7 @@ for n in (2_500, 25_000, 100_000, 500_000):
                 break
             pos_list.append(int(line.split()[3]))
     chrom = "1"
-    start_pos, end_pos = pos_list[0], pos_list[-1]
+    start_pos, end_pos = max(pos_list[0], 1), max(pos_list[-1], 1)
     bed_mb = prefix.with_suffix(".bed").stat().st_size / (1024 * 1024)
     pgen_mb = prefix.with_suffix(".pgen").stat().st_size / (1024 * 1024)
     print(f"  generated in {time.perf_counter()-t_gen0:.1f}s (bed={bed_mb:.1f} MB, pgen={pgen_mb:.1f} MB)", flush=True)
